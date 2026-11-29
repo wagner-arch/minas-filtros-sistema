@@ -50125,16 +50125,27 @@ var DIAS_RETORNO_MSG=7;
 function ehAtendMsg(a){return !!a&&a.natureza==="atendimento"&&!ehTeste(a)&&canalDoRegistro(a)==="mensagem";}
 function ehTentativaMsg(a){return ehAtendMsg(a)&&iniDash(a)==="ativo";}
 function ehRetornoMsg(a){return ehAtendMsg(a)&&iniDash(a)==="passivo";}
+/* 29/11 (regra dele): o vínculo de resposta vale também para LIGAÇÃO. TENTATIVA = atendimento
+   ATIVO de mensagem ou ligação; RESPOSTA = atendimento PASSIVO de mensagem, ligação ou abordagem
+   na loja. Só se ligam do MESMO cliente, MESMA loja e MESMO colaborador. As de mensagem acima
+   (ehTentativaMsg/ehRetornoMsg) continuam só para a meta "Mensagens com retorno do cliente". */
+var CANAIS_TENT_CONTATO=["mensagem","ligacao"],CANAIS_RESP_CONTATO=["mensagem","ligacao","abordagem"];
+function ehAtendContato(a){return !!a&&a.natureza==="atendimento"&&!ehTeste(a);}
+function ehTentativaContato(a){return ehAtendContato(a)&&iniDash(a)==="ativo"&&CANAIS_TENT_CONTATO.indexOf(canalDoRegistro(a))>=0;}
+function ehRespostaContato(a){return ehAtendContato(a)&&iniDash(a)==="passivo"&&CANAIS_RESP_CONTATO.indexOf(canalDoRegistro(a))>=0;}
+function nomeContatoRet(a){var c=canalDoRegistro(a);return c==="ligacao"?"ligação feita":(c==="abordagem"?"abordagem":"mensagem enviada");}
+var __verRetorno=0;   /* muda a cada vínculo ligado ou desfeito aqui: o relatório refaz a conta */
 function tentativaDoRetorno(a){return (a&&a.retornoDe)?atendPorId(a.retornoDe):null;}
 function retornoDaTentativa(a){return (a&&a.retornoId)?atendPorId(a.retornoId):null;}
 function diasAntesISO(d,n){var x=new Date(String(d).slice(0,10)+"T00:00:00");x.setDate(x.getDate()-n);return iso(x);}
 /* tentativas ativas do mesmo cliente, ainda sem retorno, dentro do prazo — a mais nova primeiro */
 function tentativasParaRetorno(a,prazo){
-  if(!ehRetornoMsg(a)||!a.clienteId)return [];
+  if(!ehRespostaContato(a)||!a.clienteId||!a.colaborador)return [];
   var d=diaDe(a.data),lim=diasAntesISO(d,(prazo==null?DIAS_RETORNO_MSG:prazo)),ta=instanteDoRegistro(a);
   return atendimentos.filter(function(x){
     if(!x||x.id===a.id||x.loja!==a.loja||x.clienteId!==a.clienteId)return false;
-    if(!ehTentativaMsg(x)||x.retornoId)return false;
+    if(x.colaborador!==a.colaborador)return false;   /* 29/11: só do mesmo colaborador */
+    if(!ehTentativaContato(x)||x.retornoId)return false;
     var dx=diaDe(x.data);
     if(dx<lim||dx>d)return false;
     return dx<d||instanteDoRegistro(x)<=ta;
@@ -50153,7 +50164,8 @@ async function ligarRetornoMsg(ret,tent,porQuem){
     texto:"O cliente respondeu em "+dataBR(diaDe(ret.data))+"."});
   ret.acoes=ret.acoes||[];
   ret.acoes.push({tipo:"retorno",id:tent.id,numero:"",quando:q,por:quem,
-    texto:"Resposta da mensagem enviada em "+dataBR(diaDe(tent.data))+" por "+(tent.colaborador||"—")+"."});
+    texto:"Resposta da "+nomeContatoRet(tent)+" em "+dataBR(diaDe(tent.data))+" por "+(tent.colaborador||"—")+"."});
+  __verRetorno++;
   try{await grava("atendimentos",tent);await grava("atendimentos",ret);}catch(e){console.warn("retorno",e);}
   return true;
 }
@@ -50168,13 +50180,14 @@ async function desfazerRetornoMsg(x,porQuem){
   tent.acoes=tent.acoes||[];tent.acoes.push({tipo:"retorno",id:"",numero:"",quando:q,por:quem,
     texto:"Vínculo com a resposta do cliente desfeito."});
   ret.acoes=ret.acoes||[];ret.acoes.push({tipo:"retorno",id:"",numero:"",quando:q,por:quem,
-    texto:"Vínculo com a mensagem enviada desfeito."});
+    texto:"Vínculo com o contato feito desfeito."});
+  __verRetorno++;
   try{await grava("atendimentos",tent);await grava("atendimentos",ret);}catch(e){console.warn("retorno",e);}
   return true;
 }
 /* chamado quando um atendimento é gravado: liga sozinho, sem perguntar nada */
 async function ligarRetornoAutomatico(a){
-  if(!ehRetornoMsg(a)||a.retornoDe)return null;
+  if(!ehRespostaContato(a)||a.retornoDe)return null;
   var cand=tentativasParaRetorno(a);
   if(!cand.length)return null;
   var ok=await ligarRetornoMsg(a,cand[0],usuarioAtual);
@@ -50182,44 +50195,50 @@ async function ligarRetornoAutomatico(a){
 }
 /* o vínculo aparece nos DOIS registros, com desfazer e com a escolha à mão */
 function htmlRetornoMsg(a){
-  if(!a||!ehAtendMsg(a))return "";
+  /* 29/11: tentativa de mensagem ou ligação, resposta de mensagem, ligação ou abordagem; quem já
+     tem vínculo gravado mostra sempre (para dar para desfazer) */
+  if(!a||!ehAtendContato(a))return "";
+  var ehT=ehTentativaContato(a)||!!a.retornoId,ehR=!ehT&&(ehRespostaContato(a)||!!a.retornoDe);
+  if(!ehT&&!ehR)return "";
   var r,t,btDesfazer='<button class="btn ghost sm" type="button" id="rm_'+"desfazer"+'">Desfazer o vínculo</button>';
-  if(ehTentativaMsg(a)){
+  if(ehT){
     r=retornoDaTentativa(a);
     if(r)return '<div class="note ok"><b>O cliente respondeu em '+esc(dataBR(diaDe(r.data)))+".</b> "+
-      'Esta mensagem conta na meta "Mensagens com retorno do cliente". '+btDesfazer+"</div>";
+      (ehTentativaMsg(a)?'Esta mensagem conta na meta "Mensagens com retorno do cliente". ':"")+btDesfazer+"</div>";
+    if(canalDoRegistro(a)!=="mensagem")return "";
     return '<div class="note"><b>Mensagem enviada, ainda sem resposta.</b> Quando o cliente voltar, '+
       "registre o atendimento passivo dele: o sistema liga os dois sozinho.</div>";
   }
   t=tentativaDoRetorno(a);
-  if(t)return '<div class="note ok"><b>Resposta da mensagem enviada em '+esc(dataBR(diaDe(t.data)))+
+  if(t)return '<div class="note ok"><b>Resposta da '+esc(nomeContatoRet(t))+" em "+esc(dataBR(diaDe(t.data)))+
     " por "+esc(t.colaborador||"—")+".</b> "+btDesfazer+"</div>";
   var cand=tentativasParaRetorno(a,30);
   if(!cand.length)return '<div class="note"><b>O cliente procurou por conta própria.</b> '+
-    "Nenhuma mensagem enviada a ele nos últimos 30 dias ficou sem resposta.</div>";
-  return '<div class="note warn"><b>Ligar esta resposta a uma mensagem enviada</b>'+
+    "Nenhum contato de "+esc(a.colaborador||"quem atendeu")+" com ele (mensagem ou ligação) nos últimos 30 dias ficou sem resposta.</div>";
+  return '<div class="note warn"><b>Ligar esta resposta do cliente a um contato feito</b>'+
     '<div style="margin-top:6px">'+cand.slice(0,6).map(function(x){
       var dias=Math.round((new Date(diaDe(a.data)+"T00:00:00")-new Date(diaDe(x.data)+"T00:00:00"))/864e5);
       return '<button class="btn ghost sm" type="button" data-rmlig="'+esc(x.id)+'" style="margin:2px">'+
-        esc(dataBR(diaDe(x.data)))+" · "+esc(x.colaborador||"—")+" · há "+dias+" dia(s)"+
+        esc(dataBR(diaDe(x.data)))+" · "+esc(canalDoRegistro(x)==="ligacao"?"ligação":"mensagem")+" · "+esc(x.colaborador||"—")+" · há "+dias+" dia(s)"+
         (dias>DIAS_RETORNO_MSG?" (fora do prazo)":"")+"</button>";}).join("")+"</div></div>";
 }
 function ligarBotoesRetornoMsg(a){
   var bd=$("rm_desfazer");
   if(bd)bd.onclick=async function(){
-    if(!confirm("Desfazer o vínculo entre a mensagem enviada e a resposta do cliente?"))return;
+    if(!confirm("Desfazer o vínculo entre o contato feito e a resposta do cliente?"))return;
     await desfazerRetornoMsg(a,usuarioAtual);toast("Vínculo desfeito.");abrirDetalhes(a);render();};
   Array.prototype.forEach.call(document.querySelectorAll("[data-rmlig]"),function(bt){
     bt.onclick=async function(){
       var t=atendPorId(bt.getAttribute("data-rmlig"));
       if(!t)return;
       await ligarRetornoMsg(a,t,usuarioAtual);
-      toast("Resposta ligada à mensagem enviada em "+dataBR(diaDe(t.data))+".");
+      toast("Resposta ligada ao contato feito em "+dataBR(diaDe(t.data))+".");
       abrirDetalhes(a);render();};});
 }
 window.__retornoMsgMF={
   prazo:function(){return DIAS_RETORNO_MSG;},
-  tentativa:ehTentativaMsg,retorno:ehRetornoMsg,
+  tentativa:ehTentativaContato,retorno:ehRespostaContato,
+  tentativaMsg:ehTentativaMsg,retornoMsg:ehRetornoMsg,
   candidatas:function(a,p){return tentativasParaRetorno(a,p);},
   ligar:function(r,t,q){return ligarRetornoMsg(r,t,q);},
   desfazer:function(x,q){return desfazerRetornoMsg(x,q);},
@@ -51296,8 +51315,49 @@ function cvIni(a){
    respondido — é o vínculo de retorno da v577 (`retornoId`). Nos outros canais vale a resposta
    do próprio atendimento (`houveContato`). */
 function cvFalou(a){
-  if(cvCanal(a)==="mensagem")return !!(a&&a.retornoId);
+  /* 29/11 (regra dele): além do vínculo gravado, vale a RESPOSTA do cliente em até 7 dias,
+     calculada na hora (cvIndiceFalados), sem gravar nada. Ligação: vale também "conseguiu falar". */
+  var c=cvCanal(a);
+  if(c==="mensagem")return !!(a&&(a.retornoId||cvIndiceFalados().fal[a.id]));
+  if(c==="ligacao")return houveContato(a)||!!(a&&(a.retornoId||cvIndiceFalados().fal[a.id]));
   return houveContato(a);
+}
+/* 29/11: quais tentativas (mensagem ou ligação ativas) tiveram RESPOSTA do cliente — a mesma regra
+   do vínculo gravado (mesmo cliente, loja e colaborador; até DIAS_RETORNO_MSG dias corridos; a
+   resposta vai para a tentativa MAIS NOVA ainda sem retorno; uma para uma), calculada na hora.
+   Resposta com vínculo gravado (retornoDe) já está usada e não faz outra tentativa virar falada.
+   Índice montado uma vez (loja + quantidade de atendimentos + vínculos mexidos aqui). SÓ LÊ. */
+var __cvFal=null,__cvFalVer=0;
+function cvIndiceFalados(){
+  if(__cvFal&&__cvFal.loja===lojaAtual&&__cvFal.na===atendimentos.length&&__cvFal.vr===__verRetorno)return __cvFal;
+  var grupos={};
+  atendimentos.forEach(function(x){
+    if(!x||x.loja!==lojaAtual||!x.clienteId||!x.colaborador||!ehAtendContato(x))return;
+    var t=ehTentativaContato(x),r=!t&&ehRespostaContato(x);
+    if(!t&&!r)return;
+    var k=x.clienteId+"|"+x.colaborador,g=grupos[k]||(grupos[k]={t:[],r:[]});
+    (t?g.t:g.r).push(x);});
+  function ordem(x,y){var dx=diaDe(x.data),dy=diaDe(y.data);if(dx!==dy)return dx.localeCompare(dy);return instanteDoRegistro(x)-instanteDoRegistro(y);}
+  var fal={};
+  Object.keys(grupos).forEach(function(k){
+    var g=grupos[k];if(!g.t.length||!g.r.length)return;
+    g.t.sort(ordem);g.r.sort(ordem);
+    var usada={};g.t.forEach(function(t){if(t.retornoId)usada[t.id]=1;});
+    g.r.forEach(function(r){
+      if(r.retornoDe)return;   /* vínculo gravado vale */
+      var d=diaDe(r.data),lim=diasAntesISO(d,DIAS_RETORNO_MSG),tr=instanteDoRegistro(r);
+      for(var i=g.t.length-1;i>=0;i--){
+        var t=g.t[i],dt=diaDe(t.data);
+        if(dt>d||(dt===d&&instanteDoRegistro(t)>tr))continue;
+        if(dt<lim)break;
+        if(usada[t.id])continue;
+        usada[t.id]=1;fal[t.id]=true;break;
+      }
+    });
+  });
+  __cvFalVer++;
+  __cvFal={loja:lojaAtual,na:atendimentos.length,vr:__verRetorno,ver:__cvFalVer,fal:fal};
+  return __cvFal;
 }
 /* O CLIENTE VOLTOU A FALAR em até 30 dias: outro atendimento passivo dele depois deste. */
 function cvVoltou(a){
@@ -51321,9 +51381,29 @@ function cvEhVenda(p){
 /* UMA VENDA CONTA UMA VEZ SÓ: ela vai para o ÚLTIMO contato do cliente antes dela, dentro dos
    30 dias — não importa de quem seja esse contato nem quem lançou o pedido. Por isso a busca
    olha TODOS os atendimentos do cliente, e não só os do filtro da tela. */
+/* 29/11 (regra dele): só é dono da venda o atendimento com CONVERSA DE VERDADE */
+function cvTeveConversa(a){
+  var i=cvIni(a);
+  if(i==="ativo")return cvFalou(a);
+  if(i==="passivo")return cvCanal(a)==="mensagem"?true:houveContato(a);
+  return houveContato(a);
+}
+/* a hora do pedido, quando dá para confiar (id no padrão do sistema, carimbo com hora ou campo hora);
+   sem ela, 0 — e aí compara só o dia, como antes */
+function cvInstantePedido(p){
+  if(!p)return 0;
+  var id=String(p.id||"");
+  if(/^[0-9a-z]{12,14}$/.test(id)){var t1=parseInt(id.slice(0,8),36);if(t1>1500000000000&&t1<4000000000000)return t1;}
+  var c=String(p.criadoEm||"");
+  if(/^[0-9]{4}-[0-9]{2}-[0-9]{2}[ T][0-9]{2}:[0-9]{2}/.test(c)){var t0=new Date(c.replace(" ","T")).getTime();if(t0)return t0;}
+  var h=String(p.hora||""),d=diaDe(p.data);
+  if(/^[0-9]{2}:[0-9]{2}$/.test(h)&&/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(d)){var t2=new Date(d+"T"+h+":00").getTime();if(t2)return t2;}
+  return 0;
+}
 var __cvDono=null;
 function cvDonoDasVendas(){
-  if(__cvDono&&__cvDono.loja===lojaAtual&&__cvDono.na===atendimentos.length&&__cvDono.np===pedidos.length)
+  var fv=cvIndiceFalados().ver;   /* 29/11: refaz quando a conta dos falados mudar */
+  if(__cvDono&&__cvDono.loja===lojaAtual&&__cvDono.na===atendimentos.length&&__cvDono.np===pedidos.length&&__cvDono.fv===fv)
     return __cvDono.mapa;
   var porCli={};
   atendimentos.forEach(function(a){
@@ -51337,15 +51417,18 @@ function cvDonoDasVendas(){
   var mapa={};
   pedidos.forEach(function(p){
     if(!cvEhVenda(p)||!p.clienteId)return;
-    var dp=diaDe(p.data),ini=diasAntesISO(dp,CV_DIAS),L=porCli[p.clienteId]||[],dono=null;
+    var dp=diaDe(p.data),ini=diasAntesISO(dp,CV_DIAS),L=porCli[p.clienteId]||[],dono=null,tp=cvInstantePedido(p);
+    /* do mais novo para o mais antigo: o primeiro com conversa de verdade e que não seja DEPOIS do pedido */
     for(var i=L.length-1;i>=0;i--){
       var dx=diaDe(L[i].data);
       if(dx>dp)continue;
       if(dx<ini)break;
+      if(dx===dp&&tp&&instanteDoRegistro(L[i])>tp)continue;
+      if(!cvTeveConversa(L[i]))continue;
       dono=L[i];break;
     }
     if(dono)mapa[p.id]=dono.id;});
-  __cvDono={loja:lojaAtual,na:atendimentos.length,np:pedidos.length,mapa:mapa};
+  __cvDono={loja:lojaAtual,na:atendimentos.length,np:pedidos.length,fv:fv,mapa:mapa};
   return mapa;
 }
 /* as vendas de cada atendimento, já sem repetir */
@@ -51566,7 +51649,8 @@ function cvLigar(){
   $("cvListaX").onclick=function(){$("cvLista").hidden=true;};
 }
 window.__cvMF={
-  canal:cvCanal,ini:cvIni,falou:cvFalou,voltou:cvVoltou,
+  canal:cvCanal,ini:cvIni,falou:cvFalou,voltou:cvVoltou,conversa:cvTeveConversa,
+  falados:function(){return cvIndiceFalados().fal;},
   dados:function(){return cvDados();},
   dono:function(){return cvDonoDasVendas();},
   aba:function(a){if(a){cvAba=a;renderCV();}return cvAba;},
@@ -69971,7 +70055,7 @@ async function salvarAtend__corpo(){
   /* 17/11: o cliente respondeu por mensagem — liga à tentativa que o sistema achar */
   try{
     var tRet=await ligarRetornoAutomatico(a);
-    if(tRet)setTimeout(function(){toast("Resposta ligada à mensagem enviada em "+dataBR(diaDe(tRet.data))+
+    if(tRet)setTimeout(function(){toast("Resposta ligada ao contato feito em "+dataBR(diaDe(tRet.data))+
       " por "+(tRet.colaborador||"—")+".");},600);
   }catch(eRt){console.warn("retorno",eRt);}
   editandoAt=null;marcarEdicao("atendForm",null);atendManutEq=null;atendAniv=null;
