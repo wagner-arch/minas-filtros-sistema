@@ -109,7 +109,7 @@
      Acrescentou numa, aparece na outra. */
   var CONFIG_GLOBAL = ["usuarios", "mensagens_zap", "grupos_produtos", "serie", "preco", "importacoes_catalogo",
     "tipos_atendimento", "motivos_finalizacao", "tipos_off", "motivos_off", "canais_tipo",
-    "pedido_tela_antiga"];   /* 09/11 (v529): a chave de emergência da tela do pedido vale para as duas empresas */
+    "pedido_tela_antiga", "serie_regra"];   /* 27/11: a regra de série é do catálogo, que é um só */   /* 09/11 (v529): a chave de emergência da tela do pedido vale para as duas empresas */
   function configGlobal(colecao, id) {
     return colecao === "config" && CONFIG_GLOBAL.indexOf(String(id || "")) >= 0;
   }
@@ -1354,6 +1354,54 @@
         !soContar
       );
       return (r && r.data) || {};
+    };
+
+    /* ---------- PEGAR A REQUISIÇÃO NO ALMOXARIFADO (27/11) ----------------
+       "Aceitar requisição" = "peguei". A conta do saldo e a gravação do
+       movimento acontecem na MESMA transação do banco, com o produto
+       travado, porque duas pessoas podem aceitar a última peça ao mesmo
+       tempo e o almoxarifado nunca pode ficar negativo. O destino e o
+       nome de quem pegou NÃO são passados daqui: o banco tira o destino
+       da própria requisição e o nome do login. Ver
+       supabase/requisicao-pegar.sql. */
+    adapter.requisicaoPegar = async function (loja, reqId, itens, data, series) {
+      if (!ehTexto(loja) || !ehTexto(reqId)) {
+        throw anotar(ErroBanco("requisicaoPegar(loja, reqId): os dois são obrigatórios.", "pegar no almoxarifado", null));
+      }
+      var r = conferir(
+        await comSessao(function () {
+          return rpc("requisicao_pegar", {
+            p_loja: loja, p_req_id: reqId,
+            p_itens: itens || [], p_data: data || "", p_series: series || {} });
+        }),
+        "pegar no almoxarifado",
+        true   /* muda o banco: entra no controle do banner de "não foi gravado" */
+      );
+      return (r && r.data) || {};
+    };
+
+    /* o saldo FRESCO de um produto num estoque, e quanto dele está
+       separado para encomenda. É com estes dois que a tela monta a
+       pergunta "O almoxarifado tem X. Pegar X agora?" antes de pegar. */
+    adapter.saldoFresco = async function (loja, produto, local) {
+      var r = conferir(
+        await comSessao(function () {
+          return rpc("est_saldo", { p_loja: loja, p_produto: produto, p_local: local });
+        }),
+        "ler o saldo do almoxarifado",
+        false
+      );
+      return Number((r && r.data) || 0);
+    };
+    adapter.reservadoEncomenda = async function (loja, produto, local) {
+      var r = conferir(
+        await comSessao(function () {
+          return rpc("est_reservado_encomenda", { p_loja: loja, p_produto: produto, p_local: local });
+        }),
+        "ler o que está separado para encomenda",
+        false
+      );
+      return Number((r && r.data) || 0);
     };
 
     /* -------------------- link de assinatura do cliente -------------------
