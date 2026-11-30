@@ -446,23 +446,31 @@ async function diagnosticoAvisos(loja: string) {
 }
 
 /* ===================== tempo desconectado hoje (30/11, "Pedir o WhatsApp conectado") ===================== */
-/* o mesmo horário padrão da tela (JORNADA_PADRAO): campo vazio na ficha usa este */
-const JORNADA_PADRAO = { entrada: "08:00", almocoIni: "12:00", almocoFim: "13:30", saida: "18:00" };
-function horaOk(h: unknown, padrao: string) { return /^\d{2}:\d{2}$/.test(String(h || "")) ? String(h) : padrao; }
+/* REGRA (ajuste dele, revisado pelo Oráculo): o tempo fora só conta ENTRE AS BATIDAS DE PONTO do dia —
+   da entrada à saída, tirando o almoço (da saída para o almoço à volta). Sem batida de entrada no dia
+   (férias, folga, atestado, feriado, fim de semana): não conta nada. "Bate ponto: não" na ficha: não calcula.
+   As batidas são lidas como a tela de ponto lê (horaQueConta = a "hora" de cada marcação, já com o ajuste
+   do Administrador), na coleção "pontos" do docs. Nada é gravado no ponto. */
 /* dia de hoje em Pará de Minas (sem horário de verão desde 2019: -03:00 fixo) */
 export function diaSP(agoraMs: number) { return new Date(agoraMs - 3 * 3600e3).toISOString().slice(0, 10); }
-/* minutos fora HOJE, só dentro do horário da ficha: entrada → início do almoço e fim do almoço → saída,
-   até agora; sábado e domingo não contam (decisão dele, 30/11). nunca = sem conexão nenhuma: fora o dia todo. */
-export function minutosForaHoje(periodos: { inicio: string; fim: string | null }[], ficha: any, agoraMs: number, nunca: boolean): number {
-  const hoje = diaSP(agoraMs);
-  const dia = new Date(hoje + "T12:00:00-03:00").getUTCDay();
-  if (dia === 0 || dia === 6) return 0;
-  const f = ficha || {};
-  const em = (h: string) => Date.parse(hoje + "T" + h + ":00-03:00");
-  const janelas = [
-    [em(horaOk(f.entrada, JORNADA_PADRAO.entrada)), em(horaOk(f.almocoIni, JORNADA_PADRAO.almocoIni))],
-    [em(horaOk(f.almocoFim, JORNADA_PADRAO.almocoFim)), em(horaOk(f.saida, JORNADA_PADRAO.saida))],
-  ].map(([a, b]) => [a, Math.min(b, agoraMs)]).filter(([a, b]) => b > a);
+function horaDaBatida(b: any): string | null { const h = b && b.hora ? String(b.hora) : ""; return /^\d{2}:\d{2}$/.test(h) ? h : null; }
+/* as faixas que contam hoje, pelas batidas: [início, fim] em ms. Sem entrada → nenhuma.
+   entrada+almoço+volta+saída → duas faixas; sem as do almoço → a faixa inteira; sem a saída → até agora;
+   saiu para o almoço e não voltou → só até a saída para o almoço. */
+export function faixasDoPonto(ponto: any, hoje: string, agoraMs: number): number[][] {
+  const em = (h: string | null) => (h ? Date.parse(hoje + "T" + h + ":00-03:00") : null);
+  const ci = em(horaDaBatida(ponto && ponto.checkin)), ai = em(horaDaBatida(ponto && ponto.almocoIni));
+  const af = em(horaDaBatida(ponto && ponto.almocoFim)), co = em(horaDaBatida(ponto && ponto.checkout));
+  if (ci === null) return [];
+  const fim = co !== null ? co : agoraMs;
+  let fx: number[][];
+  if (ai !== null && af !== null) fx = [[ci, ai], [af, fim]];
+  else if (ai !== null) fx = [[ci, co !== null ? Math.min(ai, co) : ai]];
+  else fx = [[ci, fim]];
+  return fx.map(([a, b]) => [a, Math.min(b, agoraMs)]).filter(([a, b]) => b > a);
+}
+/* minutos fora dentro das faixas. nunca = sem conexão nenhuma: fora desde a entrada. */
+export function minutosForaNasFaixas(periodos: { inicio: string; fim: string | null }[], faixas: number[][], agoraMs: number, nunca: boolean): number {
   /* períodos em ordem e juntos quando se encostam (nada conta duas vezes) */
   const ps = (nunca ? [{ ini: -Infinity, fim: agoraMs }] : (periodos || []).map((p) => ({
     ini: Date.parse(p.inicio), fim: p.fim ? Date.parse(p.fim) : agoraMs,
@@ -473,8 +481,27 @@ export function minutosForaHoje(periodos: { inicio: string; fim: string | null }
     if (u && p.ini <= u.fim) u.fim = Math.max(u.fim, p.fim); else juntos.push({ ...p });
   }
   let ms = 0;
-  for (const [a, b] of janelas) for (const p of juntos) ms += Math.max(0, Math.min(b, p.fim) - Math.max(a, p.ini));
+  for (const [a, b] of faixas) for (const p of juntos) ms += Math.max(0, Math.min(b, p.fim) - Math.max(a, p.ini));
   return Math.round(ms / 60000);
+}
+/* o tempo fora de uma pessoa hoje: { ponto: "ok" | "sem_ponto" | "nao_bate", minutosHoje } */
+export function tempoForaHoje(ficha: any, pontoDoDia: any, periodos: { inicio: string; fim: string | null }[], agoraMs: number, nunca: boolean) {
+  if (ficha && ficha.bateponto === "nao") return { ponto: "nao_bate", minutosHoje: null };
+  const faixas = faixasDoPonto(pontoDoDia, diaSP(agoraMs), agoraMs);
+  if (!pontoDoDia || !horaDaBatida(pontoDoDia.checkin)) return { ponto: "sem_ponto", minutosHoje: null };
+  return { ponto: "ok", minutosHoje: minutosForaNasFaixas(periodos, faixas, agoraMs, nunca) };
+}
+/* a empresa em que a pessoa bate ponto: a do cadastro (quem é "ambas" bate só na do próprio cadastro, v572);
+   cadastro sem empresa definida → vale o registro do dia que tiver a entrada */
+function lojaDoPontoSrv(perfil: any, ficha: any): string {
+  const ok = (l: unknown) => (l === "mf" || l === "wf" ? String(l) : "");
+  return ok(ficha && ficha.loja) || ok(perfil && perfil.loja);
+}
+/* o registro de ponto de hoje que vale para a pessoa: o da empresa em que ela bate, o que tiver a entrada */
+export function pontoDoDiaDe(registros: { loja: string; data: any }[], perfil: any, ficha: any) {
+  const lp = lojaDoPontoSrv(perfil, ficha), nome = perfil && perfil.nome;
+  const doDia = (registros || []).filter((x) => x && x.data && x.data.colaborador === nome && (!lp || x.loja === lp)).map((x) => x.data);
+  return doDia.find((x: any) => horaDaBatida(x.checkin)) || doDia[0] || null;
 }
 /* quem está marcado "Pedir o WhatsApp conectado" nesta empresa (o Administrador nunca recebe o pedido) e o tempo fora hoje */
 async function pedidosDaEmpresa(loja: string, P: any[], conexoes: any[]) {
@@ -483,13 +510,18 @@ async function pedidosDaEmpresa(loja: string, P: any[], conexoes: any[]) {
     .map((x: any) => ({ p: x, f: fs.find((u) => u && u.nome === x.nome) || null }))
     .filter((m) => m.f && m.f.zapPedir === true && m.f.ativo !== false && m.f.zapBloqueado !== true);
   if (!marcados.length) return [];
-  const agora = Date.now(), inicioDia = new Date(diaSP(agora) + "T00:00:00-03:00").toISOString();
+  const agora = Date.now(), hoje = diaSP(agora), inicioDia = new Date(hoje + "T00:00:00-03:00").toISOString();
   const { data: D } = await sb.from("whatsapp_desconexoes").select("user_id,inicio,fim")
     .in("user_id", marcados.map((m) => m.p.user_id)).or("fim.is.null,fim.gte." + inicioDia).limit(2000);
+  /* as batidas de hoje dos marcados: só LEITURA, a mesma coleção da tela de ponto */
+  const { data: PT, error: ePt } = await sb.from("docs").select("loja,data").eq("colecao", "pontos")
+    .eq("data->>data", hoje).in("data->>colaborador", marcados.map((m) => m.p.nome)).limit(500);
+  if (ePt) throw new Error("leitura do ponto: " + ePt.message);
   return marcados.map((m) => {
     const nunca = !conexoes.some((c: any) => c.user_id === m.p.user_id);
     const meus = (D || []).filter((d: any) => d.user_id === m.p.user_id);
-    return { nome: m.p.nome, nunca, minutosHoje: minutosForaHoje(meus, m.f, agora, nunca) };
+    const ponto = pontoDoDiaDe(PT || [], m.p, m.f);
+    return { nome: m.p.nome, nunca, ...tempoForaHoje(m.f, ponto, meus, agora, nunca) };
   });
 }
 
