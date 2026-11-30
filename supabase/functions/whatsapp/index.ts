@@ -214,6 +214,25 @@ function nomeInstancia(loja: string, uid: string) { return loja + "-" + uid.repl
 
 async function atualizarConexao(uid: string, campos: Record<string, unknown>) {
   await sb.from("whatsapp_conexoes").update({ ...campos, atualizado_em: new Date().toISOString() }).eq("user_id", uid);
+  if (typeof campos.situacao === "string") await anotarPeriodo(uid, campos.situacao === "conectado", campos.motivo as string);
+}
+/* "Pedir o WhatsApp conectado" (30/11): cada período fora (desconectado ou esperando o QR) fica em
+   whatsapp_desconexoes, com início e fim. Idempotente: conectado fecha o aberto; fora abre um, se não houver.
+   Falhar aqui nunca atrapalha conectar nem enviar. */
+async function anotarPeriodo(uid: string, conectado: boolean, motivo?: string | null) {
+  try {
+    const agora = new Date().toISOString();
+    if (conectado) {
+      await sb.from("whatsapp_desconexoes").update({ fim: agora }).eq("user_id", uid).is("fim", null);
+      return;
+    }
+    const { data: aberto } = await sb.from("whatsapp_desconexoes").select("id").eq("user_id", uid).is("fim", null).limit(1);
+    if (aberto && aberto.length) return;
+    const { data: c } = await sb.from("whatsapp_conexoes").select("loja").eq("user_id", uid).maybeSingle();
+    if (!c) return;
+    /* o índice único (um aberto por pessoa) segura duas chamadas ao mesmo tempo: a segunda só falha, sem estrago */
+    await sb.from("whatsapp_desconexoes").insert({ user_id: uid, loja: c.loja, inicio: agora, motivo: motivo ? String(motivo).slice(0, 120) : null });
+  } catch (e) { console.error("periodo desconectado", String((e as Error).message || e)); }
 }
 /* confere na Evolution e grava; caiu (estava conectado e não está mais) → aviso no sino */
 async function sincronizar(c: any) {
@@ -225,6 +244,8 @@ async function sincronizar(c: any) {
   if (e.situacao === "conectado" && c.situacao !== "conectado") { campos.conectado_em = new Date().toISOString(); campos.motivo = null; }
   if (caiu) { campos.desconectado_em = new Date().toISOString(); campos.aviso_visto = false; campos.motivo = "o WhatsApp desconectou"; }
   if (campos.situacao !== c.situacao || caiu || (e.numero && e.numero !== c.numero)) await atualizarConexao(c.user_id, campos);
+  /* continua fora sem mudar: garante o período aberto (conexões que já estavam fora antes de 30/11) */
+  else if (e.situacao !== "conectado") await anotarPeriodo(c.user_id, false, c.motivo);
   return { ...c, ...campos };
 }
 /* conexões criadas antes de 30/11 só ouviam "conexão": liga os avisos de mensagem uma vez */
@@ -424,6 +445,54 @@ async function diagnosticoAvisos(loja: string) {
   return { ok: true, evolution: v, esperado: EVENTOS, conexoes };
 }
 
+/* ===================== tempo desconectado hoje (30/11, "Pedir o WhatsApp conectado") ===================== */
+/* o mesmo horário padrão da tela (JORNADA_PADRAO): campo vazio na ficha usa este */
+const JORNADA_PADRAO = { entrada: "08:00", almocoIni: "12:00", almocoFim: "13:30", saida: "18:00" };
+function horaOk(h: unknown, padrao: string) { return /^\d{2}:\d{2}$/.test(String(h || "")) ? String(h) : padrao; }
+/* dia de hoje em Pará de Minas (sem horário de verão desde 2019: -03:00 fixo) */
+export function diaSP(agoraMs: number) { return new Date(agoraMs - 3 * 3600e3).toISOString().slice(0, 10); }
+/* minutos fora HOJE, só dentro do horário da ficha: entrada → início do almoço e fim do almoço → saída,
+   até agora; sábado e domingo não contam (decisão dele, 30/11). nunca = sem conexão nenhuma: fora o dia todo. */
+export function minutosForaHoje(periodos: { inicio: string; fim: string | null }[], ficha: any, agoraMs: number, nunca: boolean): number {
+  const hoje = diaSP(agoraMs);
+  const dia = new Date(hoje + "T12:00:00-03:00").getUTCDay();
+  if (dia === 0 || dia === 6) return 0;
+  const f = ficha || {};
+  const em = (h: string) => Date.parse(hoje + "T" + h + ":00-03:00");
+  const janelas = [
+    [em(horaOk(f.entrada, JORNADA_PADRAO.entrada)), em(horaOk(f.almocoIni, JORNADA_PADRAO.almocoIni))],
+    [em(horaOk(f.almocoFim, JORNADA_PADRAO.almocoFim)), em(horaOk(f.saida, JORNADA_PADRAO.saida))],
+  ].map(([a, b]) => [a, Math.min(b, agoraMs)]).filter(([a, b]) => b > a);
+  /* períodos em ordem e juntos quando se encostam (nada conta duas vezes) */
+  const ps = (nunca ? [{ ini: -Infinity, fim: agoraMs }] : (periodos || []).map((p) => ({
+    ini: Date.parse(p.inicio), fim: p.fim ? Date.parse(p.fim) : agoraMs,
+  }))).filter((p) => !isNaN(p.ini) && !isNaN(p.fim) && p.fim > p.ini).sort((x, y) => x.ini - y.ini);
+  const juntos: { ini: number; fim: number }[] = [];
+  for (const p of ps) {
+    const u = juntos[juntos.length - 1];
+    if (u && p.ini <= u.fim) u.fim = Math.max(u.fim, p.fim); else juntos.push({ ...p });
+  }
+  let ms = 0;
+  for (const [a, b] of janelas) for (const p of juntos) ms += Math.max(0, Math.min(b, p.fim) - Math.max(a, p.ini));
+  return Math.round(ms / 60000);
+}
+/* quem está marcado "Pedir o WhatsApp conectado" nesta empresa (o Administrador nunca recebe o pedido) e o tempo fora hoje */
+async function pedidosDaEmpresa(loja: string, P: any[], conexoes: any[]) {
+  const fs = await fichas();
+  const marcados = (P || []).filter((x: any) => x.ativo !== false && x.funcao !== "Administrador" && (x.loja === loja || x.ambas === true))
+    .map((x: any) => ({ p: x, f: fs.find((u) => u && u.nome === x.nome) || null }))
+    .filter((m) => m.f && m.f.zapPedir === true && m.f.ativo !== false && m.f.zapBloqueado !== true);
+  if (!marcados.length) return [];
+  const agora = Date.now(), inicioDia = new Date(diaSP(agora) + "T00:00:00-03:00").toISOString();
+  const { data: D } = await sb.from("whatsapp_desconexoes").select("user_id,inicio,fim")
+    .in("user_id", marcados.map((m) => m.p.user_id)).or("fim.is.null,fim.gte." + inicioDia).limit(2000);
+  return marcados.map((m) => {
+    const nunca = !conexoes.some((c: any) => c.user_id === m.p.user_id);
+    const meus = (D || []).filter((d: any) => d.user_id === m.p.user_id);
+    return { nome: m.p.nome, nunca, minutosHoje: minutosForaHoje(meus, m.f, agora, nunca) };
+  });
+}
+
 /* ===================== faxina ===================== */
 async function faxina() {
   const { data: L } = await sb.from("whatsapp_conexoes").select("*");
@@ -539,7 +608,7 @@ Deno.serve(async (req) => {
       case "lista": {
         if (p.funcao !== "Administrador" || !lojaPermitida(p, loja)) throw new Recusa("Só o Administrador vê as conexões.");
         const { data: L } = await sb.from("whatsapp_conexoes").select("*");
-        const { data: P } = await sb.from("perfis").select("user_id,nome,loja,ambas,ativo");
+        const { data: P } = await sb.from("perfis").select("user_id,nome,funcao,loja,ambas,ativo");
         const perf: Record<string, any> = {};
         (P || []).forEach((x: any) => { perf[x.user_id] = x; });
         const daqui = (L || []).filter((c: any) => c.loja === loja || (perf[c.user_id] && perf[c.user_id].ambas === true));
@@ -550,8 +619,11 @@ Deno.serve(async (req) => {
         const daEmpresa = (P || []).filter((x: any) => x.ativo !== false && (x.loja === loja || x.ambas === true));
         const bloqueados = daEmpresa.filter((x: any) => { const f = fs.find((u) => u && u.nome === x.nome); return f && f.zapBloqueado === true; })
           .map((x: any) => x.nome);
+        /* 30/11: quem está marcado "Pedir o WhatsApp conectado" e quanto ficou fora hoje (a lista não falha por isso) */
+        let pedidos: unknown[] = [];
+        try { pedidos = await pedidosDaEmpresa(loja, P || [], L || []); } catch (e) { console.error("pedidos", String((e as Error).message || e)); }
         return resp({ ok: true, conexoes: out.map((c) => ({ nome: c.nome, ...publico(c) })),
-          marcados: daEmpresa.map((x: any) => x.nome).filter((n: string) => bloqueados.indexOf(n) < 0), bloqueados });
+          marcados: daEmpresa.map((x: any) => x.nome).filter((n: string) => bloqueados.indexOf(n) < 0), bloqueados, pedidos });
       }
       case "diagnostico_avisos": {
         /* 30/11: só LÊ da Evolution (versão e avisos guardados em cada conexão); não muda nada */
