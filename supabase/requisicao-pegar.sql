@@ -251,6 +251,47 @@ comment on function public.est_pede_serie(text, text) is
 -- reservadoEncomendaLocal de hoje: só o item cuja mercadoria já CHEGOU
 -- (enc.sit = 'chegou'), que ainda não foi entregue, no estoque pedido.
 -- Pedido de ensaio não conta.
+-- A RESERVA PARCIAL SEGURA DE VERDADE (30/11/2026, v632, decisão dele)
+--
+-- O QUE MUDOU, e por quê:
+--   Até a v631 esta conta só somava o item com a situação 'chegou', isto é, a
+--   encomenda que fechou INTEIRA. Chegando 3 de 5, o sistema gravava
+--   qtdRes = 3 e NINGUÉM segurava essas 3: elas apareciam disponíveis e saíam
+--   do almoxarifado na primeira requisição, levando a peça do cliente que já
+--   pagou o sinal. Agora conta o qtdRes de TODA encomenda viva, fechada ou
+--   parcial — exatamente o que o reservadoEncomendaLocal do sistema faz.
+--   A conta das duas pontas tem de dar IGUAL: é por ela que o aceite da
+--   requisição (requisicao_pegar, abaixo) decide quanto dá para levar, e é a
+--   mesma que a tela mostra. Divergindo, a tela diz uma coisa e o banco faz
+--   outra.
+--
+-- AS TRÊS PROTEÇÕES QUE ENTRARAM COM ELA (pedidas por ele em 30/11):
+--   · pedido CANCELADO não segura peça nenhuma (status 'Cancelada' ou a marca
+--     cancelado), nem item com a situação 'cancelado';
+--   · item que deixou de ser encomenda (enc.on falso — o "Tirar de sob
+--     encomenda" e o "Atender pelo estoque") não segura nada;
+--   · entregue, retirado ou instalado (entregueEm) já saiu do estoque na
+--     entrega, então não segura mais.
+--   A loja entra em toda linha da conta: Minas Filtros e WF nunca se misturam.
+--
+-- Cópia da função anterior antes de aplicar:
+--   create schema if not exists backup;
+--   create or replace function backup.est_reservado_encomenda_20261130(
+--     p_loja text, p_produto text, p_local text) returns numeric
+--   language sql stable as $corpo$
+--     select coalesce(sum(coalesce((i->'enc'->>'qtdRes')::numeric, 0)), 0)
+--       from public.docs p,
+--            lateral jsonb_array_elements(coalesce(p.data->'itens','[]'::jsonb)) i
+--      where p.colecao = 'pedidos' and p.loja = p_loja
+--        and coalesce(p.data->>'teste','') <> 'true'
+--        and not exists(select 1 from public.docs c
+--                        where c.colecao = 'clientes' and c.id = p.data->>'clienteId'
+--                          and coalesce(c.data->>'teste','') = 'true')
+--        and i->>'pid' = p_produto
+--        and coalesce(i->'enc'->>'sit','aguardando') = 'chegou'
+--        and coalesce(i->'enc'->>'local','') = p_local
+--        and coalesce(i->'enc'->>'entregueEm','') = '';
+--   $corpo$;
 create or replace function public.est_reservado_encomenda(p_loja text, p_produto text, p_local text)
 returns numeric language sql stable as $$
   select coalesce(sum(coalesce((i->'enc'->>'qtdRes')::numeric, 0)), 0)
@@ -262,14 +303,21 @@ returns numeric language sql stable as $$
      and not exists(select 1 from public.docs c
                      where c.colecao = 'clientes' and c.id = p.data->>'clienteId'
                        and coalesce(c.data->>'teste','') = 'true')
+     -- pedido cancelado não segura peça (30/11)
+     and coalesce(p.data->>'status','') <> 'Cancelada'
+     and coalesce(p.data->>'cancelado','') <> 'true'
      and i->>'pid' = p_produto
-     and coalesce(i->'enc'->>'sit','aguardando') = 'chegou'
+     -- é encomenda viva? (enc.on, e a situação não é 'cancelado')
+     and coalesce(i->'enc'->>'on','') = 'true'
+     and coalesce(i->'enc'->>'sit','aguardando') <> 'cancelado'
+     -- a reserva, inteira OU PARCIAL, naquele estoque
+     and coalesce((i->'enc'->>'qtdRes')::numeric, 0) > 0
      and coalesce(i->'enc'->>'local','') = p_local
      and coalesce(i->'enc'->>'entregueEm','') = '';
 $$;
 
 comment on function public.est_reservado_encomenda(text, text, text) is
-  'Quantas unidades estão separadas para encomenda naquele estoque, igual ao reservadoEncomendaLocal do sistema. 27/11/2026.';
+  'Quantas unidades estão separadas para encomenda naquele estoque, igual ao reservadoEncomendaLocal do sistema: a reserva INTEIRA e a PARCIAL, sem pedido cancelado, item cancelado, item que deixou de ser encomenda nem o que já foi entregue. 30/11/2026 (v632).';
 
 
 -- O QUE NÃO É DE PRATELEIRA (30/11, decisão dele): plano e serviço são

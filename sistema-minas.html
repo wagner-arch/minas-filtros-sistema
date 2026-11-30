@@ -20180,6 +20180,14 @@ function addItem(){
   var ehEncForm=encEscolhidaNoForm();
   var gar=$("v_gar").value, serie=pedeSerieProduto(p)?$("v_serie").value.trim():"", qtd=parseInt($("v_qtd").value,10)||0;
   if(!(qtd>=1)){toast("Informe a quantidade.");try{$("v_qtd").focus();}catch(e){}return;}
+  /* v632 (decisão dele, 30/11): só se encomenda o que o estoque não atende. A opção já nem
+     aparece nesse caso; isto é a trava por dentro, para o saldo que mudou enquanto a tela
+     estava aberta — o item não entra errado. */
+  if(ehEncForm&&!encomendaNecessaria(p.id,qtd)){
+    toast("Há "+livreEncEst(p.id,true)+" de "+(p.cod||p.nome)+" no almoxarifado e na Loja: esta venda sai do estoque, não por encomenda.");
+    try{opcaoEncomendaEst();notaEstoqueItem();}catch(eOp){}
+    return;
+  }
   var equipId=($("v_equip")&&!$("v_equipWrap").hidden)?$("v_equip").value:"";
   if(faltaRespEqEnd()){
     toast("Falta responder: este aparelho continua instalado no endereço mostrado?");
@@ -20308,7 +20316,9 @@ function addItem(){
   if(ehEncForm)for(var ie=idxAntes;ie<itens.length;ie++){
     var itE=itens[ie];
     if(!itE||ehPlano(itE)||ehServico(itE))continue;
-    if(marcarItemEncomenda(itE,true))nomesEnc.push((itE.qtd||1)+"× "+itE.nome);
+    /* v632: a trava do saldo foi conferida no alto do addItem, antes de o item entrar — aqui
+       ela não se repete, senão o acessório que vem junto e TEM saldo sairia da encomenda */
+    if(marcarItemEncomenda(itE,true,{junto:true}))nomesEnc.push((itE.qtd||1)+"× "+itE.nome);
   }
   var locEst=localItemForm(),euEst=euNoEstoque();
   var estAuto=regraNovaEstoque()&&String(($("v_estoque")||{}).value||"meu")==="meu";
@@ -22019,7 +22029,8 @@ function calcular(){
     var it=itens[+b.getAttribute("data-encmk")];if(!it)return;
     var liga=!ehEncomenda(it);
     if(!marcarItemEncomenda(it,liga)){
-      toast(liga?"Este produto não pode ser vendido sob encomenda."
+      /* v632: o motivo vem do marcador — pode ser o produto, ou o estoque que atende */
+      toast(liga?(motivoEncRecusa||"Este produto não pode ser vendido sob encomenda.")
         :"Esta encomenda já foi pedida à fábrica: o cancelamento é feito na tela Encomendas.");
       return;
     }
@@ -25749,16 +25760,55 @@ function semEstoqueNaEmpresa(pid){
   if(!pid)return false;
   return locaisDaEmpresaEst().every(function(l){return (saldoEm(pid,l)||0)<=0;});
 }
+/* ===== v632 (30/11, decisão dele): SÓ SE ENCOMENDA O QUE O ESTOQUE NÃO ATENDE =====
+   Até a v631 dava para marcar "Sob encomenda" com a peça na prateleira: a opção aparecia sempre
+   que o produto PODIA ser encomenda, e o estoque zerado era só um aviso. Agora a opção só existe
+   quando o estoque NÃO cobre a quantidade pedida.
+   QUAL ESTOQUE CONTA (decisão dele, 30/11): só o ALMOXARIFADO e o ESTOQUE DA LOJA da empresa
+   aberta. A caixinha de técnico NÃO conta — a peça que só existe lá não atende o balcão, e a
+   venda por encomenda continua valendo. Não é o locaisDaEmpresaEst, que é a conta do aviso
+   antigo (aquele olhava a empresa inteira).
+   E conta o DISPONÍVEL, não o saldo cru: saldo − separado para encomenda − o que já está no
+   carrinho desta venda. Requisição pendente não desconta nada (v628: ela não segura peça). */
+function locaisEncEst(){return [LOC_EMPRESA,locLoja(lojaAtual)];}
+/* o disponível do almoxarifado + Loja para este produto; cada estoque conta no mínimo zero,
+   para um negativo de um lugar não comer o saldo do outro */
+function livreEncEst(pid,comCarrinho){
+  if(!pid)return 0;
+  return locaisEncEst().reduce(function(t,l){
+    var res=0,car=0;
+    try{res=(reservasDe(l)[pid])||0;}catch(e){res=0;}
+    /* o carrinho desta venda conta, mas o item SOB ENCOMENDA dele não: encomenda não sai de
+       estoque nenhum (é o mesmo corte do itensDeEstoque) */
+    if(comCarrinho){try{
+      car=(itens||[]).filter(function(i){
+        return i&&i.pid===pid&&!ehEncomenda(i)&&!ehPlano(i)&&!ehServico(i)&&locItemCarrinho(i)===l;})
+        .reduce(function(a,i){return a+(+i.qtd||0)-((i.usoEstoque&&+i.usoEstoque.req)||0);},0);
+    }catch(e2){car=0;}}
+    return t+Math.max(0,(saldoEm(pid,l)||0)-res-car);
+  },0);
+}
+/* precisa ser encomenda? o disponível do almoxarifado + Loja não cobre a quantidade */
+function encomendaNecessaria(pid,qtd){
+  if(!pid)return false;
+  return livreEncEst(pid,true)<Math.max(1,+qtd||1);
+}
 function encEscolhidaNoForm(){
   var e=$("v_estoque");
   return !!(e&&String(e.value||"")===EST_SOB_ENCOMENDA&&formPodeEncomenda());
+}
+/* v632: o produto escolhido pode E precisa ser encomenda? A opção só aparece com os dois */
+function formPrecisaEncomenda(){
+  var p=produtoDoFormVenda();
+  if(!p||!formPodeEncomenda())return false;
+  return encomendaNecessaria(p.id,qtdDoForm());
 }
 /* acrescenta (ou tira) a opção no fim da lista, seja qual for o caminho que a montou */
 function opcaoEncomendaEst(){
   var s=$("v_estoque");if(!s)return;
   var ja=null;
   Array.prototype.forEach.call(s.options,function(o){if(o.value===EST_SOB_ENCOMENDA)ja=o;});
-  if(!formPodeEncomenda()){
+  if(!formPrecisaEncomenda()){
     if(ja){var era=(s.value===EST_SOB_ENCOMENDA);ja.parentNode.removeChild(ja);if(era)s.value="meu";}
     return;
   }
@@ -25776,7 +25826,7 @@ function opcoesEstoqueItem(){
   var antEnc=(($("v_estoque")||{}).value===EST_SOB_ENCOMENDA);
   opcoesEstoqueItem__base();
   opcaoEncomendaEst();
-  if(antEnc&&formPodeEncomenda()){try{$("v_estoque").value=EST_SOB_ENCOMENDA;}catch(e){}
+  if(antEnc&&formPrecisaEncomenda()){try{$("v_estoque").value=EST_SOB_ENCOMENDA;}catch(e){}
     var w=$("v_estoqueWrap");if(w)w.hidden=false;}
 }
 function opcoesEstoqueItem__base(){
@@ -25858,10 +25908,16 @@ function notaEstoqueItem(){
     el.innerHTML="<b>O item entra como encomenda: não precisa ter estoque.</b>";
     return;
   }
-  /* v611: a peça não existe em lugar nenhum da empresa — só avisa; quem escolhe é o vendedor */
-  var semEst=(formPodeEncomenda()&&semEstoqueNaEmpresa(p.id))
-    ? '<div class="note warn" style="margin:6px 0"><b>Sem estoque na empresa.</b> Se for vender assim, escolha "Sob encomenda".</div>'
-    : "";
+  /* v611: a peça não existe em lugar nenhum da empresa — só avisa; quem escolhe é o vendedor.
+     v632: o aviso passou a falar a mesma língua da opção — o que conta é o disponível do
+     almoxarifado e da Loja contra a QUANTIDADE pedida, não o estoque zerado da empresa. */
+  var semEst="";
+  if(formPodeEncomenda()){
+    var qEnc=qtdDoForm(),livEnc=livreEncEst(p.id,true);
+    if(livEnc<qEnc)semEst='<div class="note warn" style="margin:6px 0"><b>'+
+      (livEnc>0?"O almoxarifado e a Loja têm "+livEnc+" de "+qEnc+".":"Sem estoque no almoxarifado e na Loja.")+
+      '</b> Se for vender assim, escolha "Sob encomenda".</div>';
+  }
   var ops=[],s=$("v_estoque");
   if(s)Array.prototype.forEach.call(s.options,function(o){
     if(o.value===EST_SOB_ENCOMENDA){if(!o.__base)o.__base=o.textContent;o.textContent=o.__base;return;}
@@ -26211,8 +26267,16 @@ function diasEncomenda(p){
 /* o texto da situação, com a previsão quando há */
 function textoSitEnc(i){
   var k=sitEnc(i),t=rotuloSitEnc(k);
+  /* v632: a encomenda que vai ser atendida pelo almoxarifado não espera mais a fábrica */
+  if((k==="aguardando"||k==="fabrica")&&atendendoPeloEstoque(i))return "Atendido pelo estoque";
   if(k==="fabrica"&&i.enc&&i.enc.previsao)t+=" · previsão "+dataBR(i.enc.previsao);
   return t;
+}
+/* v632: a parte já guardada de uma encomenda que ainda não fechou */
+function textoParcialEnc(i){
+  if(!i||!ehEncomenda(i))return "";
+  if(!(qtdResEnc(i)>0)||faltaResEnc(i)<=0)return "";
+  return qtdResEnc(i)+" de "+(i.qtd||1)+" reservados";
 }
 function classeSitEnc(i){
   var k=sitEnc(i);
@@ -26225,7 +26289,10 @@ function classeSitEnc(i){
 }
 function pillEnc(i){
   if(!ehEncomenda(i))return "";
+  var parc=textoParcialEnc(i);
   return '<span class="pill '+classeSitEnc(i)+'">'+esc(textoSitEnc(i))+"</span>"+
+    /* v632: a reserva parcial segura peça, então ela aparece na etiqueta */
+    (parc?' <span class="pill p-ok">'+esc(parc)+"</span>":"")+
     (encAtrasada(i)?' <span class="pill p-crit">atrasada</span>':"")+
     /* v607 */
     (faltaSerieEnc(i)?' <span class="pill p-crit">falta a série</span>':"");
@@ -26240,11 +26307,26 @@ function anotarEnc(i,texto,extra){
   i.enc.hist=(i.enc.hist||[]).concat([Object.assign({texto:texto,por:usuarioAtual,quando:agoraCarimbo()},extra||{})]);
   if(i.enc.hist.length>60)i.enc.hist=i.enc.hist.slice(-60);
 }
-function marcarItemEncomenda(i,on){
+/* v632: por que o item não pôde virar encomenda — a tela mostra este texto, para não ficar
+   dizendo "não pode ser vendido sob encomenda" quando o motivo é outro */
+var motivoEncRecusa="";
+/* opc.junto = o item veio JUNTO com um produto que já entrou como encomenda (produto composto,
+   v611) ou já foi conferido pela tela: a trava do saldo não se repete nele, senão o acessório
+   que tem saldo ficaria fora da encomenda do aparelho que não tem. */
+function marcarItemEncomenda(i,on,opc){
+  motivoEncRecusa="";
   if(!i)return false;
   if(on){
-    if(!podeSerEncomenda(i))return false;
+    if(!podeSerEncomenda(i)){motivoEncRecusa="Este produto não pode ser vendido sob encomenda.";return false;}
     if(ehEncomenda(i))return true;
+    /* v632 (decisão dele, 30/11): SÓ SE ENCOMENDA O QUE O ESTOQUE NÃO ATENDE. A trava mora aqui,
+       num lugar só: vale para a escolha do campo "Sai de qual estoque", para o botão da linha do
+       item e para qualquer caminho que venha depois. */
+    var qEnc=Math.max(1,+(i.qtd||1)),livEnc=livreEncEst(i.pid,true);
+    if(!(opc&&opc.junto)&&livEnc>=qEnc){
+      motivoEncRecusa="Há "+livEnc+" no almoxarifado e na Loja: esta venda sai do estoque, não por encomenda.";
+      return false;
+    }
     if(i.enc)i.enc.on=true;else i.enc=novaEncItem();
     i.enc.sit="aguardando";
     /* sem estoque de origem, sem série e sem uso decidido: nada sai do estoque agora */
@@ -26255,6 +26337,11 @@ function marcarItemEncomenda(i,on){
   if(!i.enc)return true;
   if(sitEnc(i)!=="aguardando")return false;   /* já pedido à fábrica: desmarcar é cancelamento (Parte 3) */
   i.enc.on=false;
+  /* v632 (protecão dele, 30/11): nada fica preso a uma encomenda que não existe mais */
+  if(qtdResEnc(i)>0){
+    anotarEnc(i,"A reserva de "+qtdResEnc(i)+" foi solta: o item deixou de ser sob encomenda");
+    i.enc.qtdRes=0;delete i.enc.local;
+  }
   anotarEnc(i,"Deixou de ser sob encomenda");
   return true;
 }
@@ -26437,6 +26524,10 @@ function montarFiltrosEnc(){
 }
 function renderEncomendas(){
   var b=$("encCorpo");if(!b)return;
+  /* v632: a requisição do "Atender pelo estoque" que foi recusada ou cancelada devolve o item
+     para onde estava. A conferência roda aqui; achando algo, desenha de novo uma vez (achando
+     nada, não desenha — não há volta sem fim). */
+  try{conferirReqsEncomenda().then(function(n){if(n)try{renderEncomendas();renderSino();}catch(eR){}});}catch(eC){}
   montarFiltrosEnc();
   var f={sit:($("encSit")||{}).value||"",pid:($("encProd")||{}).value||"",
     busca:($("encBusca")||{}).value||"",atrasadas:!!(($("encAtr")||{}).value)};
@@ -26487,6 +26578,8 @@ function renderEncomendas(){
         "<td>"+esc(x.p.cliente||"—")+"</td><td>"+esc(x.p.numero||"—")+"</td><td>"+esc(x.p.vendedor||"—")+"</td>"+
         "<td>"+esc(dataCurta(dataVendaEnc(x.p)))+"</td>"+
         "<td>"+pillEnc(it)+
+          /* v632: o estoque cobre tudo — dá para atender sem esperar a fábrica */
+          avisoAtenderEncHtml(x.p,it,x.chave,podeTocar)+
           (fsr&&podeTocar?' <button class="btn sm" type="button" data-encser1="'+esc(x.chave)+'">Informar a série</button>':"")+
           /* v608: desistência e troca de produto */
           (podeAlterarEncomenda(x.p)&&encAberta(it)&&!encEntregue(it)
@@ -26524,6 +26617,9 @@ function ligarEncomendas(){
     b4.onclick=function(){abrirDesistenciaEnc(b4.getAttribute("data-encdes"));};});
   Array.prototype.forEach.call(w.querySelectorAll("[data-enctro]"),function(b5){
     b5.onclick=function(){abrirTrocaEnc(b5.getAttribute("data-enctro"));};});
+  /* v632: atender pelo estoque, sem esperar a fábrica */
+  Array.prototype.forEach.call(w.querySelectorAll("[data-encest]"),function(b6){
+    b6.onclick=function(){atenderEncPeloEstoque(b6.getAttribute("data-encest"));};});
 }
 /* o quadro das encomendas — um só, usado pelos dois caminhos */
 function quadroEnc(){
@@ -26933,6 +27029,10 @@ function encChegou(i){return ehEncomenda(i)&&sitEnc(i)==="chegou";}
 /* as encomendas esperando ESTE produto, na ordem da data da venda (a ordem manual vence) */
 function encomendasEsperandoProduto(pid){
   return encomendasDaEmpresa().filter(function(x){
+    /* v632: a encomenda que já está sendo ATENDIDA PELO ESTOQUE sai da fila da nota — ela não
+       espera mais a fábrica. O pedido à fábrica dela continua, e o que chegar fica livre no
+       estoque (ou vai para a próxima encomenda da fila). Decisão dele, 30/11. */
+    if(atendendoPeloEstoque(x.it))return false;
     return x.it.pid===pid&&encEsperando(x.it)&&faltaResEnc(x.it)>0;
   }).sort(function(a,b){
     var oa=(a.it.enc&&a.it.enc.ordem),ob=(b.it.enc&&b.it.enc.ordem);
@@ -26940,15 +27040,27 @@ function encomendasEsperandoProduto(pid){
     return String(dataVendaEnc(a.p)).localeCompare(String(dataVendaEnc(b.p)))||(+a.p.numero||0)-(+b.p.numero||0);
   });
 }
+/* ===== v632 (30/11, decisão dele): A RESERVA PARCIAL SEGURA DE VERDADE =====
+   Até a v631 a conta só olhava o item com a situação "chegou", isto é, a encomenda que fechou
+   inteira. Chegando 3 de 5, o sistema gravava qtdRes = 3 e NÃO segurava nada: as 3 apareciam
+   disponíveis e qualquer um as requisitava, levando a peça do cliente que já pagou o sinal.
+   Agora conta o qtdRes de TODA encomenda viva, fechada ou parcial.
+   E a reserva morre com o pedido: pedido CANCELADO e item cancelado não seguram peça nenhuma
+   (protecão pedida por ele em 30/11) — a função est_reservado_encomenda do banco conta igual. */
+function pedidoSeguraEnc(p){
+  return !!p&&p.loja===lojaAtual&&!ehTeste(p)&&p.status!=="Cancelada"&&!p.cancelado;
+}
+function itemSeguraEnc(i){
+  return ehEncomenda(i)&&qtdResEnc(i)>0&&sitEnc(i)!=="cancelado"&&!(i.enc&&i.enc.entregueEm);
+}
 /* quantas unidades deste produto estão reservadas para encomenda naquele estoque */
 function reservadoEncomendaLocal(local){
   var r={};
   (pedidos||[]).forEach(function(p){
-    if(!p||p.loja!==lojaAtual||ehTeste(p))return;
+    if(!pedidoSeguraEnc(p))return;
     (p.itens||[]).forEach(function(i){
-      if(!encChegou(i))return;
-      if(((i.enc&&i.enc.local)||"")!==local)return;
-      if(i.enc.entregueEm)return;   /* já saiu do estoque na entrega */
+      if(!itemSeguraEnc(i))return;
+      if(((i.enc&&i.enc.local)||"")!==local)return;   /* já saiu do estoque na entrega: itemSeguraEnc */
       r[i.pid]=(r[i.pid]||0)+qtdResEnc(i);
     });
   });
@@ -26958,11 +27070,11 @@ function reservadoEncomendaLocal(local){
 function encomendasReservadasDe(pid,local){
   var out=[];
   (pedidos||[]).forEach(function(p){
-    if(!p||p.loja!==lojaAtual||ehTeste(p))return;
+    if(!pedidoSeguraEnc(p))return;
     (p.itens||[]).forEach(function(i,ix){
-      if(!encChegou(i)||i.pid!==pid)return;
+      /* v632: a parcial também aparece na tela de saldo — ela segura peça */
+      if(!itemSeguraEnc(i)||i.pid!==pid)return;
       if(local&&((i.enc&&i.enc.local)||"")!==local)return;
-      if(i.enc.entregueEm)return;
       out.push({p:p,it:i,ix:ix,chave:p.id+"|"+ix});
     });
   });
@@ -26971,16 +27083,243 @@ function encomendasReservadasDe(pid,local){
 function textoReservaEnc(pid,local){
   var l=encomendasReservadasDe(pid,local);
   if(!l.length)return "";
-  return "reservado para encomenda · "+l.map(function(x){return "pedido "+(x.p.numero||"");}).join(" · ");
+  return "reservado para encomenda · "+l.map(function(x){
+    return "pedido "+(x.p.numero||"")+(faltaResEnc(x.it)>0?" (parcial: "+qtdResEnc(x.it)+" de "+(x.it.qtd||1)+")":"");}).join(" · ");
+}
+/* ===== v632 (30/11, pedido dele): ATENDER PELO ESTOQUE ======================================
+   A encomenda está esperando a fábrica e a peça apareceu no estoque (o técnico devolveu, chegou
+   outra nota, a contagem acertou). Não faz sentido o cliente esperar.
+   O AVISO e o BOTÃO só aparecem quando o estoque cobre a quantidade INTEIRA do item. Cobrindo
+   parte, nada aparece — o item continua sob encomenda inteiro (decisão dele, 30/11).
+   A CONTA (aprovada por ele):
+     livre = (almoxarifado: saldo − separado para encomenda) + (Estoque da Loja: idem)
+     meu   = o que JÁ está reservado para ESTE item, se a reserva está num desses dois estoques
+     cobre = (meu + livre) >= encomendado (a quantidade viva, sem a parte cancelada)
+   A caixinha de técnico não entra, e requisição pendente não desconta nada (v628).
+   POR DENTRO o item CONTINUA na máquina da encomenda — só troca a origem: em vez da fábrica, a
+   peça vem do almoxarifado por uma requisição amarrada ao pedido e ao item. No "peguei" ela
+   entra na caixinha de quem vende e o item fica "Chegou · reservado" lá, igual a quando a
+   fábrica entrega, e a ENTREGA ao cliente segue o caminho que já existe (baixa do estoque,
+   pedido quitado, série, histórico). Assim nenhuma peça sai da empresa sem baixa.
+   NADA FICA GUARDADO antes do "peguei": a reserva é solta na hora do botão, e vale a regra da
+   v628 — quem pegar primeiro leva. */
+function cobreEncPeloEstoque(p,it){
+  var nao={cobre:false,meu:0,livre:0,livreAlmox:0,livreLoja:0,total:0,q:0};
+  if(!p||!it||!ehEncomenda(it))return nao;
+  if(!pedidoSeguraEnc(p))return nao;              /* pedido cancelado não atende nada */
+  if(!encEsperando(it))return nao;                /* já chegou, foi entregue ou cancelado */
+  if(atendendoPeloEstoque(it))return nao;         /* já tem requisição aberta */
+  var q=qtdVivaEnc(it);
+  if(!(q>0))return nao;
+  var loc=(it.enc&&it.enc.local)||"";
+  var meu=(qtdResEnc(it)>0&&locaisEncEst().indexOf(loc)>=0)?qtdResEnc(it):0;
+  var lA=0,lL=0;
+  try{lA=Math.max(0,(saldoEm(it.pid,LOC_EMPRESA)||0)-((reservasDe(LOC_EMPRESA)[it.pid])||0));}catch(e1){lA=0;}
+  try{var lj=locLoja(lojaAtual);lL=Math.max(0,(saldoEm(it.pid,lj)||0)-((reservasDe(lj)[it.pid])||0));}catch(e2){lL=0;}
+  var total=meu+lA+lL;
+  return {cobre:total>=q,meu:meu,livre:lA+lL,livreAlmox:lA,livreLoja:lL,total:total,q:q};
+}
+/* está sendo atendido pelo estoque agora? (a marca fica no item, nada se apaga) */
+function atendendoPeloEstoque(it){
+  var a=it&&it.enc&&it.enc.atendeEstoque;
+  return !!(a&&!a.encerrado);
+}
+/* o texto do aviso — com reserva, a soma aparece aberta (pedido dele, 30/11) */
+function textoCobreEnc(c){
+  var t=(c.meu>0)
+    ? "Já há os "+c.total+" no estoque ("+c.meu+" reservados + "+c.livre+" livres)"
+    : "Há "+c.total+" disponíveis no estoque";
+  return t+" — não precisa esperar a fábrica."+
+    (c.livreLoja>0?" ("+c.livreLoja+" no Estoque da Loja: o almoxarifado transfere.)":"");
+}
+/* o saldo caiu entre o desenho da tela e o clique */
+function textoCaiuEnc(c){
+  return "Já não há os "+c.q+" no estoque"+
+    (c.meu>0?" ("+c.meu+" reservados + "+c.livre+" livres)":"")+
+    ": tem "+c.total+" de "+c.q+". O item continua sob encomenda.";
+}
+/* de quem é a caixinha que vai receber a peça: quem entrega a venda (o instalador na
+   instalação, senão quem vende) — sempre na empresa do pedido */
+function locAtenderEnc(p){return locColab(responsavelVenda(p)||usuarioAtual);}
+/* o aviso com o botão, para a tela Encomendas e para a ficha do pedido */
+function avisoAtenderEncHtml(p,it,chave,podeTocar){
+  var c=cobreEncPeloEstoque(p,it);
+  if(!c.cobre)return "";
+  return '<div class="note warn" style="margin-top:6px">'+esc(textoCobreEnc(c))+
+    (podeTocar?' <button class="btn sm" type="button" data-encest="'+esc(chave)+'">Atender pelo estoque</button>':"")+
+    "</div>";
+}
+function novaReqEncomenda(p,it,ix,loc,qtd){
+  return {id:uid(),loja:p.loja||lojaAtual,tipo:"requisicao",local:loc,
+    colaborador:ehLocalLoja(loc)?"":String(loc).slice(6),
+    itens:[{pid:it.pid,nome:it.nome||"",cod:it.cod||"",qtd:qtd,atendida:qtd}],
+    obs:"Encomenda atendida pelo estoque · Pedido "+(p.numero||"")+" · "+(p.cliente||""),
+    data:hojeISO(),status:"pendente",criadoEm:hojeISO(),criadoPor:usuarioAtual,
+    origem:"encomenda",paraEncomenda:{pedidoId:p.id,ix:ix},
+    pedidoId:p.id,pedidoNumero:p.numero||"",cliente:p.cliente||"",abertaEm:new Date().toISOString()};
+}
+/* toque duplo nunca grava duas vezes */
+function atenderEncPeloEstoque(){return travaSalvar("atenderEncPeloEstoque",atenderEncPeloEstoque__corpo,this,arguments);}
+async function atenderEncPeloEstoque__corpo(chave){
+  var a=String(chave||"").split("|"),p=pedPorId(a[0]),ix=+a[1];
+  if(!p||p.loja!==lojaAtual){toast("Esta encomenda é de outra empresa.");return false;}
+  var it=(p.itens||[])[ix];
+  if(!it||!ehEncomenda(it)){toast("Este item não é uma encomenda.");return false;}
+  /* quem atende: quem tem a permissão Encomendas (almoxarifado, Adm) ou quem vendeu — a mesma
+     conta que decide o botão na tela e na ficha do pedido */
+  if(!(podeEncomendas()||String(p.vendedor||"")===usuarioAtual)){
+    toast("Só quem tem a permissão Encomendas ou quem vendeu atende a encomenda pelo estoque.");
+    return false;
+  }
+  var c=cobreEncPeloEstoque(p,it);
+  if(!c.cobre){toast(textoCaiuEnc(c));try{renderEncomendas();}catch(eR){}return false;}
+  var loc=locAtenderEnc(p);
+  if(!confirm("Atender o pedido "+(p.numero||"")+" pelo estoque?\n\n"+
+    "O item deixa de esperar a fábrica"+(c.meu>0?", a reserva de "+c.meu+" é solta":"")+
+    " e abre a requisição de "+c.q+"× "+(it.nome||"")+" ao almoxarifado, para o "+nomeLocal(loc)+".\n\n"+
+    "A peça não fica guardada: quem pegar primeiro leva."+
+    (sitEnc(it)==="fabrica"?"\n\nO pedido à fábrica já feito continua; quando chegar, as peças ficam livres no estoque.":"")))return false;
+  /* o pedido é relido no banco antes de gravar: duas pessoas não gravam situações diferentes */
+  try{await lerPedidoFresco(p.id,p);}catch(eL){toast("Não deu para conferir o pedido no banco.");return false;}
+  it=(p.itens||[])[ix];
+  if(!it||!ehEncomenda(it)){toast("Este item não é mais uma encomenda.");return false;}
+  c=cobreEncPeloEstoque(p,it);
+  if(!c.cobre){toast(textoCaiuEnc(c));try{renderEncomendas();}catch(eR2){}return false;}
+  var guarda=copiaReg(p),rq=novaReqEncomenda(p,it,ix,loc,c.q),soltou=qtdResEnc(it);
+  try{await gravaConf("requisicoes",rq);requisicoes.push(rq);}
+  catch(eQ){toast("A requisição não foi aberta ("+motivoBanco(eQ)+"): nada mudou.");return false;}
+  it.enc.atendeEstoque={em:agoraCarimbo(),por:usuarioAtual,reqId:rq.id,qtd:c.q,
+    local:loc,sitAntes:sitEnc(it),soltou:soltou};
+  if(soltou>0){it.enc.qtdRes=0;delete it.enc.local;}
+  anotarEnc(it,"Atendido pelo estoque: requisição de "+c.q+" ao almoxarifado para o "+nomeLocal(loc)+
+    (soltou?" · a reserva de "+soltou+" foi solta":"")+" · quem pegar primeiro leva");
+  registrarEvento(p,"Encomenda "+(it.nome||"")+": atendida pelo estoque · requisição de "+c.q+
+    " ao almoxarifado para o "+nomeLocal(loc)+(soltou?" · reserva de "+soltou+" solta":""));
+  try{await gravaConf("pedidos",p);}
+  catch(eP){
+    voltarReg(p,guarda);
+    rq.status="cancelada";rq.motivoRecusa="o pedido não foi gravado";
+    try{await grava("requisicoes",rq);}catch(eC){}
+    requisicoes=requisicoes.filter(function(x){return x.id!==rq.id;});
+    toast("Não foi salvo ("+motivoBanco(eP)+"): a encomenda continua esperando a fábrica.");
+    return false;
+  }
+  try{esquecerReservaSerie();agendarEstNovas();}catch(eS){}
+  try{renderEncomendas();renderPedDet();renderEstAfazer();renderSino();atualizarBadgeEstoque();}catch(eT){}
+  toast("Requisição de "+c.q+"× "+(it.nome||"")+" aberta para o "+nomeLocal(loc)+
+    ": pegue no almoxarifado e entregue ao cliente.");
+  return true;
+}
+/* O "PEGUEI" DA REQUISIÇÃO DA ENCOMENDA: a peça entrou na caixinha de quem vende, então a
+   encomenda fica reservada LÁ — igual a quando a fábrica entrega. Pegou só parte (a v628
+   permite), a reserva é parcial e a entrega continua travada até fechar. */
+async function encPegouDaRequisicao(r,res){
+  var pe=r&&r.paraEncomenda;if(!pe)return 0;
+  var p=pedPorId(pe.pedidoId);
+  if(!p||p.loja!==lojaAtual)return 0;
+  var it=(p.itens||[])[+pe.ix];
+  if(!it||!ehEncomenda(it)||sitEnc(it)==="cancelado"||(it.enc&&it.enc.entregueEm))return 0;
+  var levou=0;
+  ((res&&res.itens)||[]).forEach(function(x){if(x&&x.pid===it.pid)levou+=(+x.levou||0);});
+  levou=Math.min(levou,faltaResEnc(it));
+  if(!(levou>0))return 0;
+  var loc=localDaReq(r);
+  it.enc.qtdRes=qtdResEnc(it)+levou;
+  it.enc.local=loc;
+  if(faltaResEnc(it)<=0){
+    it.enc.sit="chegou";it.enc.chegouEm=agoraCarimbo();
+    if(it.enc.atendeEstoque)it.enc.atendeEstoque.pronto=agoraCarimbo();
+    anotarEnc(it,"Peguei no almoxarifado: "+levou+" · reservado ("+it.enc.qtdRes+" un.) no "+nomeLocal(loc),{sit:"chegou"});
+    registrarEvento(p,"Encomenda "+(it.nome||"")+": pega no almoxarifado e reservada no "+nomeLocal(loc));
+  }else{
+    anotarEnc(it,"Peguei no almoxarifado: "+levou+" · "+it.enc.qtdRes+" de "+(it.qtd||1)+
+      " reservadas no "+nomeLocal(loc)+" · falta o resto");
+    registrarEvento(p,"Encomenda "+(it.nome||"")+": pegas "+levou+" no almoxarifado · "+
+      it.enc.qtdRes+" de "+(it.qtd||1)+" reservadas no "+nomeLocal(loc));
+  }
+  try{await gravaConf("pedidos",p);}
+  catch(e){console.warn("encomenda atendida pelo estoque",e);
+    setTimeout(function(){toast("Atenção: a peça saiu do almoxarifado, mas a encomenda do pedido "+
+      (p.numero||"")+" não foi atualizada ("+motivoBanco(e)+"). Avise o Administrador.");},2600);}
+  try{esquecerReservaSerie();}catch(e2){}
+  return levou;
+}
+/* A REQUISIÇÃO NÃO VEIO: recusada com motivo, cancelada, ou já não existe. O item volta sozinho
+   para onde estava (Pedido à fábrica, em geral), SEM perder o que já foi pego e reservado.
+   Fica no histórico do item e do pedido. A conferência roda ao desenhar a tela Encomendas e a
+   ficha do pedido, então vale seja qual for o caminho que fechou a requisição. */
+async function conferirReqsEncomenda(){
+  var toca=[],n=0;
+  (pedidos||[]).forEach(function(p){
+    if(!p||p.loja!==lojaAtual)return;
+    (p.itens||[]).forEach(function(i){
+      if(!atendendoPeloEstoque(i))return;
+      if(sitEnc(i)==="cancelado"||(i.enc&&i.enc.entregueEm))return;
+      if(faltaResEnc(i)<=0)return;        /* já veio tudo: não há o que voltar */
+      var ae=i.enc.atendeEstoque;
+      var r=(requisicoes||[]).filter(function(x){return x.id===ae.reqId;})[0];
+      var morta=!r||["recusada","cancelada"].indexOf(String(r.status||""))>=0;
+      if(!morta)return;
+      var mot=(r&&r.motivoRecusa)||(r?"requisição "+r.status:"a requisição não existe mais");
+      ae.encerrado=agoraCarimbo();ae.motivo=String(mot);
+      if(ae.sitAntes&&sitEnc(i)!==ae.sitAntes)i.enc.sit=ae.sitAntes;
+      anotarEnc(i,"A requisição ao almoxarifado não veio ("+mot+") · voltou para "+rotuloSitEnc(sitEnc(i))+
+        (qtdResEnc(i)>0?" · as "+qtdResEnc(i)+" já pegas continuam reservadas":""),{sit:sitEnc(i)});
+      registrarEvento(p,"Encomenda "+(i.nome||"")+": a requisição ao almoxarifado não veio ("+mot+
+        ") — voltou para "+rotuloSitEnc(sitEnc(i)));
+      if(toca.indexOf(p)<0)toca.push(p);
+      n++;
+    });
+  });
+  for(var k=0;k<toca.length;k++){
+    try{await gravaConf("pedidos",toca[k]);}catch(e){console.warn("voltar a encomenda",e);}
+  }
+  return n;
+}
+/* v632 (protecão pedida por ele, 30/11): PEDIDO CANCELADO NÃO SEGURA PEÇA. Solta a reserva de
+   cada encomenda viva do pedido — só mexe no item, quem grava é quem chamou. A encomenda já
+   ENTREGUE não se toca: a peça saiu do estoque na entrega.
+   A conta do disponível (aqui e no banco) já ignora pedido cancelado; isto deixa o dado limpo
+   também, com a linha no histórico. */
+function soltarReservasEncPedido(p,motivo){
+  var n=0;
+  ((p&&p.itens)||[]).forEach(function(i){
+    if(!ehEncomenda(i)||!(qtdResEnc(i)>0))return;
+    if(i.enc&&i.enc.entregueEm)return;
+    var q=qtdResEnc(i);
+    i.enc.qtdRes=0;delete i.enc.local;
+    if(i.serie)delete i.serie;
+    anotarEnc(i,"A reserva de "+q+" foi solta: "+(motivo||"o pedido foi cancelado"));
+    n+=q;
+  });
+  return n;
 }
 /* RESERVAR o que chegou: entradas = [{pid,qtd,local}] */
 async function reservarEncomendasChegada(entradas,notaId){
   var porPed={},tocados=[],res=[];
+  /* ===== v632 (30/11, decisão dele): A NOTA RESERVA O TOTAL ENCOMENDADO =====
+     Até a v631 a nota só distribuía a quantidade que ELA trouxe: sobrando peça livre na
+     prateleira daquele estoque, ela ficava livre mesmo com encomenda esperando. Agora a conta
+     fecha o TOTAL encomendado, com o limite do que existe de verdade naquele estoque —
+     saldo menos o que já está separado para encomenda. A conferência lança os movimentos ANTES
+     de chamar isto, então o que a nota trouxe já está dentro desse livre, e o estoque nunca
+     fica devendo. A ordem continua a de sempre: a venda mais antiga primeiro.
+     Mesmo produto em duas linhas da nota entra uma vez só. */
+  var alvos=[],vistos={};
   (entradas||[]).forEach(function(e){
-    var resta=+e.qtd||0;
-    if(!(resta>0)||!e.pid)return;
+    if(!e||!e.pid||!(+e.qtd>0))return;
+    var loc=e.local||LOC_EMPRESA,k=e.pid+"|"+loc;
+    if(vistos[k])return;
+    vistos[k]=1;alvos.push({pid:e.pid,local:loc});
+  });
+  alvos.forEach(function(e){
+    var resta=0;
+    try{resta=Math.max(0,(saldoEm(e.pid,e.local)||0)-((reservadoEncomendaLocal(e.local)[e.pid])||0));}catch(eLv){resta=0;}
+    if(!(resta>0))return;
     encomendasEsperandoProduto(e.pid).forEach(function(x){
       if(resta<=0)return;
+      /* a parcial que já está guardada em OUTRO estoque não se parte em dois lugares */
+      if(qtdResEnc(x.it)>0&&((x.it.enc&&x.it.enc.local)||"")!==e.local)return;
       var falta=faltaResEnc(x.it),q=Math.min(falta,resta);
       if(q<=0)return;
       resta-=q;
@@ -26992,7 +27331,9 @@ async function reservarEncomendasChegada(entradas,notaId){
         x.it.enc.chegouEm=agoraCarimbo();
         anotarEnc(x.it,"Chegou e ficou reservado ("+x.it.enc.qtdRes+" un.) no "+nomeLocal(x.it.enc.local),{sit:"chegou"});
       }else{
-        anotarEnc(x.it,"Chegaram "+q+" de "+(x.it.qtd||1)+" · continua esperando o resto");
+        /* v632: a parcial segura peça, então o histórico diz quanto ficou guardado e onde */
+        anotarEnc(x.it,"Chegaram "+q+" · "+x.it.enc.qtdRes+" de "+(x.it.qtd||1)+" reservadas no "+
+          nomeLocal(x.it.enc.local)+" · continua esperando o resto");
       }
       porPed[x.p.id]=x.p;
       res.push({p:x.p,it:x.it,q:q,completa:faltaResEnc(x.it)<=0});
@@ -27847,6 +28188,13 @@ window.__encEntregaMF={jeito:jeitoEnc,rotulo:rotuloJeitoEnc,entregue:encEntregue
   saldo:function(p,d){return receberSaldoEnc__corpo(p,d);}};
 window.__encChegadaMF={esperando:encomendasEsperandoProduto,faltaSerie:faltaSerieEnc,reservar:function(e,id){return reservarEncomendasChegada(e,id);},
   soltar:function(id,m){return soltarEncomendasDaNota(id,m);},reservado:reservadoEncomendaLocal,
+  /* v632: as 3 regras e o "Atender pelo estoque" — os roteiros entram por aqui */
+  livre:function(pid,c){return livreEncEst(pid,!!c);},precisa:function(pid,q){return encomendaNecessaria(pid,q);},
+  locais:locaisEncEst,cobre:function(p,i){return cobreEncPeloEstoque(p,i);},textoCobre:textoCobreEnc,
+  textoCaiu:textoCaiuEnc,atender:function(c){return atenderEncPeloEstoque__corpo(c);},
+  atendendo:atendendoPeloEstoque,conferirReq:function(){return conferirReqsEncomenda();},
+  soltarPedido:function(p,m){return soltarReservasEncPedido(p,m);},parcial:textoParcialEnc,
+  motivoRecusa:function(){return motivoEncRecusa;},segura:itemSeguraEnc,seguraPed:pedidoSeguraEnc,
   deQuem:encomendasReservadasDe,texto:textoReservaEnc,semSerie:encomendasSemSerie,
   serie:function(c,s2){return mudarSerieEnc__corpo(c,s2);},qtdRes:qtdResEnc,falta:faltaResEnc,chegou:encChegou};
 window.__encSaldoMF={saldo:saldoEncomendaDe,aberto:saldoEncAberto,titulo:tituloSaldoEnc,
@@ -29828,6 +30176,12 @@ async function cancelarPedido__corpo(p,motivo){
     /* v608: pedido cancelado devolve o crédito do cliente ao saldo dele */
     try{await devolverCreditoDoPedido(p,"pedido "+p.numero+" cancelado");}catch(eCv){console.warn("crédito do cliente",eCv);}
     p.canceladaPor=usuarioAtual;p.canceladaEm=hojeISO();p.motivoCancelamento=motivo.trim();
+    /* v632: pedido cancelado solta a reserva da encomenda (a peça volta a ser de quem pegar
+       primeiro). Vai na mesma gravação, logo abaixo. */
+    try{
+      var solEnc=soltarReservasEncPedido(p,"pedido "+(p.numero||"")+" cancelado");
+      if(solEnc)registrarEvento(p,"Encomenda: a reserva de "+solEnc+" unidade(s) foi solta pelo cancelamento");
+    }catch(eSe){console.warn("soltar reserva da encomenda",eSe);}
     await gravarPedido(p);
     /* v577: o PIX e o dinheiro que entraram no caixa na aprovação são ESTORNADOS (nada se apaga) */
     var nEst=0;
@@ -33530,6 +33884,10 @@ async function confirmarReposicaoItens__corpo(){
       if(q.levou>0)nomes.push(q.levou+"× "+(nomePorR[q.pid]||""));
     });
     try{avisarSerieTrocada((resR&&resR.pedidos_trocar_serie)||[]);}catch(eAv){}
+    /* v632: requisição amarrada a uma ENCOMENDA (o "Atender pelo estoque") — a peça entrou na
+       caixinha de quem vende, então a encomenda fica reservada lá. Pegou só parte: reserva
+       parcial, com a entrega travada até fechar. É o mesmo gancho do aceitarUmaAf. */
+    try{await encPegouDaRequisicao(r,resR);}catch(eEn2){console.warn("encomenda pelo estoque",eEn2);}
     serBoxZerar();
     $("repModal").hidden=true;repPend=null;
     toast(nomes.length?("Você pegou "+nomes.join(", ")+"."):"Nada saiu do almoxarifado.");
@@ -34587,6 +34945,10 @@ async function aceitarUmaAf(id,opc){
   }
   /* o banco já gravou a requisição: a cópia daqui é relida para a tela não mentir */
   try{await lerReqFresca(id);}catch(eRl){}
+  /* v632: requisição amarrada a uma ENCOMENDA (o "Atender pelo estoque") — a peça entrou na
+     caixinha de quem vende, então a encomenda fica reservada lá. Pegou só parte: reserva
+     parcial, e a entrega continua travada até fechar. */
+  try{await encPegouDaRequisicao(r,res);}catch(eEn){console.warn("encomenda pelo estoque",eEn);}
   return {ok:true,levou:(res&&res.itens)||[],trocarSerie:(res&&res.pedidos_trocar_serie)||[]};
 }
 /* LOTE: confirma, trava, mostra o andamento, relê cada item antes de gravar e diz no fim o que deu */
@@ -34733,7 +35095,10 @@ function recusarRequisicao(){return travaSalvar("recusarRequisicao",recusarRequi
 async function recusarRequisicao__corpo(id){
   var r=requisicoes.filter(function(x){return x.id===id;})[0];
   if(!r||r.tipo!=="requisicao"||(r.status!=="pendente"&&r.status!=="separada")){toast("Esta requisição já foi respondida.");return false;}
-  if(r.origem){toast("Esta requisição não se recusa: é de um pedido.");return false;}
+  /* v632: a requisição do "Atender pelo estoque" (origem "encomenda") PODE ser recusada — e aí a
+     encomenda volta sozinha para onde estava, sem perder o que já foi pego (conferirReqsEncomenda).
+     As outras que nascem de pedido continuam sem recusa. */
+  if(r.origem&&r.origem!=="encomenda"){toast("Esta requisição não se recusa: é de um pedido.");return false;}
   /* 27/11 (regra dele, item 6): o ALMOXARIFADO também recusa, com motivo — "produto não será
      reposto", por exemplo. Antes só o dono da requisição recusava, e o almoxarifado ficava sem
      resposta para dar: via o pedido na tela e não podia encerrá-lo. */
@@ -34752,7 +35117,9 @@ async function recusarRequisicao__corpo(id){
   try{await gravaConf("requisicoes",r);}
   catch(e){Object.keys(r).forEach(function(k){delete r[k];});Object.assign(r,antes);toast("Não foi salvo: "+((e&&e.message)||e));return false;}
   toast("Requisição recusada: "+mot);
-  try{renderEstColab();renderEstEmpresa();}catch(e2){}
+  /* v632: era a requisição de uma encomenda — o item volta para onde estava */
+  try{if(r.paraEncomenda)await conferirReqsEncomenda();}catch(eEn){console.warn("encomenda pelo estoque",eEn);}
+  try{renderEstColab();renderEstEmpresa();renderEncomendas();renderSino();}catch(e2){}
   return true;
 }
 window.__recusarReqMF=function(id){return recusarRequisicao(id);};
@@ -63156,7 +63523,9 @@ function renderPedDet(){
       (encAberta(i)&&!encEntregue(i)&&podeAlterarEncomenda(p)
         ? ' <button class="btn mut sm" type="button" data-encdes="'+idx+'">Desistência</button>':"")+
       (qtdCanceladaEnc(i)?' <span class="pill p-mut">'+qtdCanceladaEnc(i)+" cancelada(s)</span>":"")+
-      ' <button class="btn ghost sm" type="button" data-enczap="'+idx+'">Enviar situação ao cliente</button>');
+      ' <button class="btn ghost sm" type="button" data-enczap="'+idx+'">Enviar situação ao cliente</button>'+
+      /* v632: o estoque cobre tudo — quem vende a encomenda atende sem esperar a fábrica */
+      avisoAtenderEncHtml(p,i,p.id+"|"+idx,podeEncomendas()||String(p.vendedor||"")===usuarioAtual));
     ti.innerHTML+='<tr><td><div class="t-main"><span class="pd-nome" data-nomeprod title="'+esc(i.nome)+'">'+esc(i.nome)+"</span></div>"+
       (subI.length?'<div class="t-sub">'+subI.join(" · ")+"</div>":"")+"</td>"+
       '<td class="num">'+(edInline?'<input type="number" min="1" style="max-width:80px" data-pi="qtd" data-i="'+idx+'" value="'+(i.qtd||1)+'">':(i.qtd||1))+"</td>"+
@@ -63452,6 +63821,13 @@ function ligarPedDet(){
     b.onclick=function(){abrirRecebimentoEnc(p.id+"|"+b.getAttribute("data-encrec"));};});
   Array.prototype.forEach.call($("pd_itens").querySelectorAll("[data-encdes]"),function(b){
     b.onclick=function(){abrirDesistenciaEnc(p.id+"|"+b.getAttribute("data-encdes"));};});
+  /* v632: atender a encomenda pelo estoque, sem esperar a fábrica. A chave já vem completa
+     (pedido|item), então o botão é o mesmo da tela Encomendas. */
+  Array.prototype.forEach.call($("pd_itens").querySelectorAll("[data-encest]"),function(b){
+    b.onclick=function(){atenderEncPeloEstoque(b.getAttribute("data-encest"));};});
+  /* a requisição recusada ou cancelada devolve o item: confere ao abrir a ficha */
+  if((p.itens||[]).some(function(i){return atendendoPeloEstoque(i);}))
+    try{conferirReqsEncomenda().then(function(n){if(n)try{renderPedDet();renderSino();}catch(eR){}});}catch(eC){}
   Array.prototype.forEach.call($("pd_itens").querySelectorAll("[data-pi]"),function(el){
     el.onchange=function(){
       pedRasc.sujo=true;
@@ -79799,7 +80175,9 @@ function ligar(){
     if(s.__manual)try{$("v_prospMotivo").focus();}catch(e){}
   });
   /* a quantidade muda o aviso "vai ficar −N" (30/10) */
-  if($("v_qtd"))$("v_qtd").addEventListener("input",function(){try{notaEstoqueItem();}catch(e){}});
+  /* v632: a quantidade decide se "Sob encomenda" existe na lista — mexeu nela, a opção
+     e o aviso são refeitos na hora */
+  if($("v_qtd"))$("v_qtd").addEventListener("input",function(){try{opcaoEncomendaEst();notaEstoqueItem();}catch(e){}});
   if($("ecContagem"))$("ecContagem").onclick=function(){abrirContagem($("ecQuem")?$("ecQuem").value:"");};
   if($("cg_fechar"))$("cg_fechar").onclick=function(){$("cgModal").hidden=true;};
   if($("cg_ok"))$("cg_ok").onclick=lancarContagem;
