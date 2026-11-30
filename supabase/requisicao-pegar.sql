@@ -4,6 +4,22 @@
 --  Versão 3 — com as duas correções que ele pediu depois de ler a v2,
 --  mais o acerto do último recurso do est_pede_serie.
 --
+--  >>> O QUE AINDA NÃO ESTÁ NO BANCO (30/11/2026, para o Oráculo conferir
+--      antes de aplicar; aplicar LOGO ANTES de publicar a v632, para as
+--      duas pontas começarem a contar igual no mesmo momento):
+--        1. est_sem_prateleira (nova) e a recusa de plano/serviço dentro
+--           da requisicao_pegar — escritas em 30/11 na v630 e paradas
+--           desde então (pendência 19).
+--        2. est_reservado_encomenda (reescrita) — a reserva PARCIAL passa
+--           a contar, e pedido cancelado, item cancelado, item que deixou
+--           de ser encomenda e item entregue deixam de contar. É a mesma
+--           conta do reservadoEncomendaLocal do sistema na v632; divergindo,
+--           o aceite da requisição e a tela brigam (pendência 20).
+--      A cópia de segurança de cada uma está escrita junto da função, em
+--      comentário, para rodar ANTES.
+--      Rodar o arquivo inteiro é seguro: tudo é "create or replace", as
+--      permissões são as mesmas e as outras funções já são estas.
+--
 --  JÁ APLICADO NO BANCO em 27/11. Depois disso entrou uma correção:
 --    30/11 — est_pede_serie: os grupos do automático passaram a estar
 --    ESCRITOS NA FUNÇÃO (Purificadores e Bebedouros) em vez de vir da
