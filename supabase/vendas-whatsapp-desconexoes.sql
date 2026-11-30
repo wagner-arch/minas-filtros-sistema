@@ -4,8 +4,10 @@
 -- PARA QUE SERVE
 --   Guarda cada período em que a conexão de WhatsApp de uma pessoa ficou fora (desconectada ou
 --   esperando o QR Code): início e fim. A lista de conexões do Administrador soma, para quem está
---   marcado "Pedir o WhatsApp conectado", quanto tempo ficou desconectado HOJE dentro do horário da
---   ficha (entrada → início do almoço e fim do almoço → saída; só dias úteis).
+--   marcado "Pedir o WhatsApp conectado", quanto tempo ficou desconectado HOJE só ENTRE AS BATIDAS DE
+--   PONTO do dia: da batida de entrada à de saída, sem o intervalo do almoço (da saída para o almoço à
+--   volta). Sem batida de entrada no dia, nada conta; "bate ponto: não" na ficha, não calcula. A conta é
+--   feita na função (só lê o ponto, nunca grava nele); esta tabela guarda só início e fim de cada queda.
 --
 -- QUEM GRAVA
 --   Só a função "whatsapp" (service_role), quando a situação muda: sincronizar (a cada consulta e na

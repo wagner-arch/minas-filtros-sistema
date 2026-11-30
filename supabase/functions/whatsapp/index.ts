@@ -497,11 +497,28 @@ function lojaDoPontoSrv(perfil: any, ficha: any): string {
   const ok = (l: unknown) => (l === "mf" || l === "wf" ? String(l) : "");
   return ok(ficha && ficha.loja) || ok(perfil && perfil.loja);
 }
-/* o registro de ponto de hoje que vale para a pessoa: o da empresa em que ela bate, o que tiver a entrada */
+/* o ponto de hoje que vale para a pessoa, na empresa em que ela bate. PONTO DUPLICADO (revisão do Oráculo,
+   30/11): pode haver DOIS documentos do mesmo dia (nascem juntos na batida de entrada; um fica completo, o
+   outro só com a entrada). Eles são JUNTADOS numa batida só, sem gravar nada: entrada = a mais cedo; saída =
+   a mais tarde; almoço (saída e volta) = do documento que tiver AS DUAS batidas do almoço — se nenhum tiver
+   as duas, a que existir. Documento marcado duplicadoDe é ignorado. É a mesma regra que a aba Financeiro usa
+   no ponto; o formato dos documentos não muda. */
 export function pontoDoDiaDe(registros: { loja: string; data: any }[], perfil: any, ficha: any) {
-  const lp = lojaDoPontoSrv(perfil, ficha), nome = perfil && perfil.nome;
-  const doDia = (registros || []).filter((x) => x && x.data && x.data.colaborador === nome && (!lp || x.loja === lp)).map((x) => x.data);
-  return doDia.find((x: any) => horaDaBatida(x.checkin)) || doDia[0] || null;
+  const nome = perfil && perfil.nome;
+  const meus = (registros || []).filter((x) => x && x.data && x.data.colaborador === nome && !x.data.duplicadoDe);
+  /* a empresa do ponto: a do cadastro; sem empresa definida no cadastro, a do registro que tiver a entrada */
+  let lp = lojaDoPontoSrv(perfil, ficha);
+  if (!lp) { const comEntrada = meus.find((x) => horaDaBatida(x.data.checkin)); lp = comEntrada ? comEntrada.loja : (meus[0] ? meus[0].loja : ""); }
+  const doDia = meus.filter((x) => x.loja === lp).map((x) => x.data);
+  if (!doDia.length) return null;
+  const horas = (k: string) => doDia.map((d: any) => horaDaBatida(d[k])).filter((h): h is string => !!h).sort();
+  const entrada = horas("checkin")[0] || null;
+  const saida = horas("checkout").slice(-1)[0] || null;
+  const comAlmoco = doDia.find((d: any) => horaDaBatida(d.almocoIni) && horaDaBatida(d.almocoFim));
+  const almocoIni = comAlmoco ? horaDaBatida(comAlmoco.almocoIni) : (horas("almocoIni")[0] || null);
+  const almocoFim = comAlmoco ? horaDaBatida(comAlmoco.almocoFim) : (horas("almocoFim")[0] || null);
+  const b = (h: string | null) => (h ? { hora: h } : null);
+  return { colaborador: nome, data: doDia[0].data, checkin: b(entrada), almocoIni: b(almocoIni), almocoFim: b(almocoFim), checkout: b(saida) };
 }
 /* quem está marcado "Pedir o WhatsApp conectado" nesta empresa (o Administrador nunca recebe o pedido) e o tempo fora hoje */
 async function pedidosDaEmpresa(loja: string, P: any[], conexoes: any[]) {
