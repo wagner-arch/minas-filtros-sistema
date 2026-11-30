@@ -4,21 +4,23 @@
 --  Versão 3 — com as duas correções que ele pediu depois de ler a v2,
 --  mais o acerto do último recurso do est_pede_serie.
 --
---  >>> O QUE AINDA NÃO ESTÁ NO BANCO (30/11/2026, para o Oráculo conferir
---      antes de aplicar; aplicar LOGO ANTES de publicar a v632, para as
---      duas pontas começarem a contar igual no mesmo momento):
---        1. est_sem_prateleira (nova) e a recusa de plano/serviço dentro
---           da requisicao_pegar — escritas em 30/11 na v630 e paradas
---           desde então (pendência 19).
---        2. est_reservado_encomenda (reescrita) — a reserva PARCIAL passa
---           a contar, e pedido cancelado, item cancelado, item que deixou
---           de ser encomenda e item entregue deixam de contar. É a mesma
---           conta do reservadoEncomendaLocal do sistema na v632; divergindo,
---           o aceite da requisição e a tela brigam (pendência 20).
---      A cópia de segurança de cada uma está escrita junto da função, em
---      comentário, para rodar ANTES.
---      Rodar o arquivo inteiro é seguro: tudo é "create or replace", as
---      permissões são as mesmas e as outras funções já são estas.
+--  >>> O QUE AINDA NÃO ESTÁ NO BANCO (30/11/2026):
+--        · est_reservado_encomenda (reescrita) — a reserva PARCIAL passa a
+--          contar, e pedido cancelado, item cancelado, item que deixou de
+--          ser encomenda e item entregue deixam de contar. É a mesma conta
+--          do reservadoEncomendaLocal do sistema na v632; divergindo, o
+--          aceite da requisição e a tela brigam (pendência 20).
+--          Conferida pelo Oráculo em 30/11 e aplicada por ele, SÓ esta
+--          função e com cópia de segurança, LOGO ANTES de a v632 ser
+--          publicada — para as duas pontas começarem a contar igual no
+--          mesmo momento. A cópia da definição anterior está logo acima da
+--          função, em comentário, para rodar antes.
+--
+--  >>> JÁ APLICADO em 30/11 ~16:00, pelo Oráculo e com o sim dele
+--      (pendência 19, resolvida): est_sem_prateleira e a recusa
+--      "nao_e_de_prateleira" dentro da requisicao_pegar, iguais às que
+--      estão aqui. Cópias: backup.requisicao_pegar_20261130 e
+--      backup.saldo_almox_20261130.
 --
 --  JÁ APLICADO NO BANCO em 27/11. Depois disso entrou uma correção:
 --    30/11 — est_pede_serie: os grupos do automático passaram a estar
@@ -284,8 +286,15 @@ comment on function public.est_pede_serie(text, text) is
 -- AS TRÊS PROTEÇÕES QUE ENTRARAM COM ELA (pedidas por ele em 30/11):
 --   · pedido CANCELADO não segura peça nenhuma (status 'Cancelada' ou a marca
 --     cancelado), nem item com a situação 'cancelado';
---   · item que deixou de ser encomenda (enc.on falso — o "Tirar de sob
---     encomenda" e o "Atender pelo estoque") não segura nada;
+--   · item que DEIXOU DE SER encomenda (enc.on falso) não segura nada. Isso
+--     é só o "Tirar de sob encomenda" da venda, que também zera o qtdRes.
+--     O "ATENDER PELO ESTOQUE" **não** mexe no enc.on: o item continua sendo
+--     encomenda (caminho B), só troca a origem — em vez da fábrica, a peça
+--     vem do almoxarifado por uma requisição. Ele solta a reserva (qtdRes = 0)
+--     no clique e, no "peguei", a reserva nasce na caixinha de quem vende
+--     (enc.local = colab:Fulano, qtdRes = o que foi pego, sit = "chegou"
+--     quando fecha). A entrega ao cliente é a de sempre, que baixa o estoque
+--     e carimba o entregueEm — e é por ele que a conta para de segurar;
 --   · entregue, retirado ou instalado (entregueEm) já saiu do estoque na
 --     entrega, então não segura mais.
 --   A loja entra em toda linha da conta: Minas Filtros e WF nunca se misturam.
