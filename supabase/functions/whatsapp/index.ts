@@ -1,4 +1,4 @@
-// Edge Function "whatsapp" — Sistema Minas Filtros (06/11/2026)
+// Edge Function "whatsapp" — Sistema Minas Filtros (06/11/2026; 30/11/2026: só pelo sistema, com confirmação)
 //
 // PARA QUE SERVE
 //   É a ÚNICA peça que fala com o WhatsApp. Hoje o provedor é a Evolution API da Minas Filtros
@@ -8,21 +8,26 @@
 // QUEM CHAMA
 //   - o sistema, com a sessão de quem está logado (Authorization: Bearer <token>);
 //   - o banco, de 5 em 5 minutos (acao "faxina", cabeçalho x-segredo);
-//   - a Evolution, quando uma conexão cai ou volta (aviso "connection.update", ?s=<segredo>).
+//   - a Evolution, com os avisos (?s=<segredo>): conexão caiu/voltou, situação da mensagem
+//     (entregue/lida) e mensagem recebida (só para saber SE o cliente respondeu).
 //   Por isso "Verify JWT" fica DESLIGADO: a função confere o token por conta própria.
 //
-// REGRAS (aprovadas por ele em 06/11)
-//   - só conecta quem o Administrador marcou na ficha (config/usuarios: zapConectar) e está ativo;
-//     uma conexão por pessoa, presa à empresa em que conectou; ninguém envia pela conexão de outro;
-//   - envia só para cliente com pedido, orçamento, atendimento/atividade ou OS nos últimos 30 dias
-//     (na manutenção, também quem tem troca de refil vencida ou vencendo em 30 dias),
-//     só celular válido com DDD e que tenha WhatsApp; 20 s entre envios e no máximo 30 por hora por
-//     pessoa; nada de envio em massa (um cliente por chamada);
-//   - tudo fica em whatsapp_envios (enviado, falhou ou aberto no celular);
-//   - colaborador inativado ou sem a marca: a conexão é desligada sozinha (faxina).
+// REGRAS (06/11; trocadas em 30/11 pelas decisões dele)
+//   - TODO usuário ativo conecta; só não conecta quem o Administrador BLOQUEOU na ficha
+//     (config/usuarios: zapBloqueado). A marca antiga zapConectar não vale mais (campo fica guardado).
+//   - uma conexão por pessoa. Quem é "ambas" usa a MESMA conexão nas duas empresas; cada envio,
+//     conferência e contagem fica na empresa ABERTA no envio. Os outros ficam presos à empresa em que conectaram.
+//   - envia só para número que EXISTE em algum registro da empresa (cliente/lead tel..tel4, orçamento,
+//     atendimento/atividade) — saiu a regra dos 30 dias; só celular com DDD; número conferido no
+//     WhatsApp (resultado guardado 30 dias em whatsapp_numeros); 20 s entre envios e 60 por hora
+//     por conexão (somando as duas empresas: o chip é um só); um cliente por chamada.
+//   - situação da mensagem em whatsapp_envios: enviada → entregue → lida; e respondida, quando chega
+//     mensagem do número em até 7 dias (só a mais NOVA ainda sem resposta; nada do texto é guardado;
+//     número sem envio recente é ignorado). O sistema nunca marca nada como lido no celular.
+//   - Evolution fora do ar: avisa com a frase combinada e anota em whatsapp_fora (sino do Administrador).
 //
-// SEGREDOS (nenhum no repositório): endereço, chave da Evolution e o segredo da faxina ficam no
-//   cofre do banco, lidos por public.whatsapp_config() (só o servidor executa).
+// SEGREDOS (nenhum no repositório): endereço, chave da Evolution e o segredo ficam no cofre do banco,
+//   lidos por public.whatsapp_config() (só o servidor executa).
 
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 
@@ -35,25 +40,46 @@ const CORS = {
   "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
 };
-const TIPOS = ["pedido_pdf", "link_assinatura", "manutencao"];
-const DIAS_TROCA = 30;   // manutenção: troca de refil vencida ou vencendo nos próximos 30 dias (Etapa 2, 09/11)
-const INTERVALO_S = 20, POR_HORA = 30, DIAS_ATENDIMENTO = 30;
+const TIPOS = ["pedido_pdf", "link_assinatura", "manutencao", "conversa", "aniversario", "cobranca", "atividade",
+  "orcamento_pdf", "os_pdf", "followup"];
+const INTERVALO_S = 20, POR_HORA = 60, DIAS_NUMERO = 30, DIAS_RESPOSTA = 7;
+const AVISOS_VERSAO = 2;   // 1 = só conexão (06/11) · 2 = conexão + situação da mensagem + mensagem recebida (30/11)
+const EVENTOS = ["CONNECTION_UPDATE", "MESSAGES_UPDATE", "MESSAGES_UPSERT"];
+const FORA_DO_AR = "O WhatsApp do sistema está fora do ar no momento. Tente de novo em alguns minutos.";
 const DDDS = new Set(("11 12 13 14 15 16 17 18 19 21 22 24 27 28 31 32 33 34 35 37 38 41 42 43 44 45 46 47 48 49 51 53 54 55 " +
   "61 62 63 64 65 66 67 68 69 71 73 74 75 77 79 81 82 83 84 85 86 87 88 89 91 92 93 94 95 96 97 98 99").split(" "));
 
 function resp(o: unknown, status = 200) {
   return new Response(JSON.stringify(o), { status, headers: { ...CORS, "Content-Type": "application/json" } });
 }
-class Recusa extends Error {}
+/* recusa com dados para a tela (espera, limite, semWhatsapp, semDDD, conectar…) */
+class Recusa extends Error {
+  extra: Record<string, unknown>;
+  constructor(m: string, extra: Record<string, unknown> = {}) { super(m); this.extra = extra; }
+}
+class ForaDoAr extends Error {}
 
-/* celular brasileiro com DDD: 55 + DDD + 9 + 8 dígitos (o mesmo teste do sistema) */
-export function celularBR(t: string): string | null {
+/* só os dígitos, sem o 55 do país */
+function digitosBR(t: string) {
   let d = String(t || "").replace(/\D/g, "");
   if (d.length >= 12 && d.startsWith("55")) d = d.slice(2);
+  return d;
+}
+/* celular brasileiro com DDD: 55 + DDD + 9 + 8 dígitos (o mesmo teste do sistema e do banco) */
+export function celularBR(t: string): string | null {
+  let d = digitosBR(t);
   if (d.length === 10 && /^[6-9]/.test(d.slice(2))) d = d.slice(0, 2) + "9" + d.slice(2);   /* celular antigo sem o 9 */
   if (d.length !== 11) return null;
   if (!DDDS.has(d.slice(0, 2)) || d[2] !== "9") return null;
   return "55" + d;
+}
+/* por que o telefone não serve: semDDD | fixo | invalido */
+export function defeitoTelefone(t: string): string | null {
+  const d = digitosBR(t);
+  if (d.length < 10) return "semDDD";
+  if (celularBR(t)) return null;
+  if (d.length === 10 && /^[2-5]/.test(d.slice(2))) return "fixo";
+  return "invalido";
 }
 
 let CFG: { url: string; chave: string; segredo: string | null } | null = null;
@@ -68,16 +94,26 @@ async function cfg() {
 /* ===================== PROVEDOR (hoje: Evolution API v2) ===================== */
 async function evo(metodo: string, caminho: string, corpo?: unknown) {
   const c = await cfg();
-  const r = await fetch(c.url + caminho, {
-    method: metodo,
-    headers: { "Content-Type": "application/json", apikey: c.chave },
-    body: corpo === undefined ? undefined : JSON.stringify(corpo),
-    signal: AbortSignal.timeout(25000),
-  });
+  let r: Response;
+  try {
+    r = await fetch(c.url + caminho, {
+      method: metodo,
+      headers: { "Content-Type": "application/json", apikey: c.chave },
+      body: corpo === undefined ? undefined : JSON.stringify(corpo),
+      signal: AbortSignal.timeout(25000),
+    });
+  } catch (e) {
+    throw new ForaDoAr("Evolution não respondeu: " + String((e as Error).message || e));   /* VPS fora, tempo esgotado */
+  }
+  if (r.status >= 500) throw new ForaDoAr("Evolution respondeu " + r.status);
   const txt = await r.text();
   let dados: any = {};
   try { dados = txt ? JSON.parse(txt) : {}; } catch { dados = { texto: txt }; }
   return { ok: r.ok, status: r.status, dados };
+}
+async function urlDosAvisos() {
+  const c = await cfg();
+  return c.segredo ? SUPA_URL + "/functions/v1/whatsapp?s=" + c.segredo : null;
 }
 const PROVEDOR = {
   async existe(inst: string) {
@@ -93,24 +129,38 @@ const PROVEDOR = {
     return { situacao: st === "open" ? "conectado" : st === "connecting" ? "aguardando" : "desconectado", numero: num };
   },
   async criar(inst: string) {
-    const c = await cfg();
+    const url = await urlDosAvisos();
+    /* readMessages:false — o sistema NUNCA marca nada como lido no celular da vendedora */
     const corpo: any = { instanceName: inst, qrcode: true, integration: "WHATSAPP-BAILEYS",
       rejectCall: false, groupsIgnore: true, alwaysOnline: false, readMessages: false, readStatus: false, syncFullHistory: false };
-    if (c.segredo) corpo.webhook = { enabled: true, url: SUPA_URL + "/functions/v1/whatsapp?s=" + c.segredo,
-      byEvents: false, base64: false, events: ["CONNECTION_UPDATE"] };
+    if (url) corpo.webhook = { enabled: true, url, byEvents: false, base64: false, events: EVENTOS };
     const r = await evo("POST", "/instance/create", corpo);
     if (!r.ok) throw new Error("A Evolution não criou a conexão (" + r.status + ").");
     return r.dados;
+  },
+  /* liga (ou religa) os avisos numa conexão que já existe */
+  async ligarAvisos(inst: string) {
+    const url = await urlDosAvisos();
+    if (!url) return false;
+    const r = await evo("POST", "/webhook/set/" + encodeURIComponent(inst),
+      { webhook: { enabled: true, url, byEvents: false, base64: false, events: EVENTOS } });
+    return r.ok;
   },
   async qr(inst: string): Promise<string | null> {
     const r = await evo("GET", "/instance/connect/" + encodeURIComponent(inst));
     return (r.dados && (r.dados.base64 || r.dados.qrcode?.base64)) || null;
   },
+  /* código de pareamento (8 caracteres) para quem está no próprio celular */
+  async codigo(inst: string, numeroChip: string): Promise<string | null> {
+    const r = await evo("GET", "/instance/connect/" + encodeURIComponent(inst) + "?number=" + encodeURIComponent(numeroChip));
+    return (r.dados && (r.dados.pairingCode || r.dados.qrcode?.pairingCode)) || null;
+  },
   async sair(inst: string) { await evo("DELETE", "/instance/logout/" + encodeURIComponent(inst)); },
-  async temWhatsApp(inst: string, numero: string): Promise<boolean | null> {
+  async temWhatsApp(inst: string, numero: string): Promise<{ tem: boolean | null; jid: string | null }> {
     const r = await evo("POST", "/chat/whatsappNumbers/" + encodeURIComponent(inst), { numbers: [numero] });
-    if (!r.ok || !Array.isArray(r.dados)) return null;           /* não deu para conferir: segue */
-    return !!(r.dados[0] && r.dados[0].exists);
+    if (!r.ok || !Array.isArray(r.dados)) return { tem: null, jid: null };    /* não deu para conferir: segue */
+    const x = r.dados[0] || {};
+    return { tem: !!x.exists, jid: x.jid ? String(x.jid) : null };
   },
   async enviarTexto(inst: string, numero: string, texto: string) {
     const r = await evo("POST", "/message/sendText/" + encodeURIComponent(inst), { number: numero, text: texto, delay: 1200 });
@@ -126,10 +176,15 @@ const PROVEDOR = {
 };
 
 /* ===================== quem é quem ===================== */
-async function fichaDe(nome: string) {
+async function fichas() {
   const { data } = await sb.from("docs").select("data").eq("colecao", "config").eq("id", "usuarios").maybeSingle();
-  const lista = (data?.data?.lista || []) as any[];
-  return lista.find((u) => u && u.nome === nome) || null;
+  return (data?.data?.lista || []) as any[];
+}
+/* pode usar o WhatsApp do sistema: ativo e não bloqueado pelo Administrador (30/11) */
+function podeUsar(perfil: any, ficha: any) {
+  if (!perfil || perfil.ativo === false) return false;
+  if (ficha && (ficha.ativo === false || ficha.zapBloqueado === true)) return false;
+  return true;
 }
 async function pessoa(req: Request) {
   const tok = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
@@ -138,10 +193,12 @@ async function pessoa(req: Request) {
   if (error || !data?.user) throw new Recusa("Sessão expirada — entre no sistema de novo.");
   const { data: p } = await sb.from("perfis").select("user_id,nome,funcao,loja,ativo,ambas").eq("user_id", data.user.id).maybeSingle();
   if (!p || p.ativo === false) throw new Recusa("Usuário inativo.");
-  const f = await fichaDe(p.nome);
-  return { ...p, ficha: f, pode: !!(f && f.zapConectar === true && f.ativo !== false) };
+  const f = (await fichas()).find((u) => u && u.nome === p.nome) || null;
+  return { ...p, ficha: f, pode: podeUsar(p, f) };
 }
 function lojaPermitida(p: any, loja: string) { return !!loja && (p.ambas === true || p.loja === loja); }
+/* a conexão serve na empresa aberta? quem é "ambas" usa a mesma nas duas (30/11) */
+function conexaoValeNa(p: any, c: any, loja: string) { return !!c && (c.loja === loja || (p.ambas === true && lojaPermitida(p, loja))); }
 function nomeInstancia(loja: string, uid: string) { return loja + "-" + uid.replace(/-/g, ""); }
 
 async function atualizarConexao(uid: string, campos: Record<string, unknown>) {
@@ -159,6 +216,15 @@ async function sincronizar(c: any) {
   if (campos.situacao !== c.situacao || caiu || (e.numero && e.numero !== c.numero)) await atualizarConexao(c.user_id, campos);
   return { ...c, ...campos };
 }
+/* conexões criadas antes de 30/11 só ouviam "conexão": liga os avisos de mensagem uma vez */
+async function garantirAvisos(c: any) {
+  if (!c || (c.avisos_versao || 0) >= AVISOS_VERSAO) return;
+  try {
+    if (await PROVEDOR.existe(c.instancia) && await PROVEDOR.ligarAvisos(c.instancia)) {
+      await sb.from("whatsapp_conexoes").update({ avisos_versao: AVISOS_VERSAO }).eq("user_id", c.user_id);
+    }
+  } catch { /* tenta de novo na próxima */ }
+}
 async function minhaConexao(uid: string) {
   const { data } = await sb.from("whatsapp_conexoes").select("*").eq("user_id", uid).maybeSingle();
   return data;
@@ -169,108 +235,160 @@ function publico(c: any) {
     desconectado_em: c.desconectado_em, motivo: c.motivo, aviso_visto: c.aviso_visto };
 }
 async function registrar(o: Record<string, unknown>) {
-  const { error } = await sb.from("whatsapp_envios").insert(o);
+  const { data, error } = await sb.from("whatsapp_envios").insert(o).select("id").maybeSingle();
   if (error) console.error("registrar envio", error.message);
+  return data?.id || null;
+}
+async function anotarFora(loja: string, p: any, motivo: string) {
+  const { error } = await sb.from("whatsapp_fora").insert({ loja: loja || (p && p.loja) || "mf", user_id: p?.user_id || null,
+    nome: p?.nome || "", motivo: String(motivo || "").slice(0, 300) });
+  if (error) console.error("anotar fora do ar", error.message);
 }
 
-/* ===================== ações ===================== */
-async function emAtendimento(loja: string, clienteId: string) {
-  if (!clienteId) return false;
-  const desde = new Date(Date.now() - DIAS_ATENDIMENTO * 864e5).toISOString();
-  const { count } = await sb.from("docs").select("id", { count: "exact", head: true })
-    .eq("loja", loja).in("colecao", ["pedidos", "orcamentos", "atendimentos", "ordens"])
-    .eq("data->>clienteId", clienteId).gte("atualizado_em", desde);
-  return (count || 0) > 0;
+/* quantos envios na última hora (a conexão é da pessoa: soma as duas empresas) e quando libera */
+async function usoDaHora(uid: string) {
+  const agora = Date.now(), desde = new Date(agora - 3600e3).toISOString();
+  const { data } = await sb.from("whatsapp_envios").select("criado_em").eq("user_id", uid).eq("situacao", "enviado")
+    .gte("criado_em", desde).order("criado_em", { ascending: true }).limit(POR_HORA + 5);
+  const L = (data || []).map((x: any) => Date.parse(x.criado_em));
+  const n = L.length;
+  const ultimo = n ? L[n - 1] : 0;
+  const esperaS = ultimo ? Math.max(0, Math.ceil(INTERVALO_S - (agora - ultimo) / 1000)) : 0;
+  /* no limite: libera quando o envio mais antigo da janela fizer 1 hora */
+  const liberaEm = n >= POR_HORA ? new Date(L[n - POR_HORA] + 3600e3).toISOString() : null;
+  return { enviadasHora: n, limite: POR_HORA, esperaS, liberaEm };
 }
 
-/* Etapa 2 (09/11): na Manutenção periódica também pode receber quem tem aparelho com a troca de
-   refil vencida ou vencendo nos próximos 30 dias. A conta é a mesma da tela, pelo cadastro do
-   aparelho: base = a data mais nova entre compra, instalação e última manutenção; próxima troca =
-   base + manutDias. (Uma venda aprovada depois disso só adiaria a troca; aqui ela não é olhada,
-   então a conferência nunca recusa quem a tela mostra.) */
-function somaDiasISO(iso: string, d: number) {
-  const x = new Date(iso.slice(0, 10) + "T12:00:00Z"); x.setUTCDate(x.getUTCDate() + d); return x.toISOString().slice(0, 10);
-}
-export function trocaPertoDe(eqs: any[], hoje: string) {
-  const ate = somaDiasISO(hoje, DIAS_TROCA);
-  return eqs.some((e) => {
-    if (!e || e.ativo === false) return false;
-    if (e.naoNosso && !e.acompanhar) return false;
-    const dias = +e.manutDias || 0;
-    if (!dias) return false;
-    const base = [e.compradoEm, e.instaladoEm, e.ultimaManut].map((v) => String(v || "").slice(0, 10)).filter(Boolean).sort().pop();
-    if (!base) return false;
-    return somaDiasISO(base, dias) <= ate;
-  });
-}
-async function trocaPerto(loja: string, clienteId: string) {
-  if (!clienteId) return false;
-  const { data } = await sb.from("docs").select("data").eq("loja", loja).eq("colecao", "equipamentos")
-    .eq("data->>clienteId", clienteId).limit(200);
-  const hoje = new Date(Date.now() - 3 * 3600e3).toISOString().slice(0, 10);   // dia em Brasília
-  return trocaPertoDe((data || []).map((x: any) => x.data), hoje);
+/* o número tem WhatsApp? usa o resultado guardado (30 dias) ou pergunta e guarda */
+async function conferirNumero(loja: string, inst: string, numero: string) {
+  const { data: g } = await sb.from("whatsapp_numeros").select("tem,conferido_em").eq("loja", loja).eq("numero", numero).maybeSingle();
+  if (g && Date.now() - Date.parse(g.conferido_em) < DIAS_NUMERO * 864e5) return { tem: g.tem as boolean, em: g.conferido_em, jid: null };
+  const r = await PROVEDOR.temWhatsApp(inst, numero);
+  if (r.tem === null) return { tem: null, em: null, jid: null };
+  const em = new Date().toISOString();
+  await sb.from("whatsapp_numeros").upsert({ loja, numero, tem: r.tem, conferido_em: em });
+  return { tem: r.tem, em, jid: r.jid };
 }
 
+/* ===================== enviar ===================== */
 async function enviar(p: any, b: any) {
   const loja = String(b.loja || "");
   const base = { loja, user_id: p.user_id, nome: p.nome, cliente_id: b.clienteId || null, cliente_nome: b.clienteNome || null,
-    telefone: String(b.telefone || ""), tipo: String(b.tipo || ""), ref_id: b.refId || null, ref_numero: b.refNumero ? String(b.refNumero) : null };
+    telefone: String(b.telefone || ""), tipo: String(b.tipo || ""), ref_id: b.refId || null, ref_numero: b.refNumero ? String(b.refNumero) : null,
+    atend_id: b.atendId ? String(b.atendId).slice(0, 80) : null };
   if (!TIPOS.includes(base.tipo)) throw new Recusa("Este envio ainda não sai pelo WhatsApp do sistema.");
-  if (!p.pode) throw new Recusa("Você não tem o WhatsApp do sistema liberado.");
+  if (!p.pode) throw new Recusa("O seu WhatsApp do sistema foi bloqueado pelo Administrador.", { bloqueado: true });
   if (!lojaPermitida(p, loja)) throw new Recusa("Empresa errada para este usuário.");
+  /* 1) o telefone serve? */
+  const defeito = defeitoTelefone(base.telefone);
+  if (defeito === "semDDD") throw new Recusa("Telefone sem DDD — complete o cadastro.", { semDDD: true });
+  if (defeito === "fixo") throw new Recusa("Este telefone é fixo — não tem WhatsApp.", { fixo: true });
+  if (defeito) throw new Recusa("Número inválido para o WhatsApp.", { invalido: true });
+  const numero = celularBR(base.telefone)!;
+  /* 2) o cadeado: o número precisa existir em algum registro da empresa aberta */
+  const { data: existe, error: eCad } = await sb.rpc("whatsapp_numero_no_sistema", { p_loja: loja, p_numero: numero });
+  if (eCad) throw new Error("conferência do cadastro: " + eCad.message);
+  if (!existe) throw new Recusa("Este número não está em nenhum cadastro da empresa — o sistema só envia para quem está cadastrado.", { foraDoCadastro: true });
+  /* 3) conectado? (não estando, a tela abre o QR Code e envia em seguida) */
   let c = await minhaConexao(p.user_id);
-  if (!c) throw new Recusa("Seu WhatsApp não está conectado ao sistema.");
-  if (c.loja !== loja) throw new Recusa("Seu WhatsApp está conectado na outra empresa.");
+  if (!c) throw new Recusa("Seu WhatsApp não está conectado ao sistema.", { conectar: true });
+  if (!conexaoValeNa(p, c, loja)) throw new Recusa("Seu WhatsApp está conectado na outra empresa.", { conectar: true, outraEmpresa: true });
   c = await sincronizar(c);
-  if (c.situacao !== "conectado") throw new Recusa("Seu WhatsApp está desconectado.");
-  const numero = celularBR(base.telefone);
-  if (!numero) throw new Recusa("O telefone do cliente não é um celular válido com DDD.");
-  if (!(await emAtendimento(loja, base.cliente_id || ""))) {
-    if (base.tipo !== "manutencao") throw new Recusa("O cliente não está em atendimento (sem pedido, orçamento ou atendimento nos últimos 30 dias).");
-    if (!(await trocaPerto(loja, base.cliente_id || ""))) throw new Recusa("O cliente não está em atendimento e não tem troca de refil vencida nem vencendo nos próximos 30 dias.");
+  if (c.situacao !== "conectado") throw new Recusa("Seu WhatsApp está desconectado.", { conectar: true });
+  await garantirAvisos(c);
+  /* 4) 20 s entre envios e 60 por hora */
+  const uso = await usoDaHora(p.user_id);
+  if (uso.liberaEm) throw new Recusa("Você chegou ao limite de " + POR_HORA + " mensagens nesta hora.", { limite: true, ...uso });
+  if (uso.esperaS > 0) throw new Recusa("Espere " + uso.esperaS + " segundos entre um envio e outro.", { espera: uso.esperaS, ...uso });
+  /* 5) o número tem WhatsApp? */
+  const conf = await conferirNumero(loja, c.instancia, numero);
+  if (conf.tem === false) {
+    await registrar({ ...base, telefone: numero, situacao: "sem_whatsapp", motivo: "número sem WhatsApp" });
+    throw new Recusa("Este número não tem WhatsApp.", { semWhatsapp: true, numero, conferidoEm: conf.em });
   }
-  const agora = Date.now();
-  const { data: ult } = await sb.from("whatsapp_envios").select("criado_em").eq("user_id", p.user_id).eq("situacao", "enviado")
-    .order("criado_em", { ascending: false }).limit(1);
-  if (ult && ult[0]) {
-    const s = Math.ceil(INTERVALO_S - (agora - Date.parse(ult[0].criado_em)) / 1000);
-    if (s > 0) throw new Recusa("Espere " + s + " segundos entre um envio e outro.");
-  }
-  const { count } = await sb.from("whatsapp_envios").select("id", { count: "exact", head: true }).eq("user_id", p.user_id)
-    .eq("situacao", "enviado").gte("criado_em", new Date(agora - 3600e3).toISOString());
-  if ((count || 0) >= POR_HORA) throw new Recusa("Limite de " + POR_HORA + " envios por hora atingido.");
-  const tem = await PROVEDOR.temWhatsApp(c.instancia, numero);
-  if (tem === false) throw new Recusa("Este número não tem WhatsApp.");
+  /* 6) envia */
   try {
     const id = b.pdf
       ? await PROVEDOR.enviarPdf(c.instancia, numero, String(b.pdf), String(b.arquivo || "documento.pdf"), String(b.texto || ""))
       : await PROVEDOR.enviarTexto(c.instancia, numero, String(b.texto || ""));
-    await registrar({ ...base, telefone: numero, situacao: "enviado", mensagem_id: id });
-    return { ok: true, numero };
+    const envioId = await registrar({ ...base, telefone: numero, situacao: "enviado", mensagem_id: id, jid: conf.jid });
+    return { ok: true, numero, envioId, enviadoEm: new Date().toISOString(), conferidoEm: conf.em,
+      enviadasHora: uso.enviadasHora + 1, limite: POR_HORA };
   } catch (e) {
+    if (e instanceof ForaDoAr) throw e;
     await registrar({ ...base, telefone: numero, situacao: "falhou", motivo: String((e as Error).message || e) });
     throw new Recusa(String((e as Error).message || e));
   }
 }
 
+/* ===================== avisos da Evolution ===================== */
+function lista(x: any): any[] { return Array.isArray(x) ? x : x ? [x] : []; }
+/* número de quem mandou: @s.whatsapp.net; no endereço novo (@lid) o número vem à parte */
+function numeroDoRemetente(x: any): string | null {
+  const k = x?.key || {};
+  const cand = [k.remoteJid, k.senderPn, k.remoteJidAlt, x?.senderPn, x?.sender].map((v) => String(v || ""));
+  for (const j of cand) {
+    if (!j || j.endsWith("@g.us") || j.includes("broadcast") || j.endsWith("@lid") || j.endsWith("@newsletter")) continue;
+    const n = celularBR(j.split("@")[0]);
+    if (n) return n;
+  }
+  return null;
+}
+async function avisoSituacao(con: any, dados: any) {
+  for (const x of lista(dados)) {
+    const id = String(x?.keyId || x?.key?.id || x?.messageId || "");
+    const st = String(x?.status ?? x?.update?.status ?? "").toUpperCase();
+    if (!id || !st) continue;
+    const entregue = st === "DELIVERY_ACK" || st === "3", lida = st === "READ" || st === "PLAYED" || st === "4" || st === "5";
+    if (!entregue && !lida) continue;
+    const { data: env } = await sb.from("whatsapp_envios").select("id,entregue_em,lida_em").eq("mensagem_id", id)
+      .eq("user_id", con.user_id).maybeSingle();
+    if (!env) continue;
+    const agora = new Date().toISOString(), campos: any = {};
+    if (!env.entregue_em) campos.entregue_em = agora;              /* lida sem "entregue" antes: entregue no mesmo instante */
+    if (lida && !env.lida_em) campos.lida_em = agora;
+    if (Object.keys(campos).length) await sb.from("whatsapp_envios").update(campos).eq("id", env.id);
+  }
+}
+async function avisoRecebida(con: any, dados: any) {
+  for (const x of lista(dados?.messages || dados)) {
+    if (!x || x.key?.fromMe) continue;                             /* o que a própria vendedora mandou */
+    const numero = numeroDoRemetente(x);
+    if (!numero) continue;
+    const desde = new Date(Date.now() - DIAS_RESPOSTA * 864e5).toISOString();
+    /* a mais NOVA enviada a esse número em 7 dias; já respondida → nada (uma resposta conta uma vez) */
+    const { data: env } = await sb.from("whatsapp_envios").select("id,respondida_em,criado_em").eq("user_id", con.user_id)
+      .eq("telefone", numero).eq("situacao", "enviado").gte("criado_em", desde).order("criado_em", { ascending: false }).limit(1);
+    const e = env && env[0];
+    if (!e || e.respondida_em) continue;
+    const ts = Number(x.messageTimestamp) ? new Date(Number(x.messageTimestamp) * 1000).toISOString() : new Date().toISOString();
+    if (Date.parse(ts) < Date.parse(e.criado_em)) continue;                               /* mensagem de antes do envio (sincronia atrasada) */
+    const campos: any = { respondida_em: ts };
+    await sb.from("whatsapp_envios").update(campos).eq("id", e.id).is("respondida_em", null);
+    /* respondeu = chegou: se o aviso de entregue se perdeu, fica entregue também */
+    await sb.from("whatsapp_envios").update({ entregue_em: ts }).eq("id", e.id).is("entregue_em", null);
+    /* NADA da mensagem (texto, nome, foto) é guardado */
+  }
+}
+
+/* ===================== faxina ===================== */
 async function faxina() {
   const { data: L } = await sb.from("whatsapp_conexoes").select("*");
-  const { data: cfgU } = await sb.from("docs").select("data").eq("colecao", "config").eq("id", "usuarios").maybeSingle();
-  const fichas = (cfgU?.data?.lista || []) as any[];
+  const fs = await fichas();
   let desligadas = 0, conferidas = 0;
   for (const c of L || []) {
     const { data: p } = await sb.from("perfis").select("nome,ativo").eq("user_id", c.user_id).maybeSingle();
-    const f = p ? fichas.find((u) => u && u.nome === p.nome) : null;
-    const pode = !!(p && p.ativo !== false && f && f.ativo !== false && f.zapConectar === true);
-    if (!pode) {
-      if (c.situacao !== "desconectado" || c.motivo !== "colaborador inativo ou sem permissão") {
+    const f = p ? fs.find((u) => u && u.nome === p.nome) || null : null;
+    if (!podeUsar(p, f)) {
+      if (c.situacao !== "desconectado" || c.motivo !== "colaborador inativo ou bloqueado") {
         try { await PROVEDOR.sair(c.instancia); } catch { /* segue */ }
         await atualizarConexao(c.user_id, { situacao: "desconectado", desconectado_em: new Date().toISOString(),
-          motivo: "colaborador inativo ou sem permissão", aviso_visto: true });
+          motivo: "colaborador inativo ou bloqueado", aviso_visto: true });
         desligadas++;
       }
       continue;
     }
+    await garantirAvisos(c);
     await sincronizar(c); conferidas++;
   }
   return { ok: true, conferidas, desligadas };
@@ -278,16 +396,22 @@ async function faxina() {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  let p: any = null, loja = "";
   try {
     const url = new URL(req.url);
     const b = await req.json().catch(() => ({}));
-    /* aviso da Evolution (conexão caiu ou voltou) */
+    loja = String(b.loja || "");
+    /* avisos da Evolution: conexão, situação da mensagem e mensagem recebida */
     if (url.searchParams.get("s")) {
       const c = await cfg();
       if (!c.segredo || url.searchParams.get("s") !== c.segredo) return resp({ erro: "recusado" }, 403);
       const inst = String(b.instance || b.instanceName || "");
       const { data: con } = await sb.from("whatsapp_conexoes").select("*").eq("instancia", inst).maybeSingle();
-      if (con) await sincronizar(con);
+      if (!con) return resp({ ok: true });
+      const ev = String(b.event || "").toLowerCase().replace(/_/g, ".");
+      if (ev === "messages.update") await avisoSituacao(con, b.data);
+      else if (ev === "messages.upsert") await avisoRecebida(con, b.data);
+      else await sincronizar(con);
       return resp({ ok: true });
     }
     /* faxina do banco */
@@ -296,34 +420,45 @@ Deno.serve(async (req) => {
       if (!c.segredo || req.headers.get("x-segredo") !== c.segredo) return resp({ erro: "recusado" }, 403);
       return resp(await faxina());
     }
-    const p = await pessoa(req);
-    const loja = String(b.loja || "");
+    p = await pessoa(req);
     switch (b.acao) {
       case "estado": {
         let c = await minhaConexao(p.user_id);
-        if (c) c = await sincronizar(c);
-        return resp({ ok: true, pode: p.pode, conexao: publico(c) });
+        if (c) { c = await sincronizar(c); await garantirAvisos(c); }
+        const valeAqui = conexaoValeNa(p, c, loja);
+        return resp({ ok: true, pode: p.pode, ambas: p.ambas === true, valeAqui,
+          conexao: publico(c && valeAqui ? { ...c, loja } : c), uso: await usoDaHora(p.user_id) });
       }
       case "conectar": {
-        if (!p.pode) throw new Recusa("Você não tem o WhatsApp do sistema liberado. Peça ao Administrador.");
+        if (!p.pode) throw new Recusa("O seu WhatsApp do sistema foi bloqueado pelo Administrador.", { bloqueado: true });
         if (!lojaPermitida(p, loja)) throw new Recusa("Empresa errada para este usuário.");
         let c = await minhaConexao(p.user_id);
-        if (c && c.loja !== loja) {
+        if (c && !conexaoValeNa(p, c, loja)) {
           c = await sincronizar(c);
           if (c.situacao === "conectado") throw new Recusa("Seu WhatsApp está conectado na outra empresa. Desconecte lá primeiro.");
           await sb.from("whatsapp_conexoes").update({ loja }).eq("user_id", p.user_id);
         }
         const inst = c ? c.instancia : nomeInstancia(loja, p.user_id);
         if (!c) {
-          await sb.from("whatsapp_conexoes").insert({ user_id: p.user_id, loja, nome: p.nome, instancia: inst, situacao: "aguardando" });
+          await sb.from("whatsapp_conexoes").insert({ user_id: p.user_id, loja, nome: p.nome, instancia: inst, situacao: "aguardando",
+            avisos_versao: AVISOS_VERSAO });
           c = await minhaConexao(p.user_id);
         }
-        if (!(await PROVEDOR.existe(inst))) await PROVEDOR.criar(inst);
+        if (!(await PROVEDOR.existe(inst))) {
+          await PROVEDOR.criar(inst);
+          await sb.from("whatsapp_conexoes").update({ avisos_versao: AVISOS_VERSAO }).eq("user_id", p.user_id);
+        } else await garantirAvisos(c);
         const e = await PROVEDOR.estado(inst);
-        if (e.situacao === "conectado") { c = await sincronizar(c); return resp({ ok: true, conexao: publico(c) }); }
-        const qr = await PROVEDOR.qr(inst);
+        if (e.situacao === "conectado") { c = await sincronizar(c); return resp({ ok: true, conexao: publico({ ...c, loja }) }); }
+        let qr: string | null = null, codigo: string | null = null;
+        if (b.numeroChip) {
+          const n = celularBR(String(b.numeroChip));
+          if (!n) throw new Recusa("Digite o número do seu WhatsApp com DDD (ex.: 37 9 9999-9999).");
+          codigo = await PROVEDOR.codigo(inst, n);
+          if (!codigo) throw new Recusa("O WhatsApp não devolveu o código agora. Tente de novo em alguns segundos.");
+        } else qr = await PROVEDOR.qr(inst);
         await atualizarConexao(p.user_id, { situacao: "aguardando", nome: p.nome, aviso_visto: true });
-        return resp({ ok: true, qr, conexao: publico({ ...c, situacao: "aguardando" }) });
+        return resp({ ok: true, qr, codigo, conexao: publico({ ...c, loja, situacao: "aguardando" }) });
       }
       case "desconectar": {
         const c = await minhaConexao(p.user_id);
@@ -341,7 +476,7 @@ Deno.serve(async (req) => {
       case "enviar":
         return resp(await enviar(p, b));
       case "registrar": {
-        /* não deu pelo WhatsApp conectado e abriu o do celular: fica anotado */
+        /* páginas abertas antes da v nova ainda chamam: fica anotado como antes */
         if (!TIPOS.includes(String(b.tipo)) || !lojaPermitida(p, loja)) throw new Recusa("Registro inválido.");
         await registrar({ loja, user_id: p.user_id, nome: p.nome, cliente_id: b.clienteId || null, cliente_nome: b.clienteNome || null,
           telefone: String(b.telefone || ""), tipo: String(b.tipo), ref_id: b.refId || null, ref_numero: b.refNumero ? String(b.refNumero) : null,
@@ -350,18 +485,27 @@ Deno.serve(async (req) => {
       }
       case "lista": {
         if (p.funcao !== "Administrador" || !lojaPermitida(p, loja)) throw new Recusa("Só o Administrador vê as conexões.");
-        const { data: L } = await sb.from("whatsapp_conexoes").select("*").eq("loja", loja);
+        const { data: L } = await sb.from("whatsapp_conexoes").select("*");
+        const { data: P } = await sb.from("perfis").select("user_id,nome,loja,ambas,ativo");
+        const perf: Record<string, any> = {};
+        (P || []).forEach((x: any) => { perf[x.user_id] = x; });
+        const daqui = (L || []).filter((c: any) => c.loja === loja || (perf[c.user_id] && perf[c.user_id].ambas === true));
         const out = [];
-        for (const c of L || []) out.push(await sincronizar(c));
-        const { data: cfgU } = await sb.from("docs").select("data").eq("colecao", "config").eq("id", "usuarios").maybeSingle();
-        const marcados = ((cfgU?.data?.lista || []) as any[]).filter((u) => u && u.zapConectar === true && u.ativo !== false && (u.loja || "mf") === loja)
-          .map((u) => u.nome);
-        return resp({ ok: true, conexoes: out.map((c) => ({ nome: c.nome, ...publico(c) })), marcados });
+        for (const c of daqui) out.push(await sincronizar(c));
+        const fs = await fichas();
+        /* todos os ativos da empresa (e os "ambas"); bloqueados à parte */
+        const daEmpresa = (P || []).filter((x: any) => x.ativo !== false && (x.loja === loja || x.ambas === true));
+        const bloqueados = daEmpresa.filter((x: any) => { const f = fs.find((u) => u && u.nome === x.nome); return f && f.zapBloqueado === true; })
+          .map((x: any) => x.nome);
+        return resp({ ok: true, conexoes: out.map((c) => ({ nome: c.nome, ...publico(c) })),
+          marcados: daEmpresa.map((x: any) => x.nome).filter((n: string) => bloqueados.indexOf(n) < 0), bloqueados });
       }
       case "desligar": {
         if (p.funcao !== "Administrador" || !lojaPermitida(p, loja)) throw new Recusa("Só o Administrador desliga a conexão de outra pessoa.");
-        const { data: c } = await sb.from("whatsapp_conexoes").select("*").eq("loja", loja).eq("nome", String(b.nome || "")).maybeSingle();
-        if (c) {
+        const { data: L } = await sb.from("whatsapp_conexoes").select("*").eq("nome", String(b.nome || ""));
+        for (const c of L || []) {
+          const { data: dono } = await sb.from("perfis").select("loja,ambas").eq("user_id", c.user_id).maybeSingle();
+          if (c.loja !== loja && !(dono && dono.ambas === true)) continue;
           try { await PROVEDOR.sair(c.instancia); } catch { /* segue */ }
           await atualizarConexao(c.user_id, { situacao: "desconectado", desconectado_em: new Date().toISOString(),
             motivo: "desligado pelo Administrador", aviso_visto: true });
@@ -371,7 +515,12 @@ Deno.serve(async (req) => {
     }
     throw new Recusa("Pedido desconhecido.");
   } catch (e) {
-    if (e instanceof Recusa) return resp({ ok: false, motivo: e.message });
+    if (e instanceof Recusa) return resp({ ok: false, motivo: e.message, ...e.extra });
+    if (e instanceof ForaDoAr) {
+      console.error("whatsapp fora do ar", e.message);
+      await anotarFora(loja, p, e.message);
+      return resp({ ok: false, fora: true, motivo: FORA_DO_AR });
+    }
     console.error("whatsapp", e);
     return resp({ ok: false, motivo: "O WhatsApp do sistema não respondeu: " + String((e as Error).message || e) });
   }
