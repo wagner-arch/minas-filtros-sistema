@@ -156,6 +156,17 @@ const PROVEDOR = {
     return (r.dados && (r.dados.pairingCode || r.dados.qrcode?.pairingCode)) || null;
   },
   async sair(inst: string) { await evo("DELETE", "/instance/logout/" + encodeURIComponent(inst)); },
+  /* DIAGNÓSTICO (30/11): só LEITURA — a versão da Evolution (a página inicial dela diz) */
+  async versao() {
+    const r = await evo("GET", "/");
+    const d = r.dados || {};
+    return { status: r.status, versao: d.version ? String(d.version) : null };
+  },
+  /* DIAGNÓSTICO (30/11): só LEITURA — os avisos (webhook) que a Evolution guardou nesta conexão */
+  async avisosDe(inst: string) {
+    const r = await evo("GET", "/webhook/find/" + encodeURIComponent(inst));
+    return { status: r.status, dados: r.dados };
+  },
   async temWhatsApp(inst: string, numero: string): Promise<{ tem: boolean | null; jid: string | null }> {
     const r = await evo("POST", "/chat/whatsappNumbers/" + encodeURIComponent(inst), { numbers: [numero] });
     if (!r.ok || !Array.isArray(r.dados)) return { tem: null, jid: null };    /* não deu para conferir: segue */
@@ -371,6 +382,48 @@ async function avisoRecebida(con: any, dados: any) {
   }
 }
 
+/* ===================== diagnóstico dos avisos (30/11, só leitura) ===================== */
+/* o endereço do aviso leva o segredo (?s=…): sai sempre escondido */
+export function esconderSegredo(u: unknown): string | null {
+  if (u === null || u === undefined || u === "") return null;
+  return String(u).replace(/([?&]s=)[^&#]*/gi, "$1*****");
+}
+/* da resposta da Evolution, só o que interessa ao diagnóstico — nada de cabeçalhos, chaves ou ids */
+export function resumoAvisos(r: { status: number; dados: any }) {
+  const d = r && r.dados && typeof r.dados === "object" ? (r.dados.webhook && typeof r.dados.webhook === "object" ? r.dados.webhook : r.dados) : null;
+  if (!d || !Object.keys(d).length) return { status: r ? r.status : null, guardado: false };
+  const eventos = Array.isArray(d.events) ? d.events.map((e: unknown) => String(e)) : null;
+  return {
+    status: r.status,
+    guardado: true,
+    ativo: d.enabled === undefined ? null : !!d.enabled,
+    eventos,
+    tem_situacao_mensagem: eventos ? eventos.includes("MESSAGES_UPDATE") : null,
+    tem_mensagem_recebida: eventos ? eventos.includes("MESSAGES_UPSERT") : null,
+    por_evento: d.webhookByEvents ?? d.byEvents ?? null,
+    base64: d.webhookBase64 ?? d.base64 ?? null,
+    endereco: esconderSegredo(d.url),
+    campos: Object.keys(d).filter((k) => !/header|key|token|secret|apikey/i.test(k)).sort(),   /* só os NOMES, para ver o formato */
+    atualizado_em: d.updatedAt || null,
+  };
+}
+async function diagnosticoAvisos(loja: string) {
+  const { data: L } = await sb.from("whatsapp_conexoes").select("user_id,loja,nome,instancia,situacao,avisos_versao");
+  const { data: P } = await sb.from("perfis").select("user_id,ambas");
+  const ambas: Record<string, boolean> = {};
+  (P || []).forEach((x: any) => { ambas[x.user_id] = x.ambas === true; });
+  const daqui = (L || []).filter((c: any) => c.loja === loja || ambas[c.user_id]);
+  const v = await PROVEDOR.versao();
+  const conexoes = [];
+  for (const c of daqui) {
+    let avisos: unknown;
+    try { avisos = resumoAvisos(await PROVEDOR.avisosDe(c.instancia)); }
+    catch (e) { if (e instanceof ForaDoAr) throw e; avisos = { erro: String((e as Error).message || e).slice(0, 200) }; }
+    conexoes.push({ nome: c.nome, loja: c.loja, situacao: c.situacao, avisos_versao_no_banco: c.avisos_versao, avisos });
+  }
+  return { ok: true, evolution: v, esperado: EVENTOS, conexoes };
+}
+
 /* ===================== faxina ===================== */
 async function faxina() {
   const { data: L } = await sb.from("whatsapp_conexoes").select("*");
@@ -499,6 +552,11 @@ Deno.serve(async (req) => {
           .map((x: any) => x.nome);
         return resp({ ok: true, conexoes: out.map((c) => ({ nome: c.nome, ...publico(c) })),
           marcados: daEmpresa.map((x: any) => x.nome).filter((n: string) => bloqueados.indexOf(n) < 0), bloqueados });
+      }
+      case "diagnostico_avisos": {
+        /* 30/11: só LÊ da Evolution (versão e avisos guardados em cada conexão); não muda nada */
+        if (p.funcao !== "Administrador" || !lojaPermitida(p, loja)) throw new Recusa("Só o Administrador consulta os avisos do WhatsApp.");
+        return resp(await diagnosticoAvisos(loja));
       }
       case "desligar": {
         if (p.funcao !== "Administrador" || !lojaPermitida(p, loja)) throw new Recusa("Só o Administrador desliga a conexão de outra pessoa.");
