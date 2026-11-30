@@ -29963,7 +29963,9 @@ function abrirEstoque(modo,colab,local,pedInst,pidPre){
     consumo:"Lançar consumo interno"}[modo]||"Movimento";
   $("es_titulo").textContent=t;
   $("es_sub").textContent=nomeLoja()+((modo==="req"||modo==="dev")&&esLocal?" · "+(modo==="req"?"para o ":"do ")+nomeLocal(esLocal):"");
-  opcoes("es_prod",produtos.filter(function(p){return (p.status||"ativo")==="ativo";}),
+  /* 30/11: plano e serviço saem daqui — não são peça de prateleira. Vale para os cinco modos
+     desta janela: requisitar, devolver, lançar movimento, transferir e consumo. */
+  opcoes("es_prod",produtos.filter(function(p){return (p.status||"ativo")==="ativo"&&!semPrateleira(p);}),
     function(p){return p.id;},function(p){return p.nome;},null);
   opcoes("es_centro",centrosOrdenados().filter(function(c){return c.tipo==="saida";}),
     function(c){return c.id;},function(c){return caminhoCentro(c);},"— sem centro —");
@@ -30394,7 +30396,9 @@ function naoConteInvHtml(local){
 function podeAprovarInv(){return ehAdministrador();}
 function invDaLoja(){return inventarios.filter(function(v){return v.loja===lojaAtual;});}
 function invAbertoDe(local){return invDaLoja().filter(function(v){return v.local===local&&INV_ABERTOS.indexOf(v.status)>=0;})[0]||null;}
-function ehProdSistemaInv(p){try{return produtoDeSistema(p);}catch(e){return false;}}
+/* 30/11: além dos produtos de sistema, o inventário também não conta plano nem serviço — eles
+   não estão na prateleira para serem contados. Os 71 serviços do catálogo entravam na lista. */
+function ehProdSistemaInv(p){try{return produtoDeSistema(p)||semPrateleira(p);}catch(e){return false;}}
 function produtosDoInv(inv){
   /* inventário de alguns produtos: só os escolhidos, mais nada */
   if(inv&&Array.isArray(inv.pids))return produtos.filter(function(p){return inv.pids.indexOf(p.id)>=0;});
@@ -34203,17 +34207,29 @@ async function voltarSepararAf__corpo(id){
    produto e a conta do aparelho acompanhado. O que vai para o banco é a RESPOSTA dela, produto
    por produto, gravada em config/serie_regra. Assim as duas pontas não podem divergir: mudou a
    regra aqui, a lista muda junto na próxima entrada de quem cuida disso.
-   Vai também a lista dos GRUPOS, para o produto cadastrado depois da última publicação já
-   cair na regra certa. */
+   Vai também a lista dos GRUPOS QUE PEDEM SÉRIE POR SI — e ela sai da REGRA_GRUPO_SERIE,
+   nunca dos produtos marcados.
+   DEFEITO DE 30/11, corrigido aqui: a lista de grupos era montada com o grupo de CADA produto
+   que pedia série. Bastava UM produto estar marcado "sim" no cadastro para o grupo inteiro
+   entrar na lista — entraram "Centrais Filtragem" e "Peças e acessórios", e o banco passou a
+   exigir série de 75 das 78 peças e das 11 centrais. Requisição de peça travou das 10:30 até
+   o Oráculo corrigir a est_pede_serie no banco (cópia em backup.est_pede_serie_20261130).
+   Agora cada GRUPO do catálogo é perguntado à regra de grupo (regraDoGrupoProd), que não sabe
+   de produto marcado: só Purificadores e Bebedouros têm serie:true. O produto fora desses dois
+   grupos que pede série continua indo pela lista de IDS, um por um — nunca pelo grupo. */
 function regraSerieAtual(){
   var ids=[],grupos={};
   (produtos||[]).forEach(function(p){
     if(!p||!p.id)return;
     var pede=false;
     try{pede=pedeSerieProduto(p);}catch(e){pede=false;}
-    if(!pede)return;
-    ids.push(p.id);
-    if(p.grupo)grupos[String(p.grupo).trim()]=1;
+    if(pede)ids.push(p.id);
+    /* o GRUPO entra só se a regra de grupo pedir série para ele, sem olhar o produto */
+    var g=String((p.grupo||"")).trim();
+    if(!g||grupos[g])return;
+    var rg=null;
+    try{rg=regraDoGrupoProd({grupo:g});}catch(e){rg=null;}
+    if(rg&&rg.serie)grupos[g]=1;
   });
   return {produtos:ids.sort(),grupos:Object.keys(grupos).sort(ordAZ)};
 }
@@ -34654,11 +34670,26 @@ async function lerMudancasAf(){
 }
 /* ===== IMPRIMIR A LISTA DE SEPARAÇÃO: só as "A separar" que estão na tela, por pessoa ===== */
 /* plano, serviço e equipamento de cliente não são produto de prateleira: ficam fora da lista impressa */
-function naoSeparaAf(i){
+/* ===== O QUE NÃO É DE PRATELEIRA (30/11, decisão dele) ====================================
+   Plano e serviço são LINHA DE VENDA, não peça: não têm estoque, não se requisita, não se
+   devolve, não se transfere, não se lança consumo e não se conta no inventário. A VENDA
+   continua vendendo os dois normalmente — o que sai é só a parte de estoque.
+   A regra mora AQUI, numa função só, e por ela passam o seletor da janela de estoque, a lista
+   impressa do almoxarifado e o inventário. Duas listas de "o que não é de prateleira" acabariam
+   divergindo — foi o que aconteceu até agora: a impressão já tirava plano e serviço, e o
+   seletor da requisição deixava os dois entrarem.
+   SUCATA e USADO-TROCA NÃO entram aqui: o Purificador Sucata anda no estoque de verdade. */
+var COD_SEM_PRATELEIRA=["PLANO-PI","PLANO-PII","SRV-ATEND","SRV-ORC","OS-CLIENTE"];
+function semPrateleira(p){
+  if(!p)return false;
+  var pid=p.id||p.pid||"",i={pid:pid,cod:p.cod};
   try{if(ehPlano(i)||ehServico(i))return true;}catch(e){}
-  var p=prodPorId(i&&i.pid)||{},c=String((i&&i.cod)||p.cod||"").toUpperCase();
-  return ["PLANO-PI","PLANO-PII","SRV-ATEND","SRV-ORC","OS-CLIENTE"].indexOf(c)>=0;
+  var pr=(pid?prodPorId(pid):null)||{};
+  var c=String(p.cod||pr.cod||"").toUpperCase();
+  return COD_SEM_PRATELEIRA.indexOf(c)>=0;
 }
+window.__semPrateleiraMF=function(p){return semPrateleira(p);};
+function naoSeparaAf(i){return semPrateleira(i);}
 function imprimirSeparacaoAf(){
   /* 27/11: o almoxarifado não separa mais, mas continua precisando da folha na prateleira —
      agora é a lista do que está ESPERANDO quem pediu vir retirar. */

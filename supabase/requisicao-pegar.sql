@@ -2,7 +2,19 @@
 --  PEGAR A REQUISIÇÃO NO ALMOXARIFADO  (27/11/2026, decisão do Wagner)
 --  "Aceitar requisição" = "peguei no almoxarifado"
 --  Versão 3 — com as duas correções que ele pediu depois de ler a v2,
---  mais o acerto do último recurso do est_pede_serie:
+--  mais o acerto do último recurso do est_pede_serie.
+--
+--  JÁ APLICADO NO BANCO em 27/11. Depois disso entrou uma correção:
+--    30/11 — est_pede_serie: os grupos do automático passaram a estar
+--    ESCRITOS NA FUNÇÃO (Purificadores e Bebedouros) em vez de vir da
+--    lista "grupos" do config/serie_regra, que estava trazendo grupos
+--    inteiros por causa de um produto marcado "sim" e travou a
+--    requisição de peças. Achada pelo Oráculo, liberada por ele e
+--    aplicada no banco no mesmo dia; cópia da definição anterior em
+--    backup.est_pede_serie_20261130. O arquivo abaixo já traz a função
+--    corrigida — era preciso, senão rodá-lo de novo desfaria a correção.
+--
+--  As duas correções da v3:
 --    1. NADA PELA METADE. Os "return" de recusa no meio da função NÃO
 --       desfaziam o que já tinha sido gravado: o return termina a função
 --       normalmente e a transação grava. Segunda série inválida e a
@@ -181,18 +193,27 @@ comment on function public.est_responde(text, text) is
 --   produtos: os ids que pedem série, gerados pela PRÓPRIA regra do
 --             sistema (o pedeSerieProduto rodado produto por produto).
 --             É a resposta exata: nada é reinterpretado aqui.
---   grupos:   os nomes dos grupos que pedem série, para o produto que
---             entrou no cadastro DEPOIS de a lista ter sido gravada.
--- Produto que não está na lista de ids ainda passa pela lista de grupos:
--- na dúvida, o banco PEDE a série, que é o lado seguro.
 --
--- ÚLTIMO RECURSO, se o documento não existir: Purificadores e Bebedouros,
--- que são os dois grupos com serie:true na REGRA_GRUPO_SERIE do sistema
--- (acerto dele, 27/11 — a v2 tinha só Purificadores, e um bebedouro
--- sairia do almoxarifado sem série).
+-- NO AUTOMÁTICO, OS GRUPOS SÃO SÓ PURIFICADORES E BEBEDOUROS — e estão
+-- escritos AQUI DENTRO, não vêm do documento. Essa é a REGRA_GRUPO_SERIE
+-- do sistema, os dois únicos grupos com serie:true.
+--
+-- POR QUÊ (correção de 30/11/2026, achada pelo Oráculo e liberada por ele,
+-- aplicada no banco no mesmo dia; cópia da definição anterior em
+-- backup.est_pede_serie_20261130):
+--   a versão de 27/11 lia a lista "grupos" do documento. Só que o sistema
+--   gravava ali os grupos dos produtos marcados — e um grupo entrava
+--   inteiro se UM produto dele estivesse marcado "sim". Entraram "Centrais
+--   Filtragem" e "Peças e acessórios", e o banco passou a exigir série de
+--   TODAS as peças e TODAS as centrais: 75 de 78 peças e 11 de 11 centrais.
+--   Requisição de peça travou das 10:30 até a correção. O cadastro "sim" e
+--   a lista de ids continuam valendo, e é por eles que um produto fora de
+--   Purificadores/Bebedouros pede série — um por um, nunca o grupo inteiro.
+--   O sistema também foi corrigido para gravar em "grupos" só estes dois,
+--   mas o banco NÃO depende mais disso: a lista do documento é ignorada.
 create or replace function public.est_pede_serie(p_loja text, p_produto text)
 returns boolean language plpgsql stable as $$
-declare p jsonb; v text; regra jsonb; grupos jsonb; g text;
+declare p jsonb; v text; regra jsonb; g text;
 begin
   select data into p
     from public.docs
@@ -214,19 +235,17 @@ begin
     return true;
   end if;
 
-  grupos := coalesce(regra->'grupos', '["Purificadores","Bebedouros"]'::jsonb);
-  if jsonb_typeof(grupos) <> 'array' then
-    grupos := '["Purificadores","Bebedouros"]'::jsonb;
-  end if;
-
+  -- CORREÇÃO 30/11 (Oráculo, liberada pelo Wagner): no automático, os grupos que pedem
+  -- série são SÓ os da REGRA_GRUPO_SERIE do sistema (Purificadores e Bebedouros).
+  -- A lista "grupos" do documento juntava grupos em que só ALGUNS produtos estão
+  -- marcados "sim" (Centrais, Peças) e fazia o banco exigir série de todos eles.
   g := lower(btrim(coalesce(p->>'grupo','')));
-  return exists(select 1 from jsonb_array_elements_text(grupos) t
-                 where lower(btrim(t)) = g);
+  return g in ('purificadores','bebedouros');
 end
 $$;
 
 comment on function public.est_pede_serie(text, text) is
-  'O produto pede número de série? O cadastro manda; no automático valem as listas de config/serie_regra, que o sistema grava. Sem o documento: Purificadores e Bebedouros. 27/11/2026.';
+  'O produto pede número de série? O cadastro manda; depois vale a lista de ids de config/serie_regra, que o sistema grava; no automático, só os grupos Purificadores e Bebedouros, escritos aqui dentro. 30/11/2026.';
 
 -- RESERVADO PARA ENCOMENDA naquele estoque — a MESMA conta do
 -- reservadoEncomendaLocal de hoje: só o item cuja mercadoria já CHEGOU
@@ -251,6 +270,37 @@ $$;
 
 comment on function public.est_reservado_encomenda(text, text, text) is
   'Quantas unidades estão separadas para encomenda naquele estoque, igual ao reservadoEncomendaLocal do sistema. 27/11/2026.';
+
+
+-- O QUE NÃO É DE PRATELEIRA (30/11, decisão dele): plano e serviço são
+-- LINHA DE VENDA, não peça. Eles saíram do seletor da janela de estoque no
+-- sistema; aqui a porta do banco recusa do mesmo jeito, para não depender
+-- da tela — é a mesma razão da est_pede_serie.
+-- A regra é a MESMA do semPrateleira do sistema:
+--   · grupo "Planos"                       -> plano
+--   · grupo com "servi" ou "mão de obra"   -> serviço
+--   · os códigos de sistema que não são peça
+-- SUCATA e USADO-TROCA NÃO entram: o Purificador Sucata anda no estoque de
+-- verdade, e tirá-lo daqui quebraria a troca.
+create or replace function public.est_sem_prateleira(p_produto text)
+returns boolean language plpgsql stable as $$
+declare p jsonb; g text; c text;
+begin
+  select data into p from public.docs
+   where colecao = 'produtos' and id = p_produto limit 1;
+  if p is null then return false; end if;
+
+  g := lower(btrim(coalesce(p->>'grupo','')));
+  if g = 'planos' then return true; end if;
+  if g ~ 'servi|m[ãa]o de obra' then return true; end if;
+
+  c := upper(btrim(coalesce(p->>'cod','')));
+  return c in ('PLANO-PI','PLANO-PII','SRV-ATEND','SRV-ORC','OS-CLIENTE');
+end
+$$;
+
+comment on function public.est_sem_prateleira(text) is
+  'Plano ou serviço? Não é peça de prateleira: não sai do almoxarifado por requisição. Igual ao semPrateleira do sistema. 30/11/2026.';
 
 
 -- ---------------------------------------------------------------------
@@ -428,6 +478,14 @@ begin
     tem     := public.est_saldo(p_loja, pid, 'empresa');
     reserva := public.est_reservado_encomenda(p_loja, pid, 'empresa');
     leva    := least(quer, greatest(tem - reserva, 0));
+
+    -- PLANO E SERVIÇO NÃO SAEM POR REQUISIÇÃO (30/11): recusa aqui dentro,
+    -- e o bloco desfaz o que já tiver sido feito nos itens anteriores.
+    if public.est_sem_prateleira(pid) then
+      raise exception using errcode='P0001', message='recusa',
+        detail=(jsonb_build_object('erro','nao_e_de_prateleira','pid',pid,
+          'msg','Plano e serviço não saem do almoxarifado: eles não têm estoque.'))::text;
+    end if;
 
     -- PRODUTO QUE PEDE SÉRIE não sai sem série, mesmo que a tela não mande
     if leva > 0 and public.est_pede_serie(p_loja, pid) then
@@ -677,6 +735,7 @@ revoke all on function public.est_local_req(jsonb)                              
 revoke all on function public.est_usuario(text)                                  from public, anon, authenticated;
 revoke all on function public.est_responde(text, text)                           from public, anon;
 revoke all on function public.est_pede_serie(text, text)                         from public, anon;
+revoke all on function public.est_sem_prateleira(text)                           from public, anon;
 revoke all on function public.est_reservado_encomenda(text, text, text)          from public, anon;
 revoke all on function public.requisicao_pegar(text, text, jsonb, text, jsonb)   from public, anon;
 
@@ -684,6 +743,7 @@ grant execute on function public.est_saldo(text, text, text)                    
 grant execute on function public.est_serie_norm(text)                             to authenticated;
 grant execute on function public.est_local_req(jsonb)                             to authenticated;
 grant execute on function public.est_pede_serie(text, text)                       to authenticated;
+grant execute on function public.est_sem_prateleira(text)                         to authenticated;
 grant execute on function public.est_reservado_encomenda(text, text, text)        to authenticated;
 grant execute on function public.requisicao_pegar(text, text, jsonb, text, jsonb) to authenticated;
 -- est_usuario devolve a ficha inteira do colaborador: fica só para as
@@ -750,6 +810,19 @@ grant execute on function public.requisicao_pegar(text, text, jsonb, text, jsonb
 --    and lower(coalesce(p.data->>'grupo','')) in ('purificadores','bebedouros','refis')
 --  order by 3, 2 limit 20;
 --
+-- m) PLANO E SERVIÇO NÃO SAEM POR REQUISIÇÃO (30/11). A conta dos que o
+--    banco considera fora da prateleira tem de bater com a do sistema:
+-- select case when lower(coalesce(data->>'grupo','')) = 'planos' then 'plano'
+--             when lower(coalesce(data->>'grupo','')) ~ 'servi|m[ãa]o de obra' then 'servico'
+--             else 'outro' end as tipo,
+--        count(*) filter (where public.est_sem_prateleira(id)) as o_banco_recusa,
+--        count(*) as total
+--   from public.docs where colecao='produtos' group by 1 order by 1;
+--    -> plano e servico: recusados = total; outro: recusados = 0 (menos os
+--       códigos de sistema que não são peça)
+--    E a chamada com um plano tem de voltar erro, sem gravar nada:
+-- select public.requisicao_pegar('mf','<req de ensaio>','[{"pid":"<id de um plano>","qtd":1}]'::jsonb);
+--
 -- j) NADA PELA METADE (correção dele). Requisição com DOIS produtos, o
 --    segundo com série inválida: a chamada tem de recusar e NADA pode
 --    mudar — nem série, nem pedido, nem movimento, nem a requisição.
@@ -796,6 +869,7 @@ grant execute on function public.requisicao_pegar(text, text, jsonb, text, jsonb
 -- =====================================================================
 -- drop function if exists public.requisicao_pegar(text, text, jsonb, text, jsonb);
 -- drop function if exists public.est_reservado_encomenda(text, text, text);
+-- drop function if exists public.est_sem_prateleira(text);
 -- drop function if exists public.est_pede_serie(text, text);
 -- drop function if exists public.est_responde(text, text);
 -- drop function if exists public.est_usuario(text);
