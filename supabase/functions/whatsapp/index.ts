@@ -13,8 +13,11 @@
 //   Por isso "Verify JWT" fica DESLIGADO: a função confere o token por conta própria.
 //
 // REGRAS (06/11; trocadas em 30/11 pelas decisões dele)
-//   - TODO usuário ativo conecta; só não conecta quem o Administrador BLOQUEOU na ficha
-//     (config/usuarios: zapBloqueado). A marca antiga zapConectar não vale mais (campo fica guardado).
+//   - TODO usuário ativo conecta. Desde 01/12 (v635) o "Bloquear o WhatsApp do sistema" saiu da ficha e a
+//     função IGNORA o zapBloqueado (o campo e o histórico continuam guardados na ficha); só o INATIVO não usa.
+//     A marca antiga zapConectar não vale mais (campo fica guardado).
+//   - ação "conferir_numero" (01/12): a tela pergunta, antes do envio MANUAL, se o telefone serve e se está
+//     em algum cadastro da empresa — só para a empresa permitida da pessoa; só lê, não grava nada.
 //   - uma conexão por pessoa. Quem é "ambas" usa a MESMA conexão nas duas empresas; cada envio,
 //     conferência e contagem fica na empresa ABERTA no envio. Os outros ficam presos à empresa em que conectaram.
 //   - envia só para número que EXISTE em algum registro da empresa (cliente/lead tel..tel4, orçamento,
@@ -191,10 +194,10 @@ async function fichas() {
   const { data } = await sb.from("docs").select("data").eq("colecao", "config").eq("id", "usuarios").maybeSingle();
   return (data?.data?.lista || []) as any[];
 }
-/* pode usar o WhatsApp do sistema: ativo e não bloqueado pelo Administrador (30/11) */
+/* pode usar o WhatsApp do sistema: ativo (01/12: o zapBloqueado da ficha não vale mais — fica só guardado) */
 function podeUsar(perfil: any, ficha: any) {
   if (!perfil || perfil.ativo === false) return false;
-  if (ficha && (ficha.ativo === false || ficha.zapBloqueado === true)) return false;
+  if (ficha && ficha.ativo === false) return false;
   return true;
 }
 async function pessoa(req: Request) {
@@ -525,7 +528,7 @@ async function pedidosDaEmpresa(loja: string, P: any[], conexoes: any[]) {
   const fs = await fichas();
   const marcados = (P || []).filter((x: any) => x.ativo !== false && x.funcao !== "Administrador" && (x.loja === loja || x.ambas === true))
     .map((x: any) => ({ p: x, f: fs.find((u) => u && u.nome === x.nome) || null }))
-    .filter((m) => m.f && m.f.zapPedir === true && m.f.ativo !== false && m.f.zapBloqueado !== true);
+    .filter((m) => m.f && m.f.zapPedir === true && m.f.ativo !== false);
   if (!marcados.length) return [];
   const agora = Date.now(), hoje = diaSP(agora), inicioDia = new Date(hoje + "T00:00:00-03:00").toISOString();
   const { data: D } = await sb.from("whatsapp_desconexoes").select("user_id,inicio,fim")
@@ -551,10 +554,11 @@ async function faxina() {
     const { data: p } = await sb.from("perfis").select("nome,ativo").eq("user_id", c.user_id).maybeSingle();
     const f = p ? fs.find((u) => u && u.nome === p.nome) || null : null;
     if (!podeUsar(p, f)) {
-      if (c.situacao !== "desconectado" || c.motivo !== "colaborador inativo ou bloqueado") {
+      /* "colaborador inativo ou bloqueado" é o texto antigo (até a v634): já desligada, não desliga de novo */
+      if (c.situacao !== "desconectado" || (c.motivo !== "colaborador inativo" && c.motivo !== "colaborador inativo ou bloqueado")) {
         try { await PROVEDOR.sair(c.instancia); } catch { /* segue */ }
         await atualizarConexao(c.user_id, { situacao: "desconectado", desconectado_em: new Date().toISOString(),
-          motivo: "colaborador inativo ou bloqueado", aviso_visto: true });
+          motivo: "colaborador inativo", aviso_visto: true });
         desligadas++;
       }
       continue;
@@ -646,6 +650,26 @@ Deno.serve(async (req) => {
       }
       case "enviar":
         return resp(await enviar(p, b));
+      case "conferir_numero": {
+        /* 01/12: antes do envio MANUAL a tela pergunta se o telefone serve. A MESMA regra do envio automático
+           (celular com DDD; número em algum cadastro DA EMPRESA ABERTA; "sem WhatsApp" conferido nos últimos 30
+           dias), só para a empresa permitida da pessoa. Só LÊ: não grava nada e não fala com o WhatsApp. */
+        if (!lojaPermitida(p, loja)) throw new Recusa("Empresa errada para este usuário.");
+        const tel = String(b.telefone || "");
+        const def = defeitoTelefone(tel);
+        if (def === "semDDD") return resp({ ok: true, serve: false, semDDD: true, motivo: "Telefone sem DDD — complete o cadastro." });
+        if (def === "fixo") return resp({ ok: true, serve: false, fixo: true, motivo: "Este telefone é fixo — não tem WhatsApp." });
+        if (def) return resp({ ok: true, serve: false, invalido: true, motivo: "Número inválido para o WhatsApp." });
+        const numero = celularBR(tel)!;
+        const { data: existe, error: eCad } = await sb.rpc("whatsapp_numero_no_sistema", { p_loja: loja, p_numero: numero });
+        if (eCad) throw new Error("conferência do cadastro: " + eCad.message);
+        if (!existe) return resp({ ok: true, serve: false, foraDoCadastro: true, numero,
+          motivo: "Este número não está em nenhum cadastro da empresa — o sistema só envia para quem está cadastrado." });
+        const { data: g } = await sb.from("whatsapp_numeros").select("tem,conferido_em").eq("loja", loja).eq("numero", numero).maybeSingle();
+        if (g && g.tem === false && Date.now() - Date.parse(g.conferido_em) < DIAS_NUMERO * 864e5)
+          return resp({ ok: true, serve: false, semWhatsapp: true, numero, conferidoEm: g.conferido_em, motivo: "Este número não tem WhatsApp." });
+        return resp({ ok: true, serve: true, numero });
+      }
       case "registrar": {
         /* páginas abertas antes da v nova ainda chamam: fica anotado como antes */
         if (!TIPOS.includes(String(b.tipo)) || !lojaPermitida(p, loja)) throw new Recusa("Registro inválido.");
@@ -663,11 +687,10 @@ Deno.serve(async (req) => {
         const daqui = (L || []).filter((c: any) => c.loja === loja || (perf[c.user_id] && perf[c.user_id].ambas === true));
         const out = [];
         for (const c of daqui) out.push(await sincronizar(c));
-        const fs = await fichas();
-        /* todos os ativos da empresa (e os "ambas"); bloqueados à parte */
+        /* todos os ativos da empresa (e os "ambas"). 01/12: ninguém mais é bloqueado — a lista "bloqueados" vai
+           vazia (páginas antigas ainda leem o campo) */
         const daEmpresa = (P || []).filter((x: any) => x.ativo !== false && (x.loja === loja || x.ambas === true));
-        const bloqueados = daEmpresa.filter((x: any) => { const f = fs.find((u) => u && u.nome === x.nome); return f && f.zapBloqueado === true; })
-          .map((x: any) => x.nome);
+        const bloqueados: string[] = [];
         /* 30/11: quem está marcado "Pedir o WhatsApp conectado" e quanto ficou fora hoje (a lista não falha por isso) */
         let pedidos: unknown[] = [];
         try { pedidos = await pedidosDaEmpresa(loja, P || [], L || []); } catch (e) { console.error("pedidos", String((e as Error).message || e)); }
