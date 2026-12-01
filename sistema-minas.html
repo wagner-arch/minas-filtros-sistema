@@ -47803,9 +47803,77 @@ function cargaDiaria(j){
   var m=(minutos(j.almocoIni)-minutos(j.entrada))+(minutos(j.saida)-minutos(j.almocoFim));
   return m>0?m:480;
 }
-function pontoDe(quem,data){
-  return pontos.filter(function(p){return p.loja===lojaAtual&&p.colaborador===quem&&p.data===data;})[0]||null;
+/* ===== PONTO DUPLICADO: O DIA É UM SÓ (01/12, regra dele revisada pelo Oráculo) =====
+   Pode haver mais de um documento da mesma pessoa, empresa e data (nasciam no toque repetido da
+   batida). Nada se apaga nem se muda no formato: a CONTA junta os documentos do dia numa leitura só.
+   - documento marcado `duplicadoDe` é ignorado;
+   - entrada = a mais cedo; saída = a mais tarde;
+   - almoço (saída e volta) = do documento que tem AS DUAS batidas do almoço; nenhum com as duas,
+     a mais cedo de cada;
+   - batida ajustada ou lançada pelo Administrador vale sobre as outras daquela marcação;
+   - a situação do dia (normal, falta, folga…) é a do documento PRINCIPAL.
+   Principal = o documento que tem mais batidas; empatando, o mais antigo. É nele que a batida
+   nova, o ajuste e o pedido de ajuste gravam (`pontoDocDe`). A aba Vendas lê o ponto com a
+   mesma regra (pontoDoDiaDe, função whatsapp). */
+function pontosDoDia(quem,data,loja){
+  loja=loja||lojaAtual;
+  return pontos.filter(function(p){return p.loja===loja&&p.colaborador===quem&&p.data===data&&!p.duplicadoDe;});
 }
+function nBatidasPonto(p){return MARCACOES.filter(function(m){return p[m.k]&&p[m.k].hora;}).length;}
+function nascimentoPonto(p){
+  var em=MARCACOES.map(function(m){var b=p[m.k];return b&&b.em?String(b.em):"";}).filter(Boolean).sort()[0];
+  return em||String(p.criadoEm||"9999");
+}
+function principalDoDia(L){
+  if(!L||!L.length)return null;
+  if(L.length===1)return L[0];
+  return L.slice().sort(function(a,b){
+    return (nBatidasPonto(b)-nBatidasPonto(a))||nascimentoPonto(a).localeCompare(nascimentoPonto(b))||
+      String(a.id).localeCompare(String(b.id));})[0];
+}
+function juntarPontoDia(L){
+  if(!L||!L.length)return null;
+  if(L.length===1)return L[0];
+  var pr=principalDoDia(L),v={};
+  Object.keys(pr).forEach(function(k){v[k]=pr[k];});
+  function bats(k){return L.filter(function(d){return d[k]&&d[k].hora;}).map(function(d){return {d:d,b:d[k]};});}
+  function ajustada(k){
+    var a=bats(k).filter(function(x){return x.b.ajustado||x.b.lancado;});
+    if(!a.length)return null;
+    var doPr=a.filter(function(x){return x.d===pr;})[0];
+    return (doPr||a.sort(function(x,y){return String(y.b.em||"").localeCompare(String(x.b.em||""));})[0]).b;
+  }
+  function ponta(k,maisTarde){
+    var a=bats(k);if(!a.length)return null;
+    a.sort(function(x,y){return minutos(x.b.hora)-minutos(y.b.hora);});
+    return (maisTarde?a[a.length-1]:a[0]).b;
+  }
+  var comAlmoco=[pr].concat(L).filter(function(d){return d.almocoIni&&d.almocoIni.hora&&d.almocoFim&&d.almocoFim.hora;})[0];
+  var porK={checkin:ponta("checkin",false),checkout:ponta("checkout",true),
+    almocoIni:comAlmoco?comAlmoco.almocoIni:ponta("almocoIni",false),
+    almocoFim:comAlmoco?comAlmoco.almocoFim:ponta("almocoFim",false)};
+  MARCACOES.forEach(function(m){var b=ajustada(m.k)||porK[m.k];if(b)v[m.k]=b;else delete v[m.k];});
+  v.ajustes=[].concat.apply([],L.map(function(d){return d.ajustes||[];}));
+  v.solicitacoes=[].concat.apply([],L.map(function(d){return d.solicitacoes||[];}));
+  v._juntado=L.map(function(d){return d.id;});
+  return v;
+}
+/* LEITURA: o dia juntado (com um documento só, é o próprio documento) */
+function pontoDe(quem,data){return juntarPontoDia(pontosDoDia(quem,data));}
+/* GRAVAÇÃO: o documento principal do dia (nunca o dia juntado, que não existe no banco) */
+function pontoDocDe(quem,data){return principalDoDia(pontosDoDia(quem,data));}
+/* os dias de um mês, um por pessoa e data; sem `quem`, de todo mundo da empresa aberta */
+function diasDoPontoMes(quem,c){
+  var g={},ord=[];
+  pontos.forEach(function(p){
+    if(p.loja!==lojaAtual||p.duplicadoDe||(quem&&p.colaborador!==quem)||String(p.data||"").slice(0,7)!==c)return;
+    var k=p.colaborador+"|"+p.data;
+    if(!g[k]){g[k]=[];ord.push(k);}g[k].push(p);
+  });
+  return ord.map(function(k){return juntarPontoDia(g[k]);});
+}
+window.__pontoJuntoMF={dia:function(q,d){return pontoDe(q,d);},doc:function(q,d){return pontoDocDe(q,d);},
+  mes:function(q,c){return diasDoPontoMes(q,c);}};
 function ehDiaUtil(data){var w=new Date(data+"T00:00:00").getDay();return w>=1&&w<=5;}
 /* ===== v591 (23/11, regra dele): O BANCO DE HORAS SEGUE A TOLERÂNCIA DA LEI =====
    CLT art. 58 §1º: variações de até 5 minutos por marcação, com o limite de 10 minutos no dia, NÃO
@@ -47883,10 +47951,19 @@ function calcDia(quem,p){
   }
   r.almocoCurto=almocoCurtoDia(p,j);
   if(!p.checkin&&ehDiaUtil(p.data)&&p.data<hojeISO()){r.faltas=1;r.saldo=-r.carga;}
+  /* 01/12 (regra dele): HOJE, entrada batida e saída ainda não — o dia está "em andamento" e fica
+     FORA do banco de horas até a saída. DIA PASSADO sem a saída: conta como dívida (como sempre
+     contou) e mostra "falta a saída — peça ajuste"; aprovado o ajuste, vale a hora real. */
+  if(p.checkin&&!p.checkout){
+    if(p.data===hojeISO()){r.emAndamento=true;r.saldo=0;r.saldoBruto=0;r.tolerado=0;}
+    else if(p.data<hojeISO())r.faltaSaida=true;
+  }
   return r;
 }
+var MSG_FALTA_SAIDA="falta a saída — peça ajuste";
 function resumoPonto(quem,c){
-  var lista=pontos.filter(function(p){return p.loja===lojaAtual&&p.colaborador===quem&&comp(p.data)===c;});
+  /* 01/12: um item por DIA (os documentos repetidos do mesmo dia vêm juntados) */
+  var lista=diasDoPontoMes(quem,c);
   var r={dias:0,faltas:0,atraso:0,trabalhado:0,carga:0,saldo:0,lista:lista};
   lista.forEach(function(p){
     var d=calcDia(quem,p);
@@ -48539,7 +48616,8 @@ async function enviarSolicitacaoPonto__corpo(){
       return erro("Os horários ficaram fora de ordem: "+nomeMarcHist(a.k)+" "+res[a.k]+" e "+nomeMarcHist(b.k)+" "+res[b.k]+
         ". A ordem é entrada, saída do almoço, volta do almoço e saída.");
   }
-  var p=p0,novo=!p,grupo=uid(),emIso=new Date().toISOString(),qd=hojeISO()+" "+agoraHM();
+  /* 01/12: p0 é o dia juntado (para comparar); o pedido grava no documento PRINCIPAL do dia */
+  var p=pontoDocDe(usuarioAtual,data),novo=!p,grupo=uid(),emIso=new Date().toISOString(),qd=hojeISO()+" "+agoraHM();
   var novas=itens.map(function(x){
     return {id:uid(),grupo:grupo,marc:x.k,hora:x.hora,de:x.de,motivo:x.motivo,por:usuarioAtual,
       em:emIso,quando:qd,status:"pendente"};});
@@ -48553,8 +48631,10 @@ async function enviarSolicitacaoPonto__corpo(){
     try{doc=await api.pedirAjustePonto(lojaAtual,data,novo?uid():p.id,novas);}
     catch(e){$("ps_alerta").innerHTML='<div class="note crit">Não foi salvo: '+esc((e&&e.message)||String(e))+"</div>";return false;}
     if(doc&&doc.id){
-      if(novo){p=doc;pontos.push(p);}
-      else{p.solicitacoes=doc.solicitacoes||p.solicitacoes;}
+      /* 01/12: o banco devolve o documento em que gravou (pode não ser o principal do dia) */
+      var loc=pontos.filter(function(x){return x.id===doc.id;})[0];
+      if(loc)loc.solicitacoes=doc.solicitacoes||loc.solicitacoes;
+      else{p=doc;pontos.push(p);}
     }
   }else{
     if(novo)p={id:uid(),loja:lojaAtual,colaborador:usuarioAtual,data:data,tipo:"normal",criadoEm:hojeISO()};
@@ -48652,6 +48732,7 @@ function situacaoDoDia(nome,dia){
     return {t:"ainda não bateu",c:"p-mut"};
   }
   var d=calcDia(nome,p);
+  if(d.faltaSaida)return {t:MSG_FALTA_SAIDA,c:"p-crit"};
   return d.atraso?{t:"atrasado · "+d.atraso+" min",c:"p-warn"}:{t:"no horário",c:"p-ok"};
 }
 function linhaEquipe(nome,dia,c){
@@ -48768,11 +48849,13 @@ function htmlEspelhoPonto(nome,c){
     if(p&&p.tipo&&p.tipo!=="normal")obs.push({falta:"falta",justificada:"falta justificada",folga:"folga",ferias:"férias"}[p.tipo]||p.tipo);
     if(p&&p.almocoIni&&p.almocoIni.motivoForaHora)obs.push("saída do almoço fora do previsto: "+p.almocoIni.motivoForaHora);
     if(!p&&j.cobra&&ehDiaUtil(k)&&!fer&&k<hojeISO())obs.push("sem registro (falta)");
+    if(j.cobra&&dd&&dd.faltaSaida)obs.push(MSG_FALTA_SAIDA);
+    if(j.cobra&&dd&&dd.emAndamento)obs.push("em andamento");
     (p&&p.ajustes||[]).forEach(function(a){ajs.push(dataCurta(k)+" · "+textoAjuste(a));});
     L.push("<tr><td>"+dataCurta(k).slice(0,5)+" "+SEM[cur.getDay()]+"</td><td>"+cel("checkin")+"</td><td>"+cel("almocoIni")+"</td>"+
       "<td>"+cel("almocoFim")+(p&&p.almocoIni?'<div style="color:#666;font-size:9px">prev. '+esc(voltaPrevista(j,p))+"</div>":"")+"</td><td>"+cel("checkout")+"</td>"+
       '<td style="text-align:right">'+(dd&&dd.trabalhado?hhmm(dd.trabalhado):"—")+'</td><td style="text-align:right">'+(dd&&dd.atraso?dd.atraso+" min":"—")+"</td>"+
-      '<td style="text-align:right">'+(j.cobra&&dd?(dd.saldo>=0?"+":"")+hhmm(dd.saldo):"—")+"</td><td>"+esc(obs.join(" · "))+"</td></tr>");
+      '<td style="text-align:right">'+(j.cobra&&dd?(dd.emAndamento?"—":(dd.saldo>=0?"+":"")+hhmm(dd.saldo)):"—")+"</td><td>"+esc(obs.join(" · "))+"</td></tr>");
     cur.setDate(cur.getDate()+1);
   }
   return '<div class="espelho" style="font:11px/1.35 Arial,sans-serif;color:#111;padding:6mm 10mm;box-sizing:border-box;width:794px">'+
@@ -49137,7 +49220,7 @@ function penalidadesAssiduidade(quem,c){
   var lista=[],B=BENEFICIOS.assid,vistos={};
   /* 03/11: quem não é cobrado no ponto não tem falta nem atraso no prêmio */
   if(!jornadaDe(quem).cobra)return lista;
-  pontos.filter(function(p){return p.loja===lojaAtual&&p.colaborador===quem&&comp(p.data)===c;}).forEach(function(p){
+  diasDoPontoMes(quem,c).forEach(function(p){
     vistos[p.data]=1;
     var d=calcDia(quem,p);
     if(d.faltas)lista.push({data:p.data,tipo:"falta",minutos:0,desconto:+B.porFalta||0});
@@ -50014,14 +50097,36 @@ async function limparFotosAntigas(){
   }
   if(mudou)console.log(mudou+" dia(s) de ponto tiveram a foto apagada pelo prazo de guarda");
 }
+/* ===== 01/12: UMA BATIDA POR VEZ =====
+   Entre o toque e a gravação há segundos de espera (hora do servidor, câmera, localização). Cada
+   toque nesse meio começava OUTRA batida e criava outro documento do dia. Agora a batida em
+   andamento trava as outras da mesma pessoa até gravar, desistir ou falhar; e, na hora de gravar,
+   o documento do dia é procurado DE NOVO (`gravarBatida`). A trava se solta sozinha em 2 minutos
+   se a câmera ou a localização nunca responderem. */
+var batidaEmCurso={quem:"",ate:0};
+var BATIDA_TRAVA_MS=120000;
+function travarBatida(quem){
+  if(batidaEmCurso.quem===quem&&Date.now()<batidaEmCurso.ate)return false;
+  batidaEmCurso={quem:quem,ate:Date.now()+BATIDA_TRAVA_MS};return true;
+}
+function soltarBatida(){batidaEmCurso={quem:"",ate:0};}
+window.__batidaEmCursoMF=function(){return batidaEmCurso.quem&&Date.now()<batidaEmCurso.ate?batidaEmCurso.quem:"";};
 async function baterPonto(k){
+  if(!travarBatida(usuarioAtual)){
+    toast("Aguarde: a batida anterior ainda está sendo gravada.");return;}
+  var gravando=false;
+  try{gravando=await baterPonto__corpo(k);}
+  finally{if(!gravando)soltarBatida();}
+}
+/* devolve true quando a batida seguiu para a câmera/gravação (quem solta a trava é ela) */
+async function baterPonto__corpo(k){
   /* 17/11: entrou pela outra empresa — a batida não grava, nem pelo botão nem pelo facial */
   if(pontoEmOutraEmpresa(usuarioAtual)){
     $("po_status").innerHTML='<div class="note crit"><b>'+esc(msgPontoOutraEmpresa(usuarioAtual))+"</b></div>";
-    toast("Batida não registrada.");return;}
+    toast("Batida não registrada.");return false;}
   var hb;
   try{hb=await horaOficialPonto();}
-  catch(eH){$("po_status").innerHTML='<div class="note crit"><b>'+esc(MSG_HORA_PONTO)+'</b></div>';toast("Batida não registrada.");return;}
+  catch(eH){$("po_status").innerHTML='<div class="note crit"><b>'+esc(MSG_HORA_PONTO)+'</b></div>';toast("Batida não registrada.");return false;}
   var quem=usuarioAtual,hoje=hb.data,j=jornadaDe(quem),m=MARCACOES.filter(function(x){return x.k===k;})[0];
   /* 03/11: todos podem bater; quem não é cobrado fica só registrado */
   var p=pontoDe(quem,hoje);
@@ -50072,24 +50177,25 @@ async function baterPonto(k){
            assinalada para o Administrador (a lei nao admite travar a marcacao). */
         if(mot===null)extra.semMotivoAlmoco=true;else extra.motivoForaHora=mot;
         seguir();});
-      return;
+      return true;
     }
   }
   seguir();
+  return true;
 }
 function comFoto(u,k,m,j,p,hoje,quem,extra){
   var agora=(modoBanco()&&desvioServidor!=null)?agoraBrasilia().hm:agoraHM();
   abrirCamera("ponto",m.n,quem+" · "+hoje+" às "+agora,function(foto,sig,info){
     /* v591: câmera que falha NÃO bloqueia — a batida grava marcada "sem foto", com o motivo */
     if(!foto&&info&&info.falha){extra.semFotoMotivo=info.falha;gravarBatida(u,k,m,j,p,hoje,quem,"",null,extra);return;}
-    if(!foto){$("po_status").innerHTML='<div class="note warn"><b>A batida não foi feita:</b> a janela da foto foi fechada. '+
+    if(!foto){soltarBatida();$("po_status").innerHTML='<div class="note warn"><b>A batida não foi feita:</b> a janela da foto foi fechada. '+
       "Toque no botão de novo. Se a câmera não abrir, a batida grava sem foto e o Administrador confere depois.</div>";return;}
     gravarBatida(u,k,m,j,p,hoje,quem,foto,sig,extra);
   });
 }
 function gravarBatida(u,k,m,j,p,hoje,quem,foto,sig,extra){
   /* a mesma trava por dentro: nenhum caminho grava a batida na empresa que não é a do cadastro */
-  if(pontoEmOutraEmpresa(quem)){
+  if(pontoEmOutraEmpresa(quem)){soltarBatida();
     $("po_status").innerHTML='<div class="note crit"><b>'+esc(msgPontoOutraEmpresa(quem))+"</b></div>";
     toast("Batida não registrada.");return;}
   extra=extra||{};
@@ -50098,12 +50204,21 @@ function gravarBatida(u,k,m,j,p,hoje,quem,foto,sig,extra){
   var conferir=!!foto&&(par==null||par<FACE_LIMITE);
   $("po_geo").innerHTML='<div class="note">Buscando sua localização…</div>';
   pegarLocal(async function(loc,erro){
+   try{
     /* v514: a hora é conferida com o servidor AGORA (depois da foto e da localização) */
     var hb;
     try{hb=await horaOficialPonto();}
     catch(eH){$("po_status").innerHTML='<div class="note crit"><b>'+esc(MSG_HORA_PONTO)+'</b></div>';$("po_geo").innerHTML="";toast("Batida não registrada.");return;}
     if(hb.data!==hoje){$("po_status").innerHTML='<div class="note crit"><b>O dia virou enquanto a batida era feita.</b> Bata de novo.</div>';$("po_geo").innerHTML="";renderPonto();return;}
     var hora=hb.hm;
+    /* 01/12: o documento do dia é procurado DE NOVO aqui — o `p` do toque pode estar velho (outra
+       batida pode ter criado o documento enquanto esta esperava a câmera e a localização) */
+    var pDia=pontoDe(quem,hoje);
+    if(pDia&&pDia[k]){
+      $("po_status").innerHTML='<div class="note warn"><b>'+m.n+" já foi batido hoje às "+esc(pDia[k].hora)+
+        ".</b> Uma marcação por dia. Se estiver errada, use <b>Solicitar ajuste</b>.</div>";
+      $("po_geo").innerHTML="";renderPonto();return;}
+    p=pontoDocDe(quem,hoje);
     var reg=p||{id:uid(),loja:lojaAtual,colaborador:quem,data:hoje,tipo:"normal",criadoEm:hoje};
     var antesK=p?p[k]:undefined;
     reg[k]={hora:hora,lat:loc?loc.lat:null,lng:loc?loc.lng:null,prec:loc?loc.prec:null,
@@ -50167,6 +50282,7 @@ function gravarBatida(u,k,m,j,p,hoje,quem,foto,sig,extra){
     try{checarTravaPonto();}catch(eTv){}
     try{checarLembretePonto(true);}catch(eLb){}
     try{if(!SEM_INTERNET&&modoBanco())atualizarPontoSemInternet();}catch(eSi){}
+   }finally{soltarBatida();}
   });
 }
 /* ===== v591 (23/11): COMPROVANTE DE CADA MARCAÇÃO =====
@@ -50535,6 +50651,8 @@ function renderPonto(){
     if(d.feriado)marca="feriado · "+d.feriado;
     var pend=(x.solicitacoes||[]).filter(function(s){return s.status==="pendente";}).length;
     if(pend)marca=(marca?marca+" · ":"")+"ajuste solicitado";
+    /* 01/12: dia passado sem a saída — conta como dívida até o ajuste aprovado */
+    var faltaS=!!d.faltaSaida&&!d.naoCobra;
     /* v592: na tabela fica SÓ o horário que vale; ajustado em azul com *, e tocar nele (ou no dia)
        abre o detalhe daquele dia na aba Histórico. A foto, a origem e o "!" saíram daqui. */
     function cel(k){var v=x[k];
@@ -50548,10 +50666,13 @@ function renderPonto(){
     tr.innerHTML="<td><b>"+esc(dataCurta(x.data).slice(0,5))+(temAj?"*":"")+"</b>"+
         '<span class="po-sem">'+esc(dsem)+"</span>"+
         (x.data===hoje?'<span class="po-hj">hoje</span>':"")+
-        (marca?'<div class="t-sub">'+esc(marca)+"</div>":"")+"</td>"+
+        (marca?'<div class="t-sub">'+esc(marca)+"</div>":"")+
+        (faltaS?'<div class="t-sub po-faltasaida" style="color:var(--crit)"><b>'+esc(MSG_FALTA_SAIDA)+"</b></div>":"")+"</td>"+
       "<td>"+cel("checkin")+"</td><td>"+cel("almocoIni")+"</td><td>"+cel("almocoFim")+"</td><td>"+cel("checkout")+"</td>"+
-      '<td class="num"><span class="pill '+(d.saldo>0?"p-ok":d.saldo<0?"p-crit":"p-mut")+'">'+
-        (d.saldo>0?"+":"")+hhmm(d.saldo)+"</span></td>";
+      '<td class="num">'+(d.emAndamento
+        ?'<span class="pill p-mut po-andamento" title="fica fora do banco de horas até a saída">em andamento</span>'
+        :'<span class="pill '+(d.saldo>0?"p-ok":d.saldo<0?"p-crit":"p-mut")+'">'+
+        (d.saldo>0?"+":"")+hhmm(d.saldo)+"</span>")+"</td>";
     tr.onclick=function(ev){
       if(ev.target&&ev.target.getAttribute&&ev.target.getAttribute("data-poaj"))return;
       abrirHistDoDia(x.data);};
@@ -50617,8 +50738,7 @@ var SEM_ABREV=["dom","seg","ter","qua","qui","sex","sáb"];
 /* v592: quantos dias do mês a pessoa trabalhou (dia com hora trabalhada). SÓ MOSTRA. */
 function diasTrabalhadosMes(quem,c){
   var n=0;
-  pontos.forEach(function(p){
-    if(p.loja!==lojaAtual||p.colaborador!==quem||String(p.data||"").slice(0,7)!==c)return;
+  diasDoPontoMes(quem,c).forEach(function(p){
     try{if(calcDia(quem,p).trabalhado>0)n++;}catch(e){}
   });
   return n;
@@ -50678,8 +50798,7 @@ function renderPontoPremio(quem,c){
 /* v591: as batidas que ficaram sem foto, para o Administrador conferir */
 function batidasSemFoto(quem,c){
   var out=[];
-  pontos.forEach(function(p){
-    if(p.loja!==lojaAtual||(quem&&p.colaborador!==quem)||String(p.data||"").slice(0,7)!==c)return;
+  diasDoPontoMes(quem,c).forEach(function(p){
     MARCACOES.forEach(function(m){
       var b=p[m.k];if(!b||!b.hora)return;
       if(b.foto||b.origem==="computador")return;
@@ -50804,8 +50923,7 @@ function renderPontoHist(quem,c){
    SÓ MOSTRA: nada aqui muda batida, foto, banco de horas nem prêmio. */
 function batidasDoMes(quem,c){
   var out=[];
-  pontos.forEach(function(p){
-    if(p.loja!==lojaAtual||p.colaborador!==quem||String(p.data||"").slice(0,7)!==c)return;
+  diasDoPontoMes(quem,c).forEach(function(p){
     MARCACOES.forEach(function(m){
       var b=p[m.k];if(!b||!b.hora)return;
       out.push({data:p.data,k:m.k,marc:nomeMarcHist(m.k),hora:b.hora,b:b});
@@ -50919,7 +51037,9 @@ async function salvarAjustePonto__corpo(){
   var data=$("pj_data").value,mot=$("pj_obs").value.trim();
   if(!data){$("pj_alerta").innerHTML='<div class="note crit"><b>Informe o dia.</b></div>';return false;}
   if(!mot){$("pj_alerta").innerHTML='<div class="note crit"><b>Escreva o motivo do ajuste.</b> Ele fica no histórico e o colaborador vê.</div>';return false;}
-  var p=pontoDe(pjQuem,data),novo=!p;
+  /* 01/12: grava no documento PRINCIPAL do dia; o que a tela mostrou é o dia juntado, então o
+     horário que continua igual ao juntado não vira "lançamento" no principal */
+  var pDia=pontoDe(pjQuem,data)||{},p=pontoDocDe(pjQuem,data),novo=!p;
   if(novo)p={id:uid(),loja:lojaAtual,colaborador:pjQuem,data:data,tipo:"normal",criadoEm:hojeISO(),lancadoPeloAdm:true};
   var antes=novo?null:JSON.parse(JSON.stringify(p)),n=0,erro="";
   function volta(){if(antes){Object.keys(p).forEach(function(k){delete p[k];});Object.assign(p,antes);}}
@@ -50927,6 +51047,7 @@ async function salvarAjustePonto__corpo(){
   if((p.tipo||"normal")!==tipo){registrarAjuste(p,{marc:"situacao",de:p.tipo||"normal",para:tipo,motivo:mot});p.tipo=tipo;n++;}
   if(tipo==="normal")MARCACOES.forEach(function(m){
     var v=$("pj_"+m.k).value,b=p[m.k];
+    if(v&&pDia[m.k]&&pDia[m.k].hora===v)return;
     if(v){if(ajustarMarcacao(p,m.k,v,mot))n++;}
     else if(b){
       /* lançamento do Administrador pode ser tirado (fica no histórico); horário batido não se apaga */
