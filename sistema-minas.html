@@ -6708,6 +6708,11 @@ img{max-width:100%}
             <div class="fld"><label for="u_zapBloqueado">Bloquear o WhatsApp do sistema</label>
               <select id="u_zapBloqueado"><option value="nao">Não</option><option value="sim">Sim — não pode conectar nem enviar</option></select>
               <div class="help">Todo colaborador ativo conecta o próprio chip e envia as mensagens pelo sistema. Marque só para impedir alguém de propósito. Só o Administrador muda.</div></div>
+            <!-- 30/11: "Pedir o WhatsApp conectado" — marcado e desconectado, a janela do QR Code aparece ao
+                 entrar e de 5 em 5 minutos (fecha e segue trabalhando). O Administrador nunca recebe o pedido. -->
+            <div class="fld"><label for="u_zapPedir">Pedir o WhatsApp conectado</label>
+              <select id="u_zapPedir"><option value="nao">Não</option><option value="sim">Sim — pedir para conectar quando estiver desconectado</option></select>
+              <div class="help">Desconectado, a pessoa vê a janela para conectar ao entrar e a cada 5 minutos; pode fechar e continuar trabalhando. Não vale para o Administrador. Só o Administrador muda.</div></div>
           </div>
           <div class="grid g4" style="margin-top:16px">
             <div class="fld"><label for="u_ctps">CTPS</label><input id="u_ctps"></div>
@@ -36943,6 +36948,7 @@ function abrirUsuario(i){
   $("u_telasNovas").value=(u.telasNovas===true)?"sim":"nao";$("u_telasNovas").disabled=!ehAdministrador();
   $("u_zapConectar").value=(u.zapConectar===true)?"sim":"nao";$("u_zapConectar").disabled=true;
   $("u_zapBloqueado").value=(u.zapBloqueado===true)?"sim":"nao";$("u_zapBloqueado").disabled=!ehAdministrador();
+  $("u_zapPedir").value=(u.zapPedir===true)?"sim":"nao";$("u_zapPedir").disabled=!ehAdministrador();
   usFilhos=(u.filhos||[]).slice();
   $("u_temfilhos").value=(usFilhos.length?"sim":(u.temfilhos||"nao"));
   $("u_alerta").innerHTML="";
@@ -66902,8 +66908,9 @@ function zapConectado(){
   return zapLiberado()&&!SEM_INTERNET&&!!ZAP_SIS.conexao&&ZAP_SIS.conexao.situacao==="conectado"&&ZAP_SIS.conexao.loja===lojaAtual;
 }
 async function atualizarEstadoZap(){
-  if(!zapLiberado()&&!ehAdministrador()){renderBotaoZap();return;}
+  if(!zapLiberado()&&!ehAdministrador()){ZAP_SIS.ultimaResp=null;renderBotaoZap();return;}
   var r=await zapChamar("estado");
+  ZAP_SIS.ultimaResp=r||null;   /* o pedido de conectar (30/11) usa a mesma consulta: nada de chamada a mais */
   if(r&&r.ok){ZAP_SIS.pode=!!r.pode;ZAP_SIS.conexao=r.conexao||null;ZAP_SIS.uso=r.uso||null;ZAP_SIS.carregadoEm=Date.now();}
   if(ehAdministrador())await carregarForaZap();
   renderBotaoZap();
@@ -66930,10 +66937,81 @@ var zapLigado=false;
 function iniciarZapSistema(){
   renderBotaoZap();
   if(zapLigado)return;zapLigado=true;
-  atualizarEstadoZap();
+  cicloZap();
   carregarNumerosZap();
-  setInterval(function(){if(!document.hidden)atualizarEstadoZap();},300000);
+  setInterval(function(){if(!document.hidden)cicloZap();},ZAP_PEDIDO_MS);
 }
+/* a cada 5 minutos: UMA consulta do estado e, com ela, o pedido de conectar (30/11) */
+async function cicloZap(){
+  await atualizarEstadoZap();
+  try{verificarPedidoZap(ZAP_SIS.ultimaResp);}catch(e){console.warn("pedido do WhatsApp",e);}
+}
+
+/* ===== "PEDIR O WHATSAPP CONECTADO" (30/11, decisões dele) =====
+   Marcado na ficha (zapPedir, só o Administrador) e desconectado: a janela de conectar (o mesmo QR Code
+   e o mesmo código de sempre) aparece ao entrar e de 5 em 5 minutos enquanto continuar desconectado.
+   Nada trava: fecha e segue; 5 minutos depois volta. Conectou, para. Proteções:
+   - nunca para o Administrador, para inativo ou bloqueado; nunca com o WhatsApp fora do ar nem sem internet;
+   - abre POR CIMA, sem recarregar e sem tocar em formulário (o que está sendo digitado fica onde está);
+   - outra janela aberta (pedido, confirmação, documento): espera ela fechar, sem consultar o servidor de novo;
+   - várias abas: só UMA mostra a cada 5 minutos (combinado pelo armazenamento do navegador). */
+var ZAP_PEDIDO_MS=300000;
+var ZAP_PEDIDO={espera:null,esperaMs:30000,aba:"a"+Date.now().toString(36)+Math.random().toString(36).slice(2,8),mostrou:0,pegaMs:350};
+function zapPedidoParaMim(){
+  var u=usuarioPor(usuarioAtual)||{};
+  return u.zapPedir===true&&!ehAdministrador()&&u.ativo!==false&&u.zapBloqueado!==true;
+}
+function telaDeEntradaAberta(){
+  var l=$("login");if(!l)return false;
+  try{return !l.hidden&&getComputedStyle(l).display!=="none";}catch(e){return false;}
+}
+/* outra janela do sistema aberta (menos a própria de conectar) ou documento na tela */
+function outraJanelaZapAberta(){
+  if(document.body.classList.contains("doc-aberta"))return true;
+  var ms=document.querySelectorAll(".modal");
+  for(var i=0;i<ms.length;i++)if(!ms[i].hidden&&ms[i].id!=="zapConModal")return true;
+  return false;
+}
+function pedidoZapValeAgora(r){
+  if(!zapPedidoParaMim())return false;
+  if(SEM_INTERNET||navigator.onLine===false)return false;   /* temInternet() é promessa: aqui vale o aviso do navegador */
+  if(!r||!r.ok||r.fora)return false;                 /* fora do ar: só o aviso de sempre */
+  if(r.pode===false)return false;
+  if(zapConectado())return false;
+  if(telaDeEntradaAberta())return false;
+  return true;
+}
+function verificarPedidoZap(r){
+  if(ZAP_PEDIDO.espera){clearTimeout(ZAP_PEDIDO.espera);ZAP_PEDIDO.espera=null;}
+  if(!pedidoZapValeAgora(r))return;
+  tentarPedidoZap(r);
+}
+function tentarPedidoZap(r){
+  ZAP_PEDIDO.espera=null;
+  if(!pedidoZapValeAgora(r))return;                  /* conectou ou mudou enquanto esperava */
+  var m=$("zapConModal");if(m&&!m.hidden)return;     /* a de conectar já está aberta */
+  if(outraJanelaZapAberta()){ZAP_PEDIDO.espera=setTimeout(function(){tentarPedidoZap(r);},ZAP_PEDIDO.esperaMs);return;}
+  pegarVezPedidoZap().then(function(minha){
+    if(!minha||!pedidoZapValeAgora(r))return;
+    if(outraJanelaZapAberta()){ZAP_PEDIDO.espera=setTimeout(function(){tentarPedidoZap(r);},ZAP_PEDIDO.esperaMs);return;}
+    var m2=$("zapConModal");if(m2&&!m2.hidden)return;
+    ZAP_PEDIDO.mostrou++;
+    abrirConexaoZap({pedido:true});
+  });
+}
+/* várias abas abertas: a primeira que marcar a vez mostra; as outras ficam quietas por 5 minutos */
+function pegarVezPedidoZap(){
+  return new Promise(function(res){
+    var k="mf_zapPedirVez_"+String(usuarioAtual||"");
+    var ler=function(){try{return JSON.parse(localStorage.getItem(k)||"null");}catch(e){return null;}};
+    var v=ler(),ag=Date.now();
+    if(v&&v.aba!==ZAP_PEDIDO.aba&&ag-(+v.em||0)<ZAP_PEDIDO_MS-15000){res(false);return;}
+    try{localStorage.setItem(k,JSON.stringify({aba:ZAP_PEDIDO.aba,em:ag}));}catch(e){res(true);return;}   /* sem armazenamento: cada aba sozinha */
+    /* duas abas ao mesmo tempo: espera um instante e confere quem ficou com a vez */
+    setTimeout(function(){var v2=ler();res(!v2||v2.aba===ZAP_PEDIDO.aba);},ZAP_PEDIDO.pegaMs);
+  });
+}
+window.__zapPedidoMF={ciclo:cicloZap,verificar:verificarPedidoZap,estado:ZAP_PEDIDO,vale:pedidoZapValeAgora};
 /* botão "WhatsApp" no alto, ao lado do sino: para todo usuário que pode usar e para o Administrador */
 function renderBotaoZap(){
   var sino=$("sinoBt");if(!sino)return;
@@ -66958,6 +67036,15 @@ function textoSituacaoZap(c){
   if(c.situacao==="conectado")return c.loja!==lojaAtual?"Conectado na outra empresa.":"Conectado"+(c.numero?" · número "+fmtNumeroZap(c.numero):"")+".";
   if(c.situacao==="aguardando")return "Esperando a leitura do QR Code.";
   return "Desconectado"+(c.motivo?" ("+c.motivo+")":"")+".";
+}
+/* minutos → "45 min" · "1 h 05 min" · "0 min" (30/11) */
+function fmtMinZap(m){m=Math.max(0,Math.round(+m||0));if(m<60)return m+" min";var h=Math.floor(m/60),r=m%60;return h+" h "+("0"+r).slice(-2)+" min";}
+/* o "fora hoje" da lista do Adm (regra do ponto, 30/11): só conta entre as batidas de ponto do dia */
+function textoForaHojeZap(pd){
+  if(!pd)return "";
+  if(pd.ponto==="nao_bate")return "fora hoje: não bate ponto";
+  if(pd.ponto==="sem_ponto")return "não bateu ponto hoje";
+  return "fora hoje: "+fmtMinZap(pd.minutosHoje)+(pd.nunca?" (nunca conectou)":"");
 }
 function fmtNumeroZap(n){var d=String(n||"").replace(/\D/g,"").replace(/^55/,"");
   return d.length===11?"("+d.slice(0,2)+") "+d.slice(2,7)+"-"+d.slice(7):d;}
@@ -66992,11 +67079,13 @@ function abrirConexaoZap(opts){
   if(m.parentNode!==document.body||document.body.lastElementChild!==m)document.body.appendChild(m);
   m.hidden=false;
   $("zc_pend").innerHTML=opts.paraEnviar
-    ?'<div class="note warn"><b>Conecte o seu WhatsApp para enviar.</b> A mensagem que você escreveu não se perde: assim que conectar, ela é enviada.</div>':"";
+    ?'<div class="note warn"><b>Conecte o seu WhatsApp para enviar.</b> A mensagem que você escreveu não se perde: assim que conectar, ela é enviada.</div>'
+    :opts.pedido
+    ?'<div class="note warn" data-zappedido="1"><b>O Administrador pediu que o seu WhatsApp fique conectado ao sistema.</b> Conecte agora; se preferir, feche e continue trabalhando — o pedido volta em 5 minutos enquanto estiver desconectado. Nada do que você estava fazendo se perde.</div>':"";
   if(ZAP_SIS.conexao&&ZAP_SIS.conexao.aviso_visto===false){ZAP_SIS.conexao.aviso_visto=true;zapChamar("visto");try{renderSino();}catch(e){}}
   desenharConexaoZap();
   if(ehAdministrador())carregarListaZap();
-  if(opts.paraEnviar&&zapLiberado())pedirQrZap();
+  if((opts.paraEnviar||opts.pedido)&&zapLiberado())pedirQrZap();
 }
 function fecharConexaoZap(conectou){
   pararQrZap();
@@ -67121,12 +67210,16 @@ async function carregarListaZap(){
   ZAP_SIS.lista=r;
   var porNome={};(r.conexoes||[]).forEach(function(c){porNome[c.nome]=c;});
   var bloq=r.bloqueados||[];
+  /* 30/11: marcados "Pedir o WhatsApp conectado" — quanto ficaram fora hoje, só no horário da ficha */
+  var ped={};(r.pedidos||[]).forEach(function(x){if(x&&x.nome)ped[x.nome]=x;});
   var nomes=(r.marcados||[]).concat(bloq);(r.conexoes||[]).forEach(function(c){if(nomes.indexOf(c.nome)<0)nomes.push(c.nome);});
   nomes.sort(ordAZ);
   w.innerHTML='<p class="sect-t" style="margin-top:14px">Conexões da empresa</p>'+(nomes.length?
     '<div class="tw"><table><thead><tr><th>Colaborador</th><th>Situação</th><th>Número</th><th></th></tr></thead><tbody>'+
     nomes.map(function(nm){var c=porNome[nm];var con=c&&c.situacao==="conectado";
-      return "<tr><td>"+esc(nm)+(bloq.indexOf(nm)>=0?' <span class="pill p-mut">bloqueado</span>':"")+"</td>"+
+      var pd=ped[nm];
+      return "<tr><td>"+esc(nm)+(bloq.indexOf(nm)>=0?' <span class="pill p-mut">bloqueado</span>':"")+
+        (pd?' <span class="pill p-acc">pedir conectado</span><div class="t-sub" data-zapfora="'+esc(nm)+'">'+esc(textoForaHojeZap(pd))+"</div>":"")+"</td>"+
         '<td data-zapsit="'+esc(nm)+'"><span class="pill '+(con?"p-ok":"p-warn")+'">'+(c?(con?"conectado":c.situacao==="aguardando"?"aguardando":"desconectado"):"nunca conectou")+"</span>"+
         (c&&!con&&c.desconectado_em?'<div class="t-sub">desde '+esc(String(quandoIso?quandoIso(c.desconectado_em):c.desconectado_em))+"</div>":"")+"</td>"+
         "<td>"+(c&&c.numero?esc(fmtNumeroZap(c.numero)):"—")+"</td>"+
@@ -79572,6 +79665,10 @@ function ligar(){
       if(zbQuer!==(u.zapBloqueado===true)){u.zapBloqueado=zbQuer;
         u.zapBloqueadoHist=(u.zapBloqueadoHist||[]).concat([{quando:agoraCarimbo(),por:usuarioAtual,bloqueado:zbQuer}]);
         if(zbQuer)desligarZapDe(u.nome);}
+      /* 30/11: "Pedir o WhatsApp conectado" — campo novo (o antigo zapConectar não volta), com histórico */
+      var zpQuer=$("u_zapPedir").value==="sim";
+      if(zpQuer!==(u.zapPedir===true)){u.zapPedir=zpQuer;
+        u.zapPedirHist=(u.zapPedirHist||[]).concat([{quando:agoraCarimbo(),por:usuarioAtual,ligada:zpQuer}]);}
     }
     u.temfilhos=$("u_temfilhos").value;
     u.filhos=(u.temfilhos==="sim")?usFilhos.filter(function(f){return f.nome||f.nasc;}):[];
