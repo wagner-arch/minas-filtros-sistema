@@ -33796,6 +33796,9 @@ function abrirReposicaoItem(rid,idx){
     (ehTroca?'<br><span class="t-sub">Entra como <b>Purificador Sucata</b> — a avaliação é feita depois, no almoxarifado. Fica sob sua responsabilidade: no dia seguinte, transfira para o almoxarifado (Meu Estoque › Devolver).</span>':"")+
     "";
   $("rp_sim").textContent=ehTroca?"Sim, recebi na troca — acrescentar ao meu estoque como sucata":"Sim, peguei — adicionar ao meu estoque";
+  /* 01/12: a janela pode ter ficado com o aviso de "não foi gravado" da vez anterior */
+  $("rp_sim").hidden=false;$("rp_sim").disabled=false;$("rp_sim").removeAttribute("data-salvando");
+  $("rp_nao").textContent="Ainda não";
   /* v548: o purificador só entra no estoque com o número de série de cada unidade recebida */
   serBoxZerar();
   var wSer=document.getElementById("rp_series");
@@ -33836,10 +33839,89 @@ function abrirReposicaoItem(rid,idx){
     carregarSeries().then(function(){pintarSeriesRep();}).catch(function(){wSer.innerHTML='<div class="note crit">Não deu para ler as séries no banco. Confira a internet.</div>';});}
   $("repModal").hidden=false;
 }
+/* ===== O PEGAR QUE NÃO GRAVOU — NENHUMA SAÍDA CALADA (01/12, pedido dele) ==================
+   Quem aperta "Peguei" tem de saber o que aconteceu. Todo caminho que NÃO grava passa por aqui
+   e diz, em português, por que não gravou. O aviso FICA na tela até a pessoa fechar (o toast
+   some em menos de 3 segundos e passava batido), e mostra as duas metades do problema:
+   o que o sistema ENVIOU (itens, quantidades e quantas séries por produto) e o que o BANCO
+   RESPONDEU (ok, levou algo, código e mensagem da recusa).
+   O mesmo texto fica guardado no aparelho, nas 20 últimas tentativas, e se lê com
+   window.__diagPegarMF() — é por ele que a gente acha a causa depois, sem depender da memória
+   de quem tentou. Nada disso grava no banco. */
+var DIAG_PEGAR="mf-diag-pegar";
+function guardarDiagPegar(reg){
+  try{
+    var L=JSON.parse(localStorage.getItem(DIAG_PEGAR)||"[]");
+    L.push(reg);while(L.length>20)L.shift();
+    localStorage.setItem(DIAG_PEGAR,JSON.stringify(L));
+  }catch(e){}
+  try{console.warn("pegar no almoxarifado — não gravou",reg);}catch(e2){}
+}
+window.__diagPegarMF=function(){
+  try{return JSON.parse(localStorage.getItem(DIAG_PEGAR)||"[]");}catch(e){return [];}};
+/* o que foi enviado ao banco, em uma linha legível */
+function enviadoPegarTxt(r,itens,series){
+  var ls=(itens||[]).map(function(q){
+    var ns=(((series||{})[q.pid])||[]).length;
+    return (nomeProdCurto(q.pid)||q.pid)+" ×"+q.qtd+(ns?(" · "+ns+(ns===1?" série":" séries")):" · sem série");
+  });
+  return (ls.length?ls.join(" | "):"nenhum item")+
+    " · requisição "+((r&&r.id)||"?")+" · empresa "+lojaAtual+" · por "+usuarioAtual;
+}
+function nomeProdCurto(pid){
+  try{var p=prodPorId(pid);return p?codNomeItem({cod:p.cod,nome:p.nome}):"";}catch(e){return "";}
+}
+/* o que o banco respondeu, em uma linha legível */
+function respostaPegarTxt(res){
+  if(res===undefined||res===null)return "não respondeu nada";
+  if(typeof res!=="object")return String(res);
+  if(res.erro)return "recusa \""+res.erro+"\""+(res.msg?(": "+res.msg):"");
+  var its=(res.itens||[]).map(function(q){
+    return (nomeProdCurto(q.pid)||q.pid)+": pediu "+q.pediu+", levou "+q.levou+
+      (q.saldo!==undefined?(", saldo "+q.saldo):"")+
+      (q.encomenda!==undefined?(", encomenda "+q.encomenda):"");}).join(" | ");
+  return "ok="+(res.ok?"sim":"não")+" · levou algo="+(res.levou_algo?"sim":"não")+
+    (its?(" · "+its):"");
+}
+/* o aviso que FICA, na própria janela do recebimento (nenhuma tela nova) */
+function naoGravouPegar(porque,extra){
+  var e=extra||{};
+  guardarDiagPegar({quando:(function(){try{return agoraCarimbo();}catch(z){return "";}})(),
+    por:usuarioAtual,empresa:lojaAtual,requisicao:e.reqId||"",porque:porque,
+    enviado:e.enviado||"",respondeu:e.respondeu||""});
+  repPend=null;
+  try{serBoxZerar();}catch(e1){}
+  /* O BOTÃO NUNCA FICA PRESO EM "SALVANDO…": a travaSalvar só devolve o texto se a marca
+     data-salvando ainda estiver nele, então aqui o texto volta ANTES de tirar a marca. */
+  ["rp_sim","sq_ok"].forEach(function(id){
+    var b=$(id);if(!b)return;
+    if(String(b.textContent||"").indexOf("Salvando")>=0)
+      b.textContent=(id==="sq_ok")?"Peguei estas":"Sim, peguei — adicionar ao meu estoque";
+    b.removeAttribute("data-salvando");b.disabled=false;});
+  try{
+    $("serPegarModal").hidden=true;
+    var w=document.getElementById("rp_series");if(w)w.innerHTML="";
+    $("rp_perg").textContent="Não foi gravado.";
+    $("rp_det").innerHTML='<div class="note crit"><b>Não foi gravado porque '+esc(porque)+"</b></div>"+
+      (e.enviado?('<div class="t-sub" style="margin-top:8px"><b>O que o sistema enviou:</b><br>'+esc(e.enviado)+"</div>"):"")+
+      (e.respondeu?('<div class="t-sub" style="margin-top:6px"><b>O que o banco respondeu:</b><br>'+esc(e.respondeu)+"</div>"):"")+
+      '<div class="t-sub" style="margin-top:8px">Nada saiu do almoxarifado e a requisição continua esperando. '+
+      "Mostre esta tela a quem cuida do sistema.</div>";
+    var bS=$("rp_sim");if(bS)bS.hidden=true;
+    var bN=$("rp_nao");if(bN)bN.textContent="Fechar";
+    $("repModal").hidden=false;
+  }catch(e2){try{toast("Não foi gravado porque "+porque);}catch(e3){}}
+  try{renderEstAfazer();renderSino();atualizarBadgeEstoque();}catch(e4){}
+  return false;
+}
+window.__naoGravouPegarMF=function(p,x){return naoGravouPegar(p,x);};
 /* toque duplo nunca grava duas vezes (30/10) */
 function confirmarReposicaoItens(){return travaSalvar("confirmarReposicaoItens",confirmarReposicaoItens__corpo,this,arguments);}
 async function confirmarReposicaoItens__corpo(){
-  var x=repPend;if(!x)return;
+  var x=repPend;
+  /* (1) a janela se perdeu no meio do caminho: antes isto era um return calado */
+  if(!x)return naoGravouPegar("a janela do recebimento se perdeu no meio do caminho. "+
+    "Abra a requisição outra vez em Demandas do Estoque e aceite de novo.");
   var r=x.r,nomes=[];
   /* regra do Wagner (16/09): o usado pego na troca volta ao almoxarifado no dia seguinte — com usado de ontem ou
      antes em poder do colaborador, a reposição fica travada até ele devolver */
@@ -33888,7 +33970,17 @@ async function confirmarReposicaoItens__corpo(){
       abrirSeriePegar(r,paraPegar,function(res){
         if(!res||res.fora){repPend=null;return;}
         if(repPend)repPend.series=res.series;
-        confirmarReposicaoItens();
+        /* (4) a segunda passada nasce de um clique e ninguém pegava o erro dela: qualquer
+           tropeço aqui morria em silêncio, sem aviso e sem gravar */
+        try{
+          Promise.resolve(confirmarReposicaoItens()).catch(function(eP){
+            naoGravouPegar("deu um erro na tela depois de marcar a série: "+
+              ((eP&&eP.message)||eP)+".",{reqId:r.id});
+          });
+        }catch(eP2){
+          naoGravouPegar("deu um erro na tela depois de marcar a série: "+
+            ((eP2&&eP2.message)||eP2)+".",{reqId:r.id});
+        }
       });
       return;
     }
@@ -33926,7 +34018,15 @@ async function confirmarReposicaoItens__corpo(){
         return "O almoxarifado tem "+podePorR[q]+" de "+nomePorR[q]+". Pegar "+podePorR[q]+" agora?";
       }).join("\n");
       if(!confirm(perg+"\n\nO resto continua pendente, esperando chegar estoque.")){
-        return;   /* ele escolheu não pegar agora: nada muda */
+        /* (2) antes isto era um return calado. Vale para quem respondeu "não" E para o
+           aparelho que engole a pergunta sem mostrar nada — nos dois casos, o motivo na tela. */
+        return naoGravouPegar("o almoxarifado tem menos do que esta requisição pede e a pergunta "+
+          "de pegar só uma parte não foi respondida com sim. "+
+          faltaR.map(function(q){return "De "+(nomePorR[q]||q)+" a requisição pede "+querPorR[q]+
+            " e o almoxarifado tem "+podePorR[q]+".";}).join(" "),
+          {reqId:r.id,enviado:enviadoPegarTxt(r,pidsR.map(function(q){
+            return {pid:q,qtd:Math.min(querPorR[q],podePorR[q])};}),
+            (confSer&&confSer.mapa)||{})});
       }
       repPend.parcialOk=true;
     }
@@ -33939,24 +34039,31 @@ async function confirmarReposicaoItens__corpo(){
     else if(prevSer)itsSer.forEach(function(xs){serMapa[xs.pid]=seriesPrevReq(r,xs.pid);});
     /* as séries já entraram no estoque de quem pegou pela função do banco (ou pelo caminho
        sem banco): o bloco antigo de gravar série uma a uma não roda mais nesta tela */
+    var enviadoTxt=enviadoPegarTxt(r,itensR,serMapa);
+    /* (5) lista vazia nunca vai ao banco calada */
+    if(!itensR.length)
+      return naoGravouPegar("não sobrou nada para pegar nesta requisição — todos os itens já "+
+        "estavam recebidos ou não têm quantidade em aberto.",{reqId:r.id,enviado:enviadoTxt});
     var resR;
     try{resR=await pegarNoBancoReq(r,itensR,serMapa);}
     catch(eGv){
-      $("repModal").hidden=true;repPend=null;
-      toast("Não foi gravado: "+((eGv&&eGv.message)||eGv)+" — nada saiu do almoxarifado.");
-      return;
+      return naoGravouPegar("o banco não aceitou a gravação: "+((eGv&&eGv.message)||eGv)+".",
+        {reqId:r.id,enviado:enviadoTxt,respondeu:"erro na chamada — "+((eGv&&eGv.message)||eGv)});
     }
     if(resR&&resR.erro){
-      $("repModal").hidden=true;repPend=null;
-      toast(resR.msg||"Não deu para pegar no almoxarifado.");
-      try{renderEstAfazer();}catch(eR1){}
-      return;
+      return naoGravouPegar(resR.msg||"o banco recusou (\""+resR.erro+"\").",
+        {reqId:r.id,enviado:enviadoTxt,respondeu:respostaPegarTxt(resR)});
     }
     /* o banco já gravou a requisição inteira: relê e desenha */
     try{await lerReqFresca(r.id);}catch(eRf){}
     ((resR&&resR.itens)||[]).forEach(function(q){
       if(q.levou>0)nomes.push(q.levou+"× "+(nomePorR[q.pid]||""));
     });
+    /* (3) o banco respondeu, mas NADA saiu: antes era o toast "Nada saiu do almoxarifado", que
+       sumia em menos de 3 segundos e não dizia nem o que foi enviado nem o que o banco disse */
+    if(!nomes.length)
+      return naoGravouPegar("o banco respondeu, mas nenhuma unidade saiu do almoxarifado.",
+        {reqId:r.id,enviado:enviadoTxt,respondeu:respostaPegarTxt(resR)});
     try{avisarSerieTrocada((resR&&resR.pedidos_trocar_serie)||[]);}catch(eAv){}
     /* v632: requisição amarrada a uma ENCOMENDA (o "Atender pelo estoque") — a peça entrou na
        caixinha de quem vende, então a encomenda fica reservada lá. Pegou só parte: reserva
@@ -33964,7 +34071,7 @@ async function confirmarReposicaoItens__corpo(){
     try{await encPegouDaRequisicao(r,resR);}catch(eEn2){console.warn("encomenda pelo estoque",eEn2);}
     serBoxZerar();
     $("repModal").hidden=true;repPend=null;
-    toast(nomes.length?("Você pegou "+nomes.join(", ")+"."):"Nada saiu do almoxarifado.");
+    toast("Você pegou "+nomes.join(", ")+".");
     try{renderEstAfazer();renderEstColab();renderEstEmpresa();renderSino();atualizarBadgeEstoque();}catch(eR2){}
     return;
   }
