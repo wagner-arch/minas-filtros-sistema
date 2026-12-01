@@ -21474,6 +21474,9 @@ function descontoItemRS(i){
 function descontoItemFinal(i,T){
   var d=descontoItemRS(i);
   if(!d)return 0;
+  /* v637: item com valor FIXO (o digitado): o desconto é a tabela da forma atual menos ele, exato */
+  var fxo=valorFixoDoItem(i);
+  if(fxo>0)return Math.max(0,centavos(tabelaNaFormaItem(i)-fxo));
   var cheio=precoPelaForma(+i.valorBase||0,1,T),comD=precoPelaForma(valorBaseItem(i),1,T);
   return Math.max(0,centavos(cheio-comD));
 }
@@ -21500,11 +21503,29 @@ function baseDoItem(i){return itemCobertoSemCobranca(i)?0:centavos(valorBaseItem
    Item sem nada digitado segue a tabela; coberto pelo plano e sucata ficam fora. A tabela da forma
    é a mesma do campo (`precoPelaForma` com `tabelaTotalVenda`), sem conta nova. */
 function itemForaDoDigitado(i){return !i||itemCobertoSemCobranca(i)||String(i.cod||"").toUpperCase()==="SUCATA";}
+/* O VALOR DIGITADO NUNCA MUDA (01/12, v637, decisão dele). Defeito: digitado R$ 320 em 24×, o item
+   gravava R$ 320,01 — abaixo da tabela, o valor era refeito do comercial (`precoPelaForma`, que
+   arredonda para CIMA) e o centavo de ida e volta ia para o item. Agora o item guarda `valorFixo`
+   (por unidade, no centavo) e ele É o valor cobrado: total, formas, PDF e link saem dele. Quem se
+   ajusta é o desconto (tabela da forma − valor fixo); a conta comercial do desconto, que decide faixa,
+   comissão e aprovação, continua a mesma de antes.
+   - digitou o VALOR: o valor fica, em qualquer troca de forma ou parcelas;
+   - digitou o DESCONTO em R$ (regra v532, mantida): o desconto fica e o valor = tabela da forma − desconto;
+   - desconto em % segue como era.
+   Item gravado ANTES da v637 (sem o campo) não muda só por ser aberto: passa à regra nova quando a
+   forma, as parcelas ou o próprio item mudam. */
+function valorFixoDoItem(i){
+  if(itemForaDoDigitado(i))return 0;
+  if(i.digitou!=="final"&&!(i.digitou==="desconto"&&i.descontoTipo!=="pct"))return 0;
+  return (+i.valorFixo>0)?+i.valorFixo:0;
+}
 function tabelaNaFormaItem(i){
   return precoPelaForma(precoTabela(produtoPor(i.pid)||{})||(+i.valorTabela||0),1,tabelaTotalVenda(false));
 }
 /* a MESMA conta que o campo "Valor final" sempre fez — agora num lugar só */
-function aplicarFinalDigitado(it,v){
+function aplicarFinalDigitado(it,v,semFixar){
+  /* v637: o valor digitado vira o valor FIXO do item (salvo no item antigo ainda não mexido) */
+  if(!semFixar)it.valorFixo=centavos(+v||0);
   it.valorBase=baseDoFinal(v,it.qtd||1,tabelaTotalVenda(false));
   it.valor=v;it.valorFinal=v;
   var tabU=tabelaNaFormaItem(it);
@@ -21521,14 +21542,14 @@ function aplicarFinalDigitado(it,v){
 /* o DESCONTO foi o digitado por último: ele vale sobre a tabela da forma, não sobre um valor final antigo */
 function marcarDescontoDigitado(it){
   if(+it.valorFinal>0){var tb=tabelaNaFormaItem(it);if(tb>0)it.valorBase=baseDoFinal(tb,it.qtd||1,tabelaTotalVenda(false));}
-  it.digitou="desconto";it.finalDigitado=0;it.valorFinal=0;
+  it.digitou="desconto";it.finalDigitado=0;it.valorFinal=0;it.valorFixo=null;
   if(assinFormasItem)assinFormasItem.delete(it);
 }
 /* DESCONTO EM REAIS NO VALOR QUE O CLIENTE PAGA (10/11, v533, regra dele): o campo mostra e recebe o
    desconto na mesma moeda da linha de baixo ("− R$ 12,24/un"), não no valor comercial. O digitado fica
    em `descontoFinalDig` (por unidade) e, a cada conta, vira o valor final = tabela da forma − desconto,
    pela mesma conta do campo "Valor final" (`aplicarFinalDigitado`). */
-function aplicarDescontoFinalDigitado(it,d){
+function aplicarDescontoFinalDigitado(it,d,semFixar){
   d=Math.max(0,centavos(+d||0));
   it.digitou="desconto";it.descontoTipo="rs";it.descontoFinalDig=d;it.finalDigitado=0;
   if(assinFormasItem)assinFormasItem.delete(it);
@@ -21536,9 +21557,9 @@ function aplicarDescontoFinalDigitado(it,d){
   if(!(d>0)||!(tabU>0)){
     /* sem desconto: o item volta a seguir a tabela */
     if(+it.valorFinal>0&&tabU>0)it.valorBase=baseDoFinal(tabU,it.qtd||1,tabelaTotalVenda(false));
-    it.desconto=0;it.valorFinal=0;return;
+    it.desconto=0;it.valorFinal=0;it.valorFixo=null;return;
   }
-  aplicarFinalDigitado(it,Math.max(0,centavos(tabU-d)));
+  aplicarFinalDigitado(it,Math.max(0,centavos(tabU-d)),semFixar);
   it.digitou="desconto";it.descontoTipo="rs";
 }
 /* o número que o campo mostra: R$ no valor final (o digitado, se houver) ou o percentual */
@@ -21568,8 +21589,16 @@ function refazerDigitadosPelaForma(lista){
       if(ant===sig)return;
       if(+i.valor>0){i.digitou="final";i.finalDigitado=+i.valor;}
     }
-    if(i.digitou==="final"&&+i.finalDigitado>0)aplicarFinalDigitado(i,+i.finalDigitado);
-    else if(i.digitou==="desconto"&&i.descontoTipo!=="pct"&&+i.descontoFinalDig>0)aplicarDescontoFinalDigitado(i,+i.descontoFinalDig);
+    /* v637: item gravado antes do valor fixo (sem o campo) — ao abrir, nada muda; mudou a forma,
+       as parcelas ou a divisão, ele passa a ter o valor fixo */
+    var semFixar=false;
+    if(i.valorFixo===undefined&&(i.digitou==="final"||i.digitou==="desconto")&&assinFormasItem){
+      var antF=assinFormasItem.get(i);
+      if(antF==null){assinFormasItem.set(i,sig);semFixar=true;}
+      else if(antF===sig)semFixar=true;
+    }
+    if(i.digitou==="final"&&+i.finalDigitado>0)aplicarFinalDigitado(i,+i.finalDigitado,semFixar);
+    else if(i.digitou==="desconto"&&i.descontoTipo!=="pct"&&+i.descontoFinalDig>0)aplicarDescontoFinalDigitado(i,+i.descontoFinalDig,semFixar);
   });
 }
 function redepreciarItensDigitados(lista){
@@ -21650,6 +21679,9 @@ function aplicarCobradoNosItens(lista,fs,totalBase,totalBruto){
        final e refeito do comercial com desconto, senao a tela mostraria um valor e a
        comissao sairia de outro (21/10) */
     if(+i.valorFinal>0&&!(+i.desconto>0)){i.valor=+i.valorFinal;return;}
+    /* v637: o valor fixo (o digitado) é o cobrado, no centavo — o arredondamento fica no desconto */
+    var fxo=valorFixoDoItem(i);
+    if(fxo>0){i.valor=fxo;return;}
     i.valor=precoPelaForma(valorBaseItem(i),i.qtd||1,T);
   });
   return centavos((lista||[]).reduce(function(a,i){return a+centavos((+i.valor||0)*(i.qtd||1));},0));
@@ -63482,6 +63514,12 @@ async function virarVenda(o){
       /* o valor do orçamento é o COBRADO; o comercial é ele dividido pelo acréscimo da forma */
       valorBase:baseDoFinal(fin,q,0),valorTabela:+pr.cheia||fin,valor:fin,
       serie:"",pontos:+i.pontos||0,garantia:"Bronze",vinculo:uid()};
+    /* v637: o valor que a proposta mostrou (digitado ou com desconto) entra como valor FIXO — o
+       pedido cobra exatamente o mesmo e o desconto é refeito pela tabela da forma */
+    if(i.precoAuto===false||+i.desconto>0){
+      var fu=valorOrcItem(i);
+      if(fu>0){n.digitou="final";n.finalDigitado=fu;n.valorFixo=fu;n.precoAuto=false;n.valor=fu;}
+    }
     /* O DESCONTO DE CADA ITEM PASSA IGUAL, E O PREÇO FINAL NÃO MUDA (21/10, regra dele).
        No orçamento o desconto é sobre o valor FINAL; no pedido, sobre o COMERCIAL. Em
        porcentagem ele é o mesmo nos dois (a conta é linear). Em reais, o valor é convertido
@@ -63499,7 +63537,9 @@ async function virarVenda(o){
      Vem dividido pelo mesmo acréscimo, para o cliente pagar exatamente o mesmo total. */
   var dOrc=+o.descontoEspecial||0;
   if(!(dOrc>0)){
-    var somaF=(o.itens||[]).reduce(function(a,i){return a+((+i.valor||0)*(i.qtd||1));},0);
+    /* v637: a soma JÁ COM o desconto de cada item — antes era o valor cheio, e o desconto dos itens
+       entrava DE NOVO como Desconto Especial no pedido (o cliente pagaria menos que a proposta) */
+    var somaF=(o.itens||[]).reduce(function(a,i){return a+(valorOrcItem(i)*(i.qtd||1));},0);
     dOrc=Math.max(0,centavos(somaF-(+o.total||0)));   /* orçamento gravado antes da v226 */
   }
   /* v234: o campo do pedido agora é o valor FINAL, igual ao do orçamento — vai sem converter */
@@ -63750,7 +63790,7 @@ function renderPedDet(){
     ti.innerHTML+='<tr><td><div class="t-main"><span class="pd-nome" data-nomeprod title="'+esc(i.nome)+'">'+esc(i.nome)+"</span></div>"+
       (subI.length?'<div class="t-sub">'+subI.join(" · ")+"</div>":"")+"</td>"+
       '<td class="num">'+(edInline?'<input type="number" min="1" style="max-width:80px" data-pi="qtd" data-i="'+idx+'" value="'+(i.qtd||1)+'">':(i.qtd||1))+"</td>"+
-      '<td class="num">'+(edInline?'<input type="text" inputmode="decimal" style="max-width:120px" data-pi="valor" data-i="'+idx+'" value="'+brMF(i.valorBase!=null?(+i.valorBase||0):(+i.valor||0))+'">'+
+      '<td class="num">'+(edInline?'<input type="text" inputmode="decimal" style="max-width:120px" data-pi="valor" data-i="'+idx+'" aria-label="Valor final de '+esc(i.nome||"")+'" value="'+brMF(+i.valor||0)+'">'+
         ((i.valorBase!=null&&Math.abs((+i.valor||0)-(+i.valorBase||0))>=0.01)?'<div class="t-sub">cobrado '+BRL(i.valor)+"</div>":""):BRL(i.valor))+"</td>"+
       '<td class="num">'+BRL((+i.valor||0)*(i.qtd||1))+"</td>"+
       '<td class="num">'+(edInline?'<button class="btn mut sm" type="button" data-pirm="'+idx+'">Remover</button>':"")+"</td></tr>";
@@ -63969,6 +64009,12 @@ function renderPedDet(){
 /* mexeu nos itens da venda já gravada: as formas acompanham sozinhas, como no Novo Pedido (v211).
    Antes, mudar a quantidade deixava "Falta distribuir R$ X" e o Salvar era recusado — quem estava
    corrigindo o pedido tinha de refazer a conta das formas à mão. */
+/* v637: as contas do Novo Pedido leem `itens` e `formas` da tela; aqui valem as do pedido aberto */
+function noPedidoAberto(rasc,fn){
+  var itT=itens,fT=formas;
+  try{itens=rasc.itens;formas=rasc.formas;return fn();}
+  finally{itens=itT;formas=fT;}
+}
 function recomporFormasPedido(rasc,p){
   if(!rasc||!rasc.formas||!rasc.formas.length)return;
   var novoModelo=(p&&p.modelo==="base")||rasc.itens.some(function(i){return i.valorBase!=null;});
@@ -63978,6 +64024,8 @@ function recomporFormasPedido(rasc,p){
        forma deixava "Sobra/Falta distribuir" */
     rasc.itens.forEach(function(i){if(!i.planoCobre&&i.valorBase!=null)i.valorFinal=0;});
     normalizarValoresItens(rasc.itens);
+    /* v637: o item de valor fixo refaz o desconto pela forma DESTE pedido (o antigo não mexido fica) */
+    noPedidoAberto(rasc,function(){refazerDigitadosPelaForma(rasc.itens);});
     var base=composicaoVenda(rasc.itens,{frete:+((p||{}).frete)||0,desconto:+((p||{}).descontoGeral)||0}).base;
     var fixas=0,alvo=null;
     rasc.formas.forEach(function(f){
@@ -64054,7 +64102,10 @@ function ligarPedDet(){
       pedRasc.sujo=true;
       var i=pedRasc.itens[+el.getAttribute("data-i")];
       if(el.getAttribute("data-pi")==="qtd")i.qtd=Math.max(1,parseInt(el.value,10)||1);
-      else if(i.valorBase!=null){i.valorBase=numMF(el.value);i.valorFinal=0;}   /* comercial; o cobrado sai pela forma */
+      /* v637: o campo é o valor FINAL (o que o cliente paga) e ele fica fixo; o desconto se ajusta */
+      else if(i.valorBase!=null){var vF=Math.max(0,numMF(el.value)||0);
+        noPedidoAberto(pedRasc,function(){i.digitou="final";i.finalDigitado=vF;if(assinFormasItem)assinFormasItem.delete(i);
+          aplicarFinalDigitado(i,vF);i.precoAuto=false;});}
       else i.valor=numMF(el.value);
       recomporFormasPedido(pedRasc,p);
       renderPedDet();};});
