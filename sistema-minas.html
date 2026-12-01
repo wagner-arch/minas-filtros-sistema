@@ -4680,7 +4680,10 @@ img{max-width:100%}
             <input id="pedDe" type="date" style="max-width:160px" title="De">
             <input id="pedAte" type="date" style="max-width:160px" title="Até">
             <select id="pedVend" style="max-width:190px"></select>
-            <select id="pedSit" style="max-width:200px">
+            <!-- v633: a escolha da situação passou para os marcadores (#pedSits), que aceitam mais
+                 de uma. O campo antigo CONTINUA aqui, escondido: ele é quem guarda o modo especial
+                 "Vendas pendentes" (período desligado) e o que o Dashboard limpa ao abrir a lista. -->
+            <select id="pedSit" style="max-width:200px" hidden>
               <option value="">Todas as situações</option>
               <option value="pendente">Vendas pendentes (não aprovadas)</option>
               <option value="aberta">Em andamento</option>
@@ -4688,11 +4691,23 @@ img{max-width:100%}
               <option value="encerrada">Aprovadas</option>
               <option value="desconto">Aguardando desconto</option>
               <option value="instalacao">Aguardando instalação</option>
+              <option value="cancelada">Canceladas</option>
+              <option value="pendencia">Com pendência</option>
             </select>
             <button class="btn sm" type="button" id="pedPendentes">Vendas pendentes</button>
             <span class="sp"></span>
             <span class="count" id="pedCount"></span>
           </div>
+          <div class="chips" id="pedSits" style="margin-top:14px">
+            <button type="button" data-sit="aberta" aria-pressed="false">Em andamento</button>
+            <button type="button" data-sit="desconto" aria-pressed="false">Aguardando desconto</button>
+            <button type="button" data-sit="instalacao" aria-pressed="false">Aguardando instalação</button>
+            <button type="button" data-sit="financeiro" aria-pressed="false">Aguardando financeiro</button>
+            <button type="button" data-sit="encerrada" aria-pressed="false">Aprovadas</button>
+            <button type="button" data-sit="cancelada" aria-pressed="false">Canceladas</button>
+            <button type="button" data-sit="pendencia" aria-pressed="false">Com pendência</button>
+          </div>
+          <div class="t-sub" id="pedSitNota" style="margin-top:8px"></div>
         </div>
         <div class="kpis" id="pedKpis"></div>
         <div class="card flush">
@@ -24307,6 +24322,40 @@ function ligarAssinatura(){
   $("v_sigLimpar").onclick=limparAssinatura;
 }
 var pedPeriodo="mes";
+/* SITUAÇÃO DA LISTA DE PEDIDOS (v633, 01/12, pedido dele): a escolha deixou de ser uma só e
+   virou marcadores — dá para ver Aprovadas e Canceladas juntas, por exemplo. pedSits guarda as
+   marcadas; VAZIO quer dizer "todas as situações", exatamente como era antes. Entram duas que
+   não existiam: Canceladas e Com pendência.
+   CANCELADA: aparece no marcador dela (e quando nenhum está marcado, como sempre apareceu),
+   mas NUNCA entra no Faturamento nem na Base de comissão — venda cancelada não é venda e não
+   paga comissão. É a mesma regra da folha (vendaContaNoMes) e do Dashboard (v553).
+   O campo antigo #pedSit continua existindo, escondido: ele guarda só o modo "Vendas pendentes",
+   que desliga o período de propósito. */
+var pedSits=[];
+function ehCanceladaPed(p){return !!p&&(p.status==="Cancelada"||!!p.cancelada||!!p.cancelado);}
+function casaSitPed(p,s){
+  if(s==="cancelada")return ehCanceladaPed(p);
+  /* fora do marcador de canceladas, a cancelada não entra em nenhuma outra situação */
+  if(ehCanceladaPed(p))return false;
+  if(s==="pendencia")return pendenciaAberta(p);
+  if(s==="encerrada")return !!p.encerrada;
+  if(s==="aberta")return !p.encerrada;
+  if(s==="desconto")return (p.status||"").indexOf("desconto")>=0;
+  if(s==="instalacao")return (p.status||"").indexOf("instalação")>=0;
+  if(s==="financeiro")return (p.status||"")==="Aguardando aprovação financeira";
+  return true;
+}
+function casaSitsPed(p){
+  if(!pedSits.length)return true;
+  for(var k=0;k<pedSits.length;k++)if(casaSitPed(p,pedSits[k]))return true;
+  return false;
+}
+function pintarChipsSit(travado){
+  var w=$("pedSits");if(!w)return;
+  Array.prototype.forEach.call(w.querySelectorAll("button"),function(b){
+    b.setAttribute("aria-pressed",String(pedSits.indexOf(b.getAttribute("data-sit"))>=0));
+    b.disabled=!!travado;});
+}
 function janelaPed(){
   var h=new Date(),d=hojeISO();
   if(pedPeriodo==="hoje")return {de:d,ate:d};
@@ -24335,6 +24384,7 @@ function abrirVendasPendentes(quem){
   ir("pedidos");
   if($("pedBusca"))$("pedBusca").value="";
   if($("pedSit"))$("pedSit").value="pendente";
+  pedSits=[];/* v633: no modo pendentes os marcadores ficam fora */
   var sv=$("pedVend");
   /* quem nao e da gestao tem o campo de pessoa TRAVADO em "Meus pedidos" (v200):
      ali nao se mexe, porque meuPedido ja restringe a lista */
@@ -24367,6 +24417,12 @@ function renderPedidos(){
   [].slice.call(document.querySelectorAll("#pedPer button")).forEach(function(b){
     b.disabled=semPeriodo;});
   var fdP=filtroDashDe("pedidos");
+  /* v633: os marcadores acompanham a tela — no modo "Vendas pendentes" eles ficam travados,
+     porque ali quem manda é o botão */
+  pintarChipsSit(semPeriodo);
+  if($("pedSitNota"))$("pedSitNota").textContent=semPeriodo
+    ?'No modo "Vendas pendentes" as situações ficam desligadas: a lista traz as de qualquer data.'
+    :(pedSits.length?"":"Nenhuma situação marcada: a lista traz todas.");
   var lista=pedidos.filter(function(p){return p.loja===lojaAtual&&meuPedido(p);})
     .filter(function(p){
       if(fdP){
@@ -24380,12 +24436,10 @@ function renderPedidos(){
         if(j.ate&&p.data>j.ate)return false;
       }
       if(vend&&p.vendedor!==vend&&p.prospector!==vend&&p.instalador!==vend)return false;
-      if(sit==="encerrada"&&!p.encerrada)return false;
-      if(sit==="aberta"&&p.encerrada)return false;
-      if(sit==="desconto"&&(p.status||"").indexOf("desconto")<0)return false;
-      if(sit==="instalacao"&&(p.status||"").indexOf("instalação")<0)return false;
-      if(sit==="financeiro"&&(p.status||"")!=="Aguardando aprovação financeira")return false;
-      if(sit==="pendente"&&!vendaPendente(p))return false;
+      /* v633: no modo "Vendas pendentes" vale só ele (e o período fica desligado);
+         fora dele, valem os marcadores — nenhum marcado quer dizer todas as situações */
+      if(sit==="pendente"){if(!vendaPendente(p))return false;}
+      else if(!casaSitsPed(p))return false;
       if(q){
         var alvo=semAcento(String(p.numero)+" "+(p.cliente||"")+" "+(p.vendedor||"")+" "+(p.prospector||"")+" "+nfDoPedido(p));
         /* v609: acha também pelo VALOR total da venda (o número do pedido continua achando) */
@@ -24412,11 +24466,20 @@ function renderPedidos(){
     if(!pessBase)return +p.base||0;
     return Math.round(partesBase(p).reduce(function(a,x){return a+x.v;},0)*100)/100;}
   if($("pedThBase"))$("pedThBase").textContent=pessBase?"Parte de "+pessBase:"Base";
-  var tot=lista.reduce(function(a,p){return a+p.total;},0),bas=lista.reduce(function(a,p){return a+baseNaLista(p);},0);
+  /* v633 (regra dele, 01/12): venda CANCELADA nunca entra no Faturamento nem na Base de comissão.
+     Ela aparece na lista, para ser vista, mas fica FORA das somas e é contada à parte embaixo.
+     A folha (vendaContaNoMes) e o Dashboard (v553) já faziam assim; a tela é que não fazia. */
+  var vale=lista.filter(function(p){return !ehCanceladaPed(p);});
+  var canc=lista.filter(ehCanceladaPed);
+  var cancVal=canc.reduce(function(a,p){return a+(+p.total||0);},0);
+  var tot=vale.reduce(function(a,p){return a+(+p.total||0);},0),bas=vale.reduce(function(a,p){return a+baseNaLista(p);},0);
+  var umaC=canc.length===1;
+  var foraFat=canc.length?'<div class="l" style="margin-top:4px">'+canc.length+(umaC?" cancelada":" canceladas")+", "+BRL(cancVal)+", de fora</div>":"";
+  var foraBase=canc.length?'<div class="l" style="margin-top:4px">'+canc.length+(umaC?" cancelada ficou":" canceladas ficaram")+" de fora</div>":"";
   $("pedKpis").innerHTML='<div class="kpi"><div class="l">Pedidos</div><div class="v">'+lista.length+'</div></div>'+
-    '<div class="kpi"><div class="l">Faturamento</div><div class="v">'+BRL(tot)+'</div></div>'+
+    '<div class="kpi"><div class="l">Faturamento</div><div class="v">'+BRL(tot)+'</div>'+foraFat+'</div>'+
     '<div class="kpi"><div class="l">'+(pessBase?"Base de comissão de "+esc(pessBase):"Base de comissão")+'</div><div class="v">'+BRL(bas)+"</div>"+
-    (pessBase?'<div class="l" style="margin-top:4px">a parte dela em cada pedido (vendedor 60 · prospector 20 · instalador 20), sem frete</div>':"")+"</div>";
+    (pessBase?'<div class="l" style="margin-top:4px">a parte dela em cada pedido (vendedor 60 · prospector 20 · instalador 20), sem frete</div>':"")+foraBase+"</div>";
   var b=$("pedBody");b.innerHTML="";
   /* pedidos guardados pela metade aparecem em cima, marcados Incompleto (03/10). Eles não entram
      na contagem nem nos KPIs: ainda não são venda. */
@@ -51942,6 +52005,14 @@ function dadosDash(quem){
       (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
   var fatPed=doPeriodo.filter(function(p){return !pendenciaAberta(p);});
   var pendPed=doPeriodo.filter(pendenciaAberta);
+  /* v633 (01/12, pedido dele): as CANCELADAS do período, que o doPeriodo deixa de fora de
+     propósito. Elas não entram em nenhuma soma do painel — o quadro só mostra quantas foram e
+     quanto foi cancelado, pelo valor cheio da venda: cancelada não é ganho de ninguém, então
+     não faz sentido depreciar nem repartir entre as pessoas. */
+  var cancPed=pedidos.filter(function(p){
+    return !ehTeste(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&ehCanceladaPed(p)&&
+      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+  var cancVal=Math.round(cancPed.reduce(function(a,p){return a+(+p.total||0);},0)*100)/100;
   var semDonoF=0,foraListaF=0;
   if(!quem)fatPed.forEach(function(p){
     var dep=valorComissaoPedido(p);
@@ -51972,6 +52043,7 @@ function dadosDash(quem){
     fat:aprov.reduce(function(a,p){return a+(+p.total||0);},0),
     dep:depDe(fatPed),
     fatPed:fatPed,pendPed:pendPed,fatAprov:fatPed.filter(function(p){return !!p.aprovado;}).length,
+    cancPed:cancPed,cancVal:cancVal,
     pendDep:depDe(pendPed),pendMeta:parteDe(pendPed),
     depAprov:depDe(aprov),metaAprov:parteDe(aprov),
     /* a parte da pessoa (a equipe toda: o depreciado inteiro, cada pedido uma vez) */
@@ -52007,6 +52079,7 @@ var DASH_ALVOS={
   inst:{tela:"pedidos",t:"Instalações concluídas",l:"inst"},
   fat:{tela:"pedidos",t:"Faturado (vendas do período, sem pendência)",l:"fatPed"},
   pend:{tela:"pedidos",t:"Vendas com pendência",l:"pendPed"},
+  canc:{tela:"pedidos",t:"Canceladas do período",l:"cancPed"},
   conv:{tela:"pedidos",t:"Conversão de venda (clientes conversados que compraram)",l:"convPed"},
   prospC:{tela:"atend",t:"Prospecção: clientes contatados (1º contato do período)",l:"prospCont"},
   prospV:{tela:"pedidos",t:"Prospecção: vendas em até "+DIAS_CONVERSAO+" dias como prospectora",l:"prospPed"},
@@ -52029,6 +52102,7 @@ function abrirFiltroDash(k,quemArg,motivo){
     extra=" · "+d.prospPed.length+" de "+pc+" cliente"+(pc===1?"":"s")+" contatado"+(pc===1?"":"s")+" compraram em até "+DIAS_CONVERSAO+
       " dias com "+(quem||"a equipe")+" como prospector"+(quem?"a":"")+" ("+d.prosp.auto+" de contato pelo WhatsApp do sistema · "+d.prosp.man+" feito pela pessoa)";}
   if(k==="fat")extra=" · "+BRL(d.dep)+" de depreciado das vendas do período, pela data da venda, aprovadas ou não, sem pendência"+(quem?" · parte de "+quem+": "+BRL(d.meta):"");
+  if(k==="canc")extra=" · "+BRL(d.cancVal)+" cancelados no período, pelo valor cheio da venda (fora do faturamento)";
   if(k==="pend")extra=" · "+BRL(d.pendDep)+" de depreciado com pendência aberta"+(quem?" · parte de "+quem+": "+BRL(d.pendMeta):"");
   if(k==="conv"){var n=d.convTotal;
     extra=" · "+(n?Math.round(d.convCli/n*100):0)+"% de conversão: "+d.convCli+" de "+n+" cliente"+(n===1?"":"s")+" conversado"+(n===1?"":"s")+
@@ -52040,6 +52114,9 @@ function abrirFiltroDash(k,quemArg,motivo){
   if(def.tela==="pedidos"){
     if($("pedBusca"))$("pedBusca").value="";
     if($("pedSit"))$("pedSit").value="";
+    /* v633: vindo do quadro das canceladas, a tela já abre com esse marcador ligado — soltando
+       o filtro do Dashboard em "Ver todos", a lista continua nas canceladas do período */
+    pedSits=(k==="canc")?["cancelada"]:[];
     /* o período da tela de Pedidos passa a ser o do Dashboard: tirando o filtro, a lista continua coerente */
     pedPeriodo="livre";$("pedDe").value=d.j.de;$("pedAte").value=d.j.ate;
     Array.prototype.forEach.call($("pedPer").querySelectorAll("button"),function(x){
@@ -52093,7 +52170,8 @@ document.addEventListener("change",function(ev){
 },true);
 document.addEventListener("click",function(ev){
   if(!filtroDash||!ev.target||!ev.target.closest)return;
-  if(ev.target.closest("#pedPer button")||ev.target.closest("#pedPendentes"))filtroDash=null;
+  if(ev.target.closest("#pedPer button")||ev.target.closest("#pedPendentes")||
+     ev.target.closest("#pedSits button"))filtroDash=null;
 },true);
 window.__abrirFiltroDashMF=abrirFiltroDash;
 window.__filtroDashMF=function(){return filtroDash;};
@@ -52580,6 +52658,12 @@ function renderDash(){
           ? BRL(vl)+" esperando o financeiro · toque para ver"
           : "nada esperando o financeiro")+"</div></div>";
     })()+
+    /* v633 (01/12, pedido dele): quadro das CANCELADAS — quantas e quanto foi cancelado no
+       período, pelo valor cheio da venda. Não entra em nenhuma outra conta do painel; tocando,
+       abre a lista na tela de Pedidos já com o marcador "Canceladas" ligado. */
+    kpiVai("canc","Canceladas",String(d.cancPed.length),d.cancPed.length
+      ? BRL(d.cancVal)+" cancelado"+(d.cancPed.length===1?"":"s")+" no período"+(quem?" · vendas em que "+esc(quem)+" entrou":"")
+      : "nenhuma venda cancelada no período")+
     kpiVai("fat",quem?"Faturado (parte, depreciado)":"Faturamento depreciado",BRL(quem?d.meta:d.dep),(d.fatPed.length
       ? (quem?"parte de "+esc(quem)+" em "+BRL(d.dep)+" das "+d.fatPed.length+" vendas do período em que participou":d.fatPed.length+" venda"+(d.fatPed.length===1?"":"s")+" do período, cada uma uma vez")+
         " · "+d.fatAprov+" aprovada"+(d.fatAprov===1?"":"s")
@@ -80647,9 +80731,19 @@ function ligar(){
 
   $("pedBusca").oninput=renderPedidos;
   $("pedVend").onchange=renderPedidos;$("pedSit").onchange=renderPedidos;
+  /* v633: os marcadores de situação — cada clique liga ou desliga um, e vale mais de um */
+  if($("pedSits"))Array.prototype.forEach.call($("pedSits").querySelectorAll("button"),function(b){
+    b.onclick=function(){
+      var s=b.getAttribute("data-sit"),ix=pedSits.indexOf(s);
+      if(ix>=0)pedSits.splice(ix,1);else pedSits.push(s);
+      renderPedidos();
+    };
+  });
   if($("pedPendentes"))$("pedPendentes").onclick=function(){
     var sit=$("pedSit");
     sit.value=(sit.value==="pendente"?"":"pendente");
+    /* ligando o modo pendentes, os marcadores saem de cena: a tela não pode mentir */
+    if(sit.value==="pendente")pedSits=[];
     renderPedidos();
   };
   ["pedDe","pedAte"].forEach(function(id){$(id).onchange=function(){
