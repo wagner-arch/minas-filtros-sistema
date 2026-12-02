@@ -2751,6 +2751,7 @@ img{max-width:100%}
     <button data-s="estTransicao">Transição do estoque</button>
     <button data-s="estAguardando">Peças aguardando aprovação</button>
     <button data-s="estContagem">Contagem do estoque</button>
+    <button data-s="estSerie">Pendências de Série <span class="rail-badge" id="spBadge" hidden></span></button>
     <button data-s="estEncomendas">Encomendas</button>
     <button data-s="estEmprestimos">Empréstimos entre empresas</button>
     <button data-s="estInstalado">Peça instalada sem venda aprovada</button>
@@ -5610,6 +5611,18 @@ img{max-width:100%}
         <button class="tab" type="button" data-ct="vespera">Véspera</button>
       </div>
       <div class="card" id="ctCorpo"></div>
+    </section>
+
+    <section class="screen" id="s-estSerie" hidden>
+      <div class="page-head"><h1>Pendências de Série</h1>
+        <p>As séries que não estão onde deviam. Resolva por aqui — cada resolução fica registrada com o seu nome.</p></div>
+      <div class="kpis" id="spKpis"></div>
+      <div class="afx-chips" id="spFiltros" role="tablist" aria-label="Tipo de pendência"></div>
+      <div class="afx-ctrl">
+        <label class="est-quem" id="spEstWrap">Estoque <select id="spEst"></select></label>
+        <label class="afx-busca"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="spBusca" type="search" placeholder="Produto, série, pedido ou pessoa" aria-label="Buscar"></label>
+      </div>
+      <div id="spLista"></div>
     </section>
 
     <section class="screen" id="s-estAfazer" hidden>
@@ -9139,6 +9152,23 @@ img{max-width:100%}
 </div>
 
 <!-- JANELA DA INSTALAÇÃO: abre pela agenda, pelo pedido ou pela Aprovação Financeira -->
+<!-- v644: resolver uma pendência de série (uma pergunta por janela) -->
+<div class="modal" id="pseModal" hidden>
+  <div class="box">
+    <h3 id="pse_titulo">Resolver a pendência</h3>
+    <div class="sub" id="pse_sub"></div>
+    <div id="pse_corpo" style="margin-top:10px"></div>
+    <div class="fld" id="pse_motWrap" style="margin-top:10px">
+      <label for="pse_motivo">Por que? <span class="req">*</span></label>
+      <input id="pse_motivo" autocomplete="off" placeholder="escreva o motivo, em poucas palavras">
+      <div class="help" id="pse_ajuda"></div></div>
+    <div id="pse_alerta"></div>
+    <div class="actions">
+      <button class="btn" type="button" id="pse_ok">Confirmar</button>
+      <button class="btn mut" type="button" id="pse_fechar">Cancelar</button>
+    </div>
+  </div>
+</div>
 <!-- v642: as séries de um produto NAQUELE estoque (Saldo › Ver as séries) -->
 <div class="modal" id="sdSerModal" hidden>
   <div class="box">
@@ -32350,6 +32380,209 @@ async function gravarSeriesEstoque__corpo(){
   try{renderEstEmpresa();renderEstColab();}catch(e){}
 }
 /* ====================================================================
+   PENDÊNCIAS DE SÉRIE — NUM LUGAR SÓ, PARA O ALMOXARIFADO RESOLVER
+   (v644, 03/12/2026, Etapa 1 do pedido dele)
+   O sino só avisava. Aqui as quatro coisas que dão errado com série viram UMA lista, com os
+   botões que resolvem na própria linha:
+     a) venda com série que não estava no estoque de quem vendeu  (it.serieFora, v642)
+     b) etiqueta achada na prateleira que não está no cadastro    (r.serieFora, v624)
+     c) série parada na caixinha de quem vendeu, com o aparelho do cliente sem série
+     d) a quantidade do estoque não bate com o número de séries   (nos dois sentidos)
+   As duas primeiras já têm onde guardar que foram resolvidas (o campo resolvidoEm, que existia
+   e nunca era escrito). As duas últimas são CONTAS — não há registro para marcar —, então a
+   conferência delas vai para a coleção nova `seriepend`, lida sob demanda como as séries.
+   A regra de acesso do banco não mudou: ela já aceita qualquer coleção da empresa de quem
+   entrou (colecao_geral), e esta não é config nem ponto.
+   CUIDADO 1 DELE (03/12): o "Conferido" das contas GUARDA A DIFERENÇA do momento. Mudou a
+   diferença depois, a pendência VOLTA sozinha — conferir não é varrer para baixo do tapete.
+   Mexer em série nunca muda quantidade de estoque: para quantidade, a tela manda ao Inventário. */
+var SERPEND={filtro:"",est:"",busca:""};
+var seriePend=[],seriePendLidas=false;
+async function carregarSeriePend(){
+  if(seriePendLidas||!db)return;
+  var r=await col("seriepend").limit(5000).get();
+  seriePend=r.docs.map(function(d){var o=d.data()||{};o.id=d.id;return o;});
+  seriePendLidas=true;
+}
+/* quem VÊ a tela: quem cuida do estoque e o Administrador */
+function podeVerPendSerie(n){
+  n=n||usuarioAtual;
+  var f="";try{f=perfilDe(n);}catch(e){}
+  if(f==="Administrador")return true;
+  try{if(pode("entradaNF",n)||pode("moverEstoque",n)||ehAlmox(n))return true;}catch(e2){}
+  try{return respondePeloEstoque(n,LOC_EMPRESA);}catch(e3){return false;}
+}
+/* a conferência guardada daquela pendência (a mais recente; nada se apaga) */
+function confDaPendSerie(chave){
+  var achada=null;
+  (seriePend||[]).forEach(function(d){
+    if(!d||d.loja!==lojaAtual||d.chave!==chave)return;
+    if(!achada||String(d.em||"")>String(achada.em||""))achada=d;
+  });
+  return achada;
+}
+/* conferida E a diferença continua a mesma? só então ela fica fora da lista */
+function pendSerieEscondida(chave,dif){
+  var c=confDaPendSerie(chave);
+  if(!c)return false;
+  return String(c.diferenca)===String(dif);
+}
+async function gravarConfPendSerie(chave,tipo,dados,motivo,dif){
+  var d={id:uid(),loja:lojaAtual,chave:chave,tipo:tipo,
+    produtoId:(dados&&dados.pid)||"",local:(dados&&dados.local)||"",
+    serie:(dados&&dados.serie)||"",equipId:(dados&&dados.equipId)||"",
+    diferenca:dif,motivo:String(motivo||"").trim(),
+    em:new Date().toISOString(),por:usuarioAtual};
+  await gravaConf("seriepend",d);
+  seriePend.push(d);
+  return d;
+}
+
+/* ---------- (a) venda com série fora do estoque de quem vendeu ---------- */
+function pendSerieVenda(){
+  var out=[];
+  (pedidos||[]).forEach(function(p){
+    if(!p||p.loja!==lojaAtual||p.status==="Cancelada"||p.cancelado||p.teste)return;
+    (p.itens||[]).forEach(function(it,ix){
+      ((it&&it.serieFora)||[]).forEach(function(f,iy){
+        if(!f||f.resolvidoEm)return;
+        out.push({tipo:"venda",chave:"venda:"+p.id+":"+ix+":"+iy,
+          produto:f.nome||it.nome||"",pid:f.pid||it.pid||"",serie:f.serie||"",
+          onde:f.onde||"",quem:f.por||p.vendedor||"",
+          pedido:p.numero||"",pedidoId:p.id,cliente:p.cliente||"",clienteId:p.clienteId||"",
+          local:localDoItemVenda(p,it)||"",equipId:it.equipId||"",
+          em:f.em||p.data||"",dias:diasDesde(f.em||p.data||""),dif:1,
+          ref:{pedidoId:p.id,ix:ix,iy:iy}});
+      });
+    });
+  });
+  return out;
+}
+/* ---------- (b) etiqueta da prateleira fora do cadastro ---------- */
+function pendSerieEtiqueta(){
+  var out=[];
+  (requisicoes||[]).forEach(function(r){
+    if(!r||(r.loja||lojaAtual)!==lojaAtual)return;
+    ((r.serieFora)||[]).forEach(function(f,ix){
+      if(!f||f.resolvidoEm)return;
+      out.push({tipo:"etiqueta",chave:"etiq:"+r.id+":"+ix,
+        produto:f.nome||"",pid:f.pid||"",serie:f.serie||"",
+        onde:"achada na prateleira, sem cadastro",quem:f.por||"",
+        requisicaoId:r.id,cliente:r.cliente||"",
+        local:(function(){try{return origemSerieReq(r)||LOC_EMPRESA;}catch(e){return LOC_EMPRESA;}})(),
+        em:f.em||r.criadoEm||"",dias:diasDesde(f.em||r.criadoEm||""),dif:1,
+        ref:{reqId:r.id,ix:ix}});
+    });
+  });
+  return out;
+}
+/* ---------- (c) série parada na caixinha, com o aparelho do cliente sem série ----------
+   A conta (decisão dele, 03/12: 90 dias): venda APROVADA dos últimos 90 dias, de produto que
+   pede série, cujo aparelho do cliente ficou SEM série, feita por quem tem série daquele mesmo
+   produto parada na caixinha dele. A tela diz "provável" e SUGERE: quem resolve é que decide. */
+function pendSerieParada(){
+  var out=[],corte=somaDias(hojeISO(),-90),por={};
+  (pedidos||[]).forEach(function(p){
+    if(!p||p.loja!==lojaAtual||p.status==="Cancelada"||p.cancelado||p.teste)return;
+    if(!pedidoAprovado(p)||String(p.data||"")<corte)return;
+    (p.itens||[]).forEach(function(it){
+      if(!it||!it.equipId||!controlaSeriePid(it.pid))return;
+      var e=null;try{e=equipPorId(it.equipId);}catch(eE){e=null;}
+      if(!e||String(e.serie||"").trim())return;      /* aparelho já tem série: nada a fazer */
+      var quem=p.vendedor||p.criadoPor||"";
+      if(!quem)return;
+      var k=it.pid+"|"+quem;
+      (por[k]=por[k]||[]).push({e:e,p:p,it:it});
+    });
+  });
+  Object.keys(por).forEach(function(k){
+    var corteK=k.lastIndexOf("|"),pid=k.slice(0,corteK),quem=k.slice(corteK+1);
+    var loc=locColab(quem),paradas=[];
+    try{paradas=seriesDoLocal(pid,loc);}catch(e){paradas=[];}
+    if(!paradas.length)return;
+    var pr=prodPorId(pid)||{};
+    por[k].forEach(function(x,ix){
+      if(ix>=paradas.length)return;                  /* uma série parada por aparelho sem série */
+      out.push({tipo:"parada",chave:"parada:"+x.e.id,
+        produto:codNomeItem({pid:pid,cod:pr.cod,nome:pr.nome}),pid:pid,
+        serie:paradas[ix].serie||"",sugeridas:paradas.map(function(d){return d.serie;}),
+        onde:"parada em "+nomeEstoqueInv(loc),quem:quem,local:loc,
+        pedido:x.p.numero||"",pedidoId:x.p.id,cliente:x.p.cliente||"",clienteId:x.p.clienteId||"",
+        equipId:x.e.id,
+        em:x.p.data||"",dias:diasDesde(x.p.data||""),dif:por[k].length,
+        ref:{equipId:x.e.id,pid:pid,local:loc}});
+    });
+  });
+  return out;
+}
+/* ---------- (d) a quantidade não bate com o número de séries ----------
+   UMA passada só nos movimentos, como no faltasDeSerie — são 30 mil —, e nos DOIS sentidos:
+   faltam séries (saldo maior) e séries a mais (saldo menor). As séries a mais NUNCA são
+   apagadas: a tela mostra, sugere passar para o estoque certo ou pôr no cliente, e nada mais. */
+function contaSerieQtd(){
+  var quero={},nomes={};
+  (produtos||[]).forEach(function(p){
+    if(!controlaSerie(p))return;
+    quero[p.id]=1;nomes[p.id]=codNomeItem({pid:p.id,cod:p.cod,nome:p.nome});
+  });
+  var locs=locaisComSerie(),vale={};
+  locs.forEach(function(l){vale[l]=1;});
+  var saldos={};
+  (movEst||[]).forEach(function(m){
+    if(!m||m.loja!==lojaAtual||!quero[m.produtoId])return;
+    var q=+m.qtd||0;
+    if(vale[m.destino])saldos[m.produtoId+"|"+m.destino]=(saldos[m.produtoId+"|"+m.destino]||0)+q;
+    if(vale[m.origem])saldos[m.produtoId+"|"+m.origem]=(saldos[m.produtoId+"|"+m.origem]||0)-q;
+  });
+  var porLocal={};
+  (seriesCad||[]).forEach(function(d){
+    if(!serieDaLoja(d)||d.situacao!=="estoque"||!quero[d.produtoId])return;
+    if(!vale[d.local])return;
+    porLocal[d.produtoId+"|"+d.local]=(porLocal[d.produtoId+"|"+d.local]||0)+1;
+  });
+  var chaves={};
+  Object.keys(saldos).forEach(function(k){chaves[k]=1;});
+  Object.keys(porLocal).forEach(function(k){chaves[k]=1;});
+  var out=[];
+  Object.keys(chaves).forEach(function(k){
+    var saldo=Math.max(0,saldos[k]||0),com=porLocal[k]||0;
+    if(saldo===com)return;
+    if(!saldo&&!com)return;
+    var corte=k.lastIndexOf("|"),pid=k.slice(0,corte),l=k.slice(corte+1);
+    out.push({pid:pid,nome:nomes[pid]||"",local:l,saldo:saldo,com:com,dif:saldo-com});
+  });
+  return out;
+}
+function pendSerieQtd(){
+  return contaSerieQtd().map(function(x){
+    var faltam=x.dif>0;
+    return {tipo:"qtd",chave:"qtd:"+x.pid+"|"+x.local,
+      produto:x.nome,pid:x.pid,serie:"",
+      onde:nomeEstoqueInv(x.local)+": "+x.saldo+" no saldo, "+x.com+
+        (x.com===1?" série cadastrada":" séries cadastradas"),
+      quem:"",local:x.local,saldo:x.saldo,com:x.com,
+      texto:faltam?("Faltam "+x.dif+(x.dif===1?" série":" séries")+" para cadastrar")
+                  :((-x.dif)+(x.dif===-1?" série a mais":" séries a mais")+" do que o saldo"),
+      em:"",dias:0,dif:x.dif,ref:{pid:x.pid,local:x.local}};
+  });
+}
+/* ---------- a lista inteira, já sem o que foi conferido ---------- */
+function pendenciasDeSerie(){
+  var L=[];
+  try{L=L.concat(pendSerieVenda());}catch(e){console.warn("pendência de venda",e);}
+  try{L=L.concat(pendSerieEtiqueta());}catch(e){console.warn("pendência de etiqueta",e);}
+  try{L=L.concat(pendSerieParada());}catch(e){console.warn("pendência de série parada",e);}
+  try{L=L.concat(pendSerieQtd());}catch(e){console.warn("pendência de quantidade",e);}
+  return L.filter(function(x){
+    if(x.tipo==="qtd"||x.tipo==="parada")return !pendSerieEscondida(x.chave,x.dif);
+    return true;
+  }).sort(function(a,b){return (b.dias||0)-(a.dias||0)||ordAZ(a.produto||"",b.produto||"");});
+}
+window.__pendSerieMF={lista:function(){return pendenciasDeSerie();},
+  contas:function(){return contaSerieQtd();},
+  conferidas:function(){return seriePend;},
+  ler:function(){return carregarSeriePend();}};
+/* ====================================================================
    TELA DE TRANSIÇÃO DO ESTOQUE (16/11, v563) — 1ª das 6 versões das regras novas
    --------------------------------------------------------------------
    Regra dele: ANTES de qualquer regra nova valer sobre dado antigo, o Administrador olha o que
@@ -35940,6 +36173,296 @@ function pintarSeriesDoSaldo(){
     :'<div class="empty"><div class="big">Nenhuma série cadastrada</div>Peça ao almoxarifado para cadastrar em Informar séries do estoque.</div>';
 }
 window.__seriesSaldoMF=function(pid,loc){return abrirSeriesDoSaldo(pid,loc);};
+/* ---------- resolver a pendência (v644) ----------
+   Uma pergunta por janela, motivo obrigatório onde ele pediu, e tudo com quem fez e quando.
+   Quem CADASTRA ou MOVE série é quem já podia hoje (podeInformarSeries). O "Conferido" segue o
+   ajuste dele de 03/12: venda e etiqueta, quem vê a tela; quantidade e série parada, só quem
+   mexe em série — e nos dois a diferença do momento fica guardada, para a pendência voltar se
+   ela mudar. */
+var SPJ={pend:null,acao:""};
+function fecharPendSerieJanela(){
+  if($("pseModal"))$("pseModal").hidden=true;
+  SPJ.pend=null;SPJ.acao="";
+}
+function acaoPendSerie(a,x){
+  if(a==="pedido"){
+    var p=(pedidos||[]).filter(function(y){return y.id===x.pedidoId;})[0];
+    if(!p){toast("O pedido não está mais na lista.");return;}
+    fecharPendSerieJanela();ir("pedidos");abrirPedido(p);return;
+  }
+  if(a==="inv"){
+    fecharPendSerieJanela();
+    toast("A quantidade se acerta pelo Inventário: abra a contagem deste estoque.");
+    ir("estInv");return;
+  }
+  if(a==="cadastrar"){
+    if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador cadastram séries.");return;}
+    fecharPendSerieJanela();
+    abrirSeriesEstoque(x.local||"");return;
+  }
+  if(a==="cliente"){
+    if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador mexem nas séries.");return;}
+    var e=null;try{e=x.equipId?equipPorId(x.equipId):null;}catch(eE){e=null;}
+    if(!e){
+      toast("Esta venda ainda não gerou o aparelho do cliente. Abra o pedido para ver.");
+      return;
+    }
+    fecharPendSerieJanela();
+    abrirSerieAparelho(e,function(){try{renderPendSerie();}catch(er){}});
+    /* a série sugerida já vem escrita: a pessoa confere a etiqueta e confirma */
+    try{if(x.serie&&$("eqs_serie")&&!String($("eqs_serie").value||"").trim())$("eqs_serie").value=x.serie;}catch(eS){}
+    return;
+  }
+  if(a==="mover"){
+    if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador mexem nas séries.");return;}
+    abrirPendSerieJanela("mover",x);return;
+  }
+  if(a==="conferido"){
+    var sóSerie=(x.tipo==="qtd"||x.tipo==="parada");
+    if(sóSerie&&!podeInformarSeries()){
+      toast("Nesta pendência, só quem mexe em série pode marcar como conferido.");return;
+    }
+    abrirPendSerieJanela("conferido",x);return;
+  }
+}
+function abrirPendSerieJanela(acao,x){
+  if(!$("pseModal"))return;
+  SPJ.pend=x;SPJ.acao=acao;
+  var corpo="",ajuda="";
+  if(acao==="mover"){
+    $("pse_titulo").textContent="Passar a série para outro estoque";
+    var opc=locaisComSerie().filter(function(l){return l!==x.local;}).map(function(l){
+      return '<option value="'+esc(l)+'">'+esc(nomeEstoqueInv(l))+"</option>";}).join("");
+    corpo='<div><b>'+esc(x.produto||"")+'</b></div><div>Série <code>'+esc(x.serie||"")+"</code></div>"+
+      '<div class="t-sub">De: '+esc(x.local?nomeEstoqueInv(x.local):"onde ela está hoje")+"</div>"+
+      '<div class="fld" style="margin-top:8px"><label for="pse_destino">Para qual estoque</label>'+
+      '<select id="pse_destino">'+opc+"</select></div>"+
+      '<div class="note" style="margin-top:8px">Isto <b>não muda a quantidade</b> de nenhum estoque: '+
+      "move só a etiqueta. Se a quantidade está errada, quem acerta é o Inventário.</div>";
+    ajuda="O motivo fica no histórico da série, com o seu nome.";
+  }else{
+    $("pse_titulo").textContent="Conferido — estava certo";
+    corpo='<div><b>'+esc(x.produto||"")+"</b></div>"+
+      (x.serie?'<div>Série <code>'+esc(x.serie)+"</code></div>":"")+
+      (x.texto?"<div>"+esc(x.texto)+"</div>":"")+
+      (x.onde?'<div class="t-sub">'+esc(x.onde)+"</div>":"")+
+      ((x.tipo==="qtd"||x.tipo==="parada")
+        ?'<div class="note" style="margin-top:8px">Esta pendência é uma <b>conta</b>. Ela sai da lista '+
+         "agora, mas <b>volta sozinha</b> se a diferença mudar — é o combinado.</div>"
+        :'<div class="note" style="margin-top:8px">O aviso sai da lista e do sino.</div>');
+    ajuda="Escreva o que você conferiu. Fica registrado com o seu nome e a data.";
+  }
+  $("pse_sub").textContent=SP_NOMES[x.tipo]||"";
+  $("pse_corpo").innerHTML=corpo;
+  $("pse_ajuda").textContent=ajuda;
+  $("pse_motivo").value="";
+  $("pse_alerta").innerHTML="";
+  $("pseModal").hidden=false;
+  try{$("pse_motivo").focus();}catch(e){}
+}
+function confirmarPendSerie(){return travaSalvar("confirmarPendSerie",confirmarPendSerie__corpo,this,arguments);}
+async function confirmarPendSerie__corpo(){
+  var x=SPJ.pend,acao=SPJ.acao;
+  if(!x)return false;
+  var mot=String(($("pse_motivo")||{}).value||"").trim();
+  if(!mot){
+    $("pse_alerta").innerHTML='<div class="note crit">Escreva o motivo.</div>';
+    try{$("pse_motivo").focus();}catch(e){}
+    return false;
+  }
+  /* a pendência ainda é a mesma? (outra pessoa pode ter resolvido no meio) */
+  var agora=pendSeriePorChave(x.chave);
+  if(!agora){
+    $("pse_alerta").innerHTML='<div class="note crit">Esta pendência já foi resolvida por outra pessoa.</div>';
+    try{renderPendSerie();}catch(e){}
+    return false;
+  }
+  if(acao==="mover"){
+    var dest=String(($("pse_destino")||{}).value||"");
+    if(!dest){$("pse_alerta").innerHTML='<div class="note crit">Escolha o estoque.</div>';return false;}
+    var pr=prodPorId(x.pid)||{};
+    try{
+      var d=await porSerieNoLocal(x.pid,pr.nome||x.produto||"",x.serie,dest,
+        "Passada de "+(x.local?nomeEstoqueInv(x.local):"outro lugar")+" para "+nomeEstoqueInv(dest)+
+        " nas Pendências de Série · motivo: "+mot,true);
+      if(!d){
+        $("pse_alerta").innerHTML='<div class="note crit">Esta série não está cadastrada, então não há o que passar. '+
+          'Use <b>Cadastrar a série</b>.</div>';
+        return false;
+      }
+    }catch(eM){
+      $("pse_alerta").innerHTML='<div class="note crit"><b>Não deu para passar a série.</b> '+
+        esc((eM&&eM.message)||String(eM))+"</div>";
+      return false;
+    }
+    /* movida para o estoque de quem vendeu, o aviso daquela venda está resolvido */
+    if(x.tipo==="venda"&&dest===x.local)
+      try{await marcarPendSerieResolvida(x,mot);}catch(eR){}
+    toast("Série passada para "+nomeEstoqueInv(dest)+".");
+    fecharPendSerieJanela();
+    try{renderPendSerie();}catch(e){}
+    return true;
+  }
+  /* conferido */
+  try{
+    if(x.tipo==="venda"||x.tipo==="etiqueta")await marcarPendSerieResolvida(x,mot);
+    else await gravarConfPendSerie(x.chave,x.tipo,
+      {pid:x.pid,local:x.local,serie:x.serie,equipId:x.equipId},mot,x.dif);
+  }catch(eC){
+    $("pse_alerta").innerHTML='<div class="note crit"><b>Não foi gravado.</b> '+
+      esc((eC&&eC.message)||String(eC))+"</div>";
+    return false;
+  }
+  toast("Conferido. A pendência saiu da lista"+
+    ((x.tipo==="qtd"||x.tipo==="parada")?" — e volta se a diferença mudar.":" e do sino."));
+  fecharPendSerieJanela();
+  try{renderPendSerie();}catch(e){}
+  return true;
+}
+/* o resolvidoEm dos dois avisos que já tinham o campo (venda e etiqueta) */
+async function marcarPendSerieResolvida(x,motivo){
+  var carimbo={resolvidoEm:new Date().toISOString(),resolvidoPor:usuarioAtual,
+    resolvidoTexto:String(motivo||"")};
+  if(x.tipo==="venda"){
+    var p=(pedidos||[]).filter(function(y){return y.id===x.ref.pedidoId;})[0];
+    if(!p)throw new Error("o pedido não está mais na lista");
+    var it=(p.itens||[])[x.ref.ix],f=it&&(it.serieFora||[])[x.ref.iy];
+    if(!f)throw new Error("este aviso já saiu do pedido");
+    f.resolvidoEm=carimbo.resolvidoEm;f.resolvidoPor=carimbo.resolvidoPor;
+    f.resolvidoTexto=carimbo.resolvidoTexto;
+    await gravaConf("pedidos",p);
+    return true;
+  }
+  var r=(requisicoes||[]).filter(function(y){return y.id===x.ref.reqId;})[0];
+  if(!r)throw new Error("a requisição não está mais na lista");
+  var g=(r.serieFora||[])[x.ref.ix];
+  if(!g)throw new Error("este aviso já saiu da requisição");
+  g.resolvidoEm=carimbo.resolvidoEm;g.resolvidoPor=carimbo.resolvidoPor;
+  g.resolvidoTexto=carimbo.resolvidoTexto;
+  await gravaConf("requisicoes",r);
+  return true;
+}
+window.__pendSerieAcaoMF=function(a,ch){
+  var x=pendSeriePorChave(ch);
+  if(!x)return "pendência não achada";
+  acaoPendSerie(a,x);
+  return "ok";
+};
+window.__pendSerieOkMF=function(){return confirmarPendSerie__corpo();};
+/* ---------- a tela das pendências de série (v644) ---------- */
+var SP_CATS=[["tudo","Todas"],["venda","Venda"],["etiqueta","Etiqueta"],
+  ["parada","Série parada"],["qtd","Quantidade não bate"]];
+function ligarPendSerie(){
+  var b=$("spBusca");
+  if(b&&!b.__ligado){
+    b.__ligado=true;
+    b.addEventListener("input",function(){SERPEND.busca=b.value;renderPendSerie();});
+  }
+  var e=$("spEst");
+  if(e&&!e.__ligado){
+    e.__ligado=true;
+    e.onchange=function(){SERPEND.est=e.value;renderPendSerie();};
+  }
+}
+function pendSerieFiltradas(){
+  var L=pendenciasDeSerie();
+  if(SERPEND.est)L=L.filter(function(x){return x.local===SERPEND.est;});
+  var q=semAcento(String(SERPEND.busca||"")).toLowerCase().trim();
+  if(q)L=L.filter(function(x){
+    return semAcento(String(x.produto||"")+" "+String(x.serie||"")+" "+String(x.pedido||"")+" "+
+      String(x.quem||"")+" "+String(x.cliente||"")).toLowerCase().indexOf(q)>=0;});
+  return L;
+}
+function renderPendSerie(){
+  var w=$("spLista");if(!w)return;
+  if(!podeVerPendSerie()){
+    w.innerHTML='<div class="note">Esta tela é de quem cuida do estoque e do Administrador.</div>';
+    if($("spKpis"))$("spKpis").innerHTML="";
+    if($("spFiltros"))$("spFiltros").innerHTML="";
+    return;
+  }
+  var sel=$("spEst");
+  if(sel&&!sel.__montado){
+    sel.__montado=true;
+    sel.innerHTML='<option value="">Todos os estoques</option>'+locaisComSerie().map(function(l){
+      return '<option value="'+esc(l)+'">'+esc(nomeEstoqueInv(l))+"</option>";}).join("");
+    sel.value=SERPEND.est||"";
+  }
+  var todas=pendenciasDeSerie(),L=pendSerieFiltradas();
+  /* os quatro cartões de cima */
+  var n7=todas.filter(function(x){return (x.dias||0)>=7;}).length;
+  var n30=todas.filter(function(x){return (x.dias||0)>=30;}).length;
+  var cad=0;todas.forEach(function(x){if(x.tipo==="qtd"&&x.dif>0)cad+=x.dif;});
+  $("spKpis").innerHTML=
+    '<div class="kpi"><div class="l">Para resolver</div><div class="v">'+todas.length+"</div></div>"+
+    '<div class="kpi"><div class="l">Paradas há 7 dias ou mais</div><div class="v" style="color:'+
+      (n7?"var(--warn)":"inherit")+'">'+n7+"</div></div>"+
+    '<div class="kpi"><div class="l">Há mais de 30 dias</div><div class="v" style="color:'+
+      (n30?"var(--crit)":"inherit")+'">'+n30+"</div></div>"+
+    '<div class="kpi"><div class="l">Séries a cadastrar</div><div class="v">'+cad+"</div></div>";
+  /* os filtros por tipo, com a conta de cada um */
+  var cont={tudo:todas.length};
+  SP_CATS.forEach(function(c){if(c[0]!=="tudo")cont[c[0]]=todas.filter(function(x){return x.tipo===c[0];}).length;});
+  $("spFiltros").innerHTML=SP_CATS.map(function(c){
+    var on=(SERPEND.filtro||"tudo")===c[0],off=c[0]!=="tudo"&&!cont[c[0]];
+    return '<button type="button" role="tab" data-spcat="'+c[0]+'" aria-pressed="'+on+'"'+
+      (off?" disabled":"")+">"+esc(c[1])+(c[0]!=="tudo"&&cont[c[0]]?"<b>"+cont[c[0]]+"</b>":"")+"</button>";
+  }).join("");
+  Array.prototype.forEach.call($("spFiltros").querySelectorAll("[data-spcat]"),function(b){
+    b.onclick=function(){if(b.disabled)return;SERPEND.filtro=b.getAttribute("data-spcat");renderPendSerie();};});
+  if(SERPEND.filtro&&SERPEND.filtro!=="tudo")L=L.filter(function(x){return x.tipo===SERPEND.filtro;});
+  /* a lista */
+  w.innerHTML=L.length?L.map(cartaoPendSerie).join("")
+    :('<div class="empty"><div class="big">'+(todas.length?"Nada com este filtro":"Nenhuma pendência de série. Tudo certo!")+
+      "</div>"+(todas.length?"Troque o tipo, o estoque ou a busca.":
+        "Quando uma série sair do lugar, ela aparece aqui para você resolver.")+"</div>");
+  ligarBotoesPendSerie();
+  /* o número no menu */
+  try{var bd=$("spBadge");
+    if(bd){bd.hidden=!todas.length;bd.textContent=todas.length>99?"99+":String(todas.length);}}catch(eB){}
+}
+var SP_NOMES={venda:"Venda com série de outro estoque",etiqueta:"Etiqueta fora do cadastro",
+  parada:"Série parada depois da venda",qtd:"Quantidade não bate"};
+function cartaoPendSerie(x){
+  var grave=(x.tipo==="qtd"||x.tipo==="parada"||(x.dias||0)>=7);
+  var cor=grave?"var(--crit)":"var(--warn)";
+  var b=[];
+  if(x.tipo==="qtd"&&x.dif>0)b.push(["cadastrar","Cadastrar a série"]);
+  if(x.serie&&x.tipo!=="etiqueta")b.push(["mover","Passar a série para outro estoque"]);
+  if(x.tipo==="etiqueta")b.push(["cadastrar","Cadastrar a série"]);
+  if(x.serie&&(x.equipId||x.clienteId))b.push(["cliente","Pôr no aparelho do cliente"]);
+  b.push(["conferido","Conferido — estava certo"]);
+  if(x.pedidoId)b.push(["pedido","Abrir o pedido"]);
+  if(x.tipo==="qtd")b.push(["inv","Ir ao Inventário"]);
+  return '<div class="card" style="border-left:5px solid '+cor+';margin-bottom:12px">'+
+    '<div class="t-sub" style="font-weight:600;color:'+cor+'">'+(grave?"●":"●")+" "+
+      esc(SP_NOMES[x.tipo]||x.tipo)+(x.dias?(" · há "+x.dias+(x.dias===1?" dia":" dias")):"")+"</div>"+
+    '<div class="t-main" style="font-size:15.5px;font-weight:600;margin:4px 0">'+esc(x.produto||"")+"</div>"+
+    (x.serie?'<div>Série <code>'+esc(x.serie)+"</code></div>":"")+
+    (x.texto?'<div><b>'+esc(x.texto)+"</b></div>":"")+
+    (x.onde?'<div class="t-sub">'+(x.tipo==="qtd"?"":"Onde ela está: ")+esc(x.onde)+"</div>":"")+
+    ((x.pedido||x.cliente||x.quem)?'<div class="t-sub">'+
+      (x.pedido?"Pedido "+esc(x.pedido)+" · ":"")+(x.cliente?esc(x.cliente)+" · ":"")+
+      (x.quem?"com "+esc(x.quem):"")+"</div>":"")+
+    (x.tipo==="parada"?'<div class="t-sub">O sistema SUGERE: confira a etiqueta do aparelho antes de confirmar.</div>':"")+
+    '<div class="actions" style="margin-top:10px">'+b.map(function(a){
+      return '<button class="btn '+(a[0]==="conferido"?"ghost":(a[0]==="pedido"||a[0]==="inv"?"mut":""))+
+        '" type="button" data-spa="'+a[0]+'" data-spk="'+esc(x.chave)+'">'+esc(a[1])+"</button>";
+    }).join(" ")+"</div></div>";
+}
+function pendSeriePorChave(ch){
+  return pendenciasDeSerie().filter(function(x){return x.chave===ch;})[0]||null;
+}
+function ligarBotoesPendSerie(){
+  Array.prototype.forEach.call(document.querySelectorAll("#spLista [data-spa]"),function(b){
+    b.onclick=function(){
+      var x=pendSeriePorChave(b.getAttribute("data-spk"));
+      if(!x){toast("Esta pendência já saiu da lista.");renderPendSerie();return;}
+      acaoPendSerie(b.getAttribute("data-spa"),x);
+    };
+  });
+}
+window.__renderPendSerieMF=function(){return renderPendSerie();};
 /* ---------- Histórico, por dia ---------- */
 var TIPOS_HIST_EST=[["","Todos os tipos"],["entrou","Entrou"],["saiu","Saiu"],["reservou","Reservou"],["aprovou","Aprovou (venda)"],
   ["descarte","Descarte"],["garantia","Garantia"],["inventario","Inventário"],["entrada","Entrada"],["recusou","Recusou"],["naorepor","Não quis repor"]];
@@ -73066,6 +73589,7 @@ var GRUPOS_TELA=[
     ["estEmpresa","Estoques · visão completa (Demandas do Estoque, Saldo, Histórico, Inventário, Recuperações)"],
     ["estConsumo","Uso e consumo"],["ferramentas","Ferramentas"],
     /* v605: a tela das vendas sob encomenda — quem vê é quem tem a AÇÃO "Encomendas" */
+    ["estSerie","Pendências de Série (o almoxarifado resolve as séries)"],
     ["estEncomendas","Encomendas (venda sob encomenda)"],
     /* v610: a tela do empréstimo entre as empresas — quem vê é o almoxarifado com acesso às
        duas empresas e o Administrador (regra fixa, fora da marcação) */
@@ -73607,6 +74131,10 @@ function veTela(s,quem){
   if(s==="estInv"||s==="estRecup")return veTela("estEmpresa",n);
   /* v574: a Contagem do estoque é do almoxarifado (com o substituto), do Gerente e do Adm */
   if(s==="estContagem")return podeContagemEstoque(n);
+  /* v644: as Pendências de Série são de quem cuida do estoque e do Administrador. Regra FIXA,
+     fora da marcação, como Conferir caixa e Empréstimos: aparece em Permissões para quem olha,
+     mas marcar ou desmarcar não muda quem entra. */
+  if(s==="estSerie")return podeVerPendSerie(n);
   /* o link antigo de "Minhas ferramentas" cai no Estoque Colaborador; quem tem a visão completa usa Ferramentas */
   if(s==="minhasferr")return veTela("estColab",n)&&!veTela("estEmpresa",n);
   /* enquanto as funções não carregaram, as duas telas sensíveis seguem a regra antiga */
@@ -77244,7 +77772,8 @@ function pendenciasMF(){
             texto:(f.por||"")+" achou esta etiqueta na prateleira"+(f.nome?" ("+f.nome+")":"")+
               " e o sistema não a conhece. Confira a etiqueta e o cadastro.",
             quando:String(f.em||""),
-            ir:function(){ir("estAfazer");}});
+            /* v644: o aviso abre as Pendências de Série, já no tipo dele */
+            ir:function(){SERPEND.filtro="etiqueta";SERPEND.est="";SERPEND.busca="";ir("estSerie");}});
         });
       });
     }
@@ -77268,7 +77797,8 @@ function pendenciasMF(){
                 (p.numero||"")+" com a série "+(f.serie||"")+" — ela está "+
                 (f.onde||"sem cadastro")+". Confira a etiqueta e o cadastro.",
               quando:String(f.em||p.atualizadoEm||p.data||""),
-              ir:function(){try{ir("pedidos");abrirPedido(p);}catch(e){}}});
+              /* v644: o aviso abre as Pendências de Série, já no tipo dele */
+              ir:function(){SERPEND.filtro="venda";SERPEND.est="";SERPEND.busca="";ir("estSerie");}});
           });
         });
       });
@@ -78988,7 +79518,7 @@ function render(){
     desenhaTela("concil",function(){var b=$("cl_baixar");if(b)b.hidden=!podeBaixarTitulos();});
     desenhaTela("rastreio",renderRastreio);
     desenhaTela("estEmpresa",renderEstEmpresa);desenhaTela("estColab",renderEstColab);
-    desenhaTela("estAfazer",renderEstAfazer);desenhaTela("estSaldo",renderEstSaldo);desenhaTela("estHist",renderEstHist);
+    desenhaTela("estSerie",renderPendSerie);desenhaTela("estAfazer",renderEstAfazer);desenhaTela("estSaldo",renderEstSaldo);desenhaTela("estHist",renderEstHist);
   desenhaTela("estTransicao",renderTransicao);
   desenhaTela("estInstalado",renderPecaInstalada);
   desenhaTela("estAguardando",renderPecasAguardando);
@@ -80458,6 +80988,13 @@ function ir(s,doMenu){
   if(s==="estInstalado")try{renderPecaInstalada();}catch(ePi){console.warn("peça instalada",ePi);}
   if(s==="estAguardando")try{ligarFiltrosPecas();renderPecasAguardando();}catch(ePa){console.warn("peças aguardando",ePa);}
   if(s==="estContagem")try{ligarAbasContagem();renderContagemEstoque();}catch(eCt){console.warn("contagem do estoque",eCt);}
+  /* v644: a tela das pendências precisa das séries e das conferências; as duas leituras são
+     sob demanda (como a das séries desde a v548), nunca na abertura do sistema */
+  if(s==="estSerie"){
+    try{ligarPendSerie();renderPendSerie();}catch(eSp){console.warn("pendências de série",eSp);}
+    Promise.all([carregarSeries().catch(function(){}),carregarSeriePend().catch(function(){})])
+      .then(function(){try{renderPendSerie();}catch(e){}});
+  }
   if(s==="estAfazer")try{if(mudou||doMenu)resetarAfazer();if((mudou||doMenu)&&$("afQuem")){var afq=$("afQuem"),euA=estPadraoAdmin()?euNoEstoque():"";
       if(euA&&![].some.call(afq.options,function(o){return o.value===euA;})){var oA=document.createElement("option");oA.value=euA;oA.textContent=euA;afq.appendChild(oA);}
       afq.value=euA;}renderEstAfazer();}catch(e){console.warn(e);}
@@ -80789,6 +81326,10 @@ function ligar(){
   $("sc_cancelar").onclick=function(){$("sucModal").hidden=true;sucPend=null;sucPecas=[];};
   $("sc_padd").onclick=function(){addPecaSucata();};
 
+  /* ---- v644: a janela de resolver a pendência de série ---- */
+  var bPend;
+  if(bPend=$("pse_fechar"))bPend.onclick=function(){fecharPendSerieJanela();};
+  if(bPend=$("pse_ok"))bPend.onclick=function(){confirmarPendSerie();};
   /* ---- v642: as duas janelas novas das séries ---- */
   var bSer;
   if(bSer=$("sdSer_fechar"))bSer.onclick=function(){$("sdSerModal").hidden=true;sdSerAberto=null;};
