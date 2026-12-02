@@ -2010,6 +2010,12 @@ body.tn .tv-so{display:none!important}
   .modal{position:fixed;inset:0;background:rgba(15,23,32,.52);z-index:120;
     display:flex;align-items:center;justify-content:center;padding:20px}
   .modal[hidden]{display:none}
+  /* 02/12 — A JANELA DAS SÉRIES ABRE DE DENTRO DA JANELA DO RECEBIMENTO, e no HTML ela vem ANTES
+     dela (serPegarModal na ordem do arquivo, repModal depois). Como toda .modal tem a mesma
+     camada, quem vem depois cobre: a janela das séries abria POR BAIXO, escondida — a pessoa via
+     "Salvando…", voltava para a mesma janela e nada gravava. Camada própria resolve em qualquer
+     ordem de HTML; o caminho do "Peguei" ainda esconde o recebimento enquanto ela está aberta. */
+  #serPegarModal{z-index:130}
   .modal .box{background:var(--card);border-radius:var(--r);box-shadow:var(--shadow-lg);
     width:min(540px,100%);padding:28px 30px;max-height:90vh;overflow:auto}
   .modal .box h3{font-size:19px;font-weight:600;letter-spacing:-.01em;margin-bottom:6px}
@@ -2453,6 +2459,8 @@ img{max-width:100%}
 
   /* --- janelas viram folha de baixo para cima --- */
   .modal{padding:0;align-items:flex-end;z-index:170;overscroll-behavior:contain}
+  /* 02/12: a mesma camada própria no celular, onde a .modal sobe para 170 */
+  #serPegarModal{z-index:180}
   .modal .box{width:100%!important;max-width:none;max-height:90vh;
     max-height:calc(var(--vv, 90dvh) - 20px);overflow-y:auto;-webkit-overflow-scrolling:touch;
     overscroll-behavior:contain;
@@ -33971,6 +33979,34 @@ async function confirmarReposicaoItens__corpo(){
     prevSer=temSeriesPrev(r,itsSer);
     /* 02/12: daqui para baixo a passada usa a SUA janela (x), nunca a variável global — ela pode
        ser trocada ou zerada por outro aceite em qualquer um dos awaits abaixo */
+    /* ===== A CAIXA DE SÉRIES DA PRÓPRIA JANELA DO ACEITE (02/12, vídeo dele) ==================
+       Quem já preencheu (ou tocou nas séries livres) na caixa desta janela NÃO precisa de uma
+       segunda janela. Antes, esta passada ignorava a caixa e abria a janela das séries assim
+       mesmo — e ela abria escondida atrás do recebimento: a pessoa via "Salvando…", voltava para
+       a mesma janela e nada gravava. Agora, estando tudo preenchido e livre no almoxarifado, as
+       séries desta caixa SÃO as escolhidas e a gravação segue direto, no primeiro toque.
+       A conferência é a MESMA de sempre (serBoxConferir contra o almoxarifado e a requisição):
+       série preenchida que não pode sair avisa na tela, com o número e o motivo, e não grava. */
+    if(!prevSer&&!(x&&x.series)){
+      var cxSer=null;
+      try{cxSer=serBoxConferir(itsSer,"",origemSerieReq(r),true,r.id);}catch(eCx){cxSer=null;}
+      if(cxSer&&cxSer.ok&&itsSer.every(function(xs){return (cxSer.mapa[xs.pid]||[]).length>=(+xs.qtd||0);})){
+        x.series=cxSer.mapa;
+        if(repPend===x||!repPend)repPend=x;
+      } else if(cxSer&&cxSer.fora&&cxSer.fora.length){
+        /* Série preenchida que NÃO pode sair do almoxarifado: o aviso fica DENTRO desta janela,
+           na própria linha da série errada (é o mesmo `serBoxPintar` da separação), e a janela
+           continua aberta com tudo o que a pessoa já digitou — ela corrige o número ali e aperta
+           de novo. Derrubar a janela aqui apagaria a caixa inteira e deixaria a pessoa sem como
+           corrigir (foi o que o rot-serie pegou). Não grava nada, e fica registrado. */
+        try{serBoxPintar(document.querySelector("#rp_serBox .ser-box"));}catch(eP3){}
+        try{document.querySelector("#rp_serBox .ser-box").scrollIntoView({block:"center"});}catch(eP4){}
+        guardarDiagPegar({quando:agoraCarimbo(),por:usuarioAtual,empresa:lojaAtual,requisicao:r.id,
+          porque:"série recusada na janela do aceite: "+cxSer.fora.join(" · "),
+          enviado:"",respondeu:""});
+        return false;
+      }
+    }
     if(!prevSer&&!(x&&x.series)){
       var paraPegar=[];
       for(var ip=0;ip<itsSer.length;ip++){
@@ -34073,6 +34109,16 @@ async function confirmarReposicaoItens__corpo(){
     var serMapa={};
     if(confSer&&confSer.mapa)serMapa=confSer.mapa;
     else if(prevSer)itsSer.forEach(function(xs){serMapa[xs.pid]=seriesPrevReq(r,xs.pid);});
+    /* 02/12 (cuidado dele): o almoxarifado tem menos do que a requisição pede. A pergunta do
+       parcial continua valendo e só vão para a gravação as séries das unidades que REALMENTE
+       saem — as sobrando ficam no almoxarifado, com a sua série, esperando o resto chegar.
+       (Numa cópia: o mapa original é o da janela, e ela não se altera por causa do parcial.) */
+    var serCorta={};
+    itensR.forEach(function(q){
+      var L=serMapa[q.pid];
+      if(L&&L.length)serCorta[q.pid]=L.slice(0,Math.max(0,+q.qtd||0));
+    });
+    serMapa=serCorta;
     /* as séries já entraram no estoque de quem pegou pela função do banco (ou pelo caminho
        sem banco): o bloco antigo de gravar série uma a uma não roda mais nesta tela */
     var enviadoTxt=enviadoPegarTxt(r,itensR,serMapa);
@@ -34844,6 +34890,10 @@ function abrirSeriePegar(r,itens,ao){
   $("sq_busca").value="";
   $("sq_alerta").innerHTML="";
   pintarSeriePegar();
+  /* 02/12: além da camada própria no CSS, a janela do recebimento sai da frente enquanto esta
+     está aberta — fechando sem escolher, ela volta (o sq_fechar devolve). */
+  SP.repEstava=!$("repModal").hidden;
+  if(SP.repEstava)$("repModal").hidden=true;
   $("serPegarModal").hidden=false;
   setTimeout(function(){var e=$("sq_busca");if(e)e.focus();},80);
   return true;
@@ -80066,7 +80116,11 @@ function ligar(){
   /* v624: a janela da série da caixa — ligada aqui, com os botões de sempre, e não na ligação
      de uma tela: ela abre a partir do aceite da requisição, que acontece em várias telas */
   (function(){var b;
-  if(b=$("sq_fechar"))b.onclick=function(){$("serPegarModal").hidden=true;SP.req=null;};
+  if(b=$("sq_fechar"))b.onclick=function(){
+    $("serPegarModal").hidden=true;
+    /* 02/12: desistiu de escolher a série — a janela do recebimento volta para a frente */
+    if(SP.repEstava&&repPend)$("repModal").hidden=false;
+    SP.req=null;};
   if(b=$("sq_ler"))b.onclick=function(){lerSeriePegar();};
   if(b=$("sq_fora"))b.onclick=function(){serieForaDaLista();};
   if(b=$("sq_busca"))b.oninput=function(){pintarSeriePegar();};
