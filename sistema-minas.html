@@ -33926,17 +33926,34 @@ async function confirmarReposicaoItens__corpo(){
   /* regra do Wagner (16/09): o usado pego na troca volta ao almoxarifado no dia seguinte — com usado de ontem ou
      antes em poder do colaborador, a reposição fica travada até ele devolver */
   var ehTrocaR=r.origem==="troca";
-  var marcas=document.querySelectorAll("#rp_det .rp-marca");
+  /* 02/12 (cuidado 1 dele): na 2ª passada — a que volta do "Peguei estas" — a tela pode já estar
+     mostrando OUTRA requisição, aberta enquanto a janela das séries esperava. Ler as marcas de lá
+     montaria a lista de itens errada. Nessa passada valem os itens que vieram da 1ª (x.idx). */
+  var marcas=x.vemDaSerie?[]:document.querySelectorAll("#rp_det .rp-marca");
   if(marcas.length){
     var esc0=[].filter.call(marcas,function(c){return c.checked;}).map(function(c){return +c.getAttribute("data-i");});
     if(!esc0.length){toast("Marque pelo menos um produto que você recebeu.");return;}
     x.idx=x.idx.filter(function(i){return esc0.indexOf(i)>=0;});
   }
-  if(!podeAceitarReq(r)){$("repModal").hidden=true;repPend=null;
+  if(!podeAceitarReq(r)){
+    if(x.vemDaSerie)return naoGravouPegar("só quem responde por "+nomeLocal(localDaReq(r))+
+      " aceita esta requisição.",{reqId:r.id});
+    $("repModal").hidden=true;repPend=null;
     toast("Só quem responde por "+nomeLocal(localDaReq(r))+" aceita esta requisição.");return;}
   /* 09/11: relê no banco antes de gravar — outra pessoa pode ter mexido (voltado para A separar, cancelado, aceito) */
-  try{await lerReqFresca(r.id);}catch(eF){$("repModal").hidden=true;repPend=null;toast("Não deu para conferir no banco. Confira a internet e tente de novo.");return;}
-  if(r.status!=="pendente"&&r.status!=="separada"){$("repModal").hidden=true;repPend=null;toast("Esta requisição já foi respondida.");return;}
+  try{await lerReqFresca(r.id);}catch(eF){
+    if(x.vemDaSerie)return naoGravouPegar("não deu para conferir esta requisição no banco antes "+
+      "de gravar: "+((eF&&eF.message)||eF)+". Confira a internet e aceite de novo.",{reqId:r.id});
+    $("repModal").hidden=true;repPend=null;toast("Não deu para conferir no banco. Confira a internet e tente de novo.");return;}
+  /* 02/12 (cuidado 2 dele): relida do banco, a requisição tem de ser A MESMA que abriu a janela
+     das séries. Não sendo, nada é gravado e o motivo vai para a tela. */
+  if(x.vemDaSerie&&r.id!==x.reqId)
+    return naoGravouPegar("a requisição que abriu a janela das séries não é mais a que está na "+
+      "tela. Nada saiu do almoxarifado: abra a requisição outra vez e aceite de novo.",{reqId:x.reqId});
+  if(r.status!=="pendente"&&r.status!=="separada"){
+    if(x.vemDaSerie)return naoGravouPegar("esta requisição já foi respondida enquanto a janela das "+
+      "séries estava aberta — agora ela está \""+(r.status||"sem status")+"\".",{reqId:r.id});
+    $("repModal").hidden=true;repPend=null;toast("Esta requisição já foi respondida.");return;}
   var nTroca=r.itens.reduce(function(a,it){return a+(+(it.atendida||it.qtd)||0);},0);
   var ut=usadoTrocaDoColab(r.colaborador);
   if(r.tipo==="requisicao"&&!ehTrocaR&&!ehLocalLoja(localDaReq(r))&&ut.atrasado){
@@ -33952,7 +33969,9 @@ async function confirmarReposicaoItens__corpo(){
   if(itsSer.length){
     /* requisição antiga, da época em que o almoxarifado separava: as séries já estão nela */
     prevSer=temSeriesPrev(r,itsSer);
-    if(!prevSer&&!(repPend&&repPend.series)){
+    /* 02/12: daqui para baixo a passada usa a SUA janela (x), nunca a variável global — ela pode
+       ser trocada ou zerada por outro aceite em qualquer um dos awaits abaixo */
+    if(!prevSer&&!(x&&x.series)){
       var paraPegar=[];
       for(var ip=0;ip<itsSer.length;ip++){
         var xs0=itsSer[ip],podeS=0;
@@ -33967,9 +33986,26 @@ async function confirmarReposicaoItens__corpo(){
         return;
       }
       try{await carregarSeries();}catch(eCs3){}
+      /* 02/12 — A JANELA NÃO DEPENDE MAIS DA VARIÁVEL GLOBAL (a causa provada pelo print dele).
+         Enquanto esta janela das séries espera a pessoa marcar, QUALQUER outro aceite que termine
+         zera o repPend, e um que abra põe OUTRA requisição nele. Era por isso que o purificador
+         não gravava: a 2ª passada não achava mais a janela e caía no aviso "se perdeu no meio do
+         caminho". Produto sem série não tem 2ª janela — por isso só acontecia com purificador.
+         A requisição e os itens desta janela estão aqui no fecho: ela se remonta com eles, sem
+         pular nenhuma conferência (relê no banco, confere o status, o saldo fresco e grava na
+         transação do banco). */
+      var idxDaVez=x.idx.slice(),parcialDaVez=!!x.parcialOk,pintarDaVez=x.pintarSeries||null;
       abrirSeriePegar(r,paraPegar,function(res){
-        if(!res||res.fora){repPend=null;return;}
-        if(repPend)repPend.series=res.series;
+        if(!res||res.fora){if(!repPend||repPend.r===r)repPend=null;return;}
+        if(!repPend||repPend.r!==r)
+          guardarDiagPegar({quando:agoraCarimbo(),por:usuarioAtual,empresa:lojaAtual,
+            requisicao:r.id,
+            porque:"a janela do recebimento foi remontada — outro aceite mexeu na janela enquanto "+
+              "a janela das séries estava aberta. Gravou mesmo assim, na requisição certa.",
+            enviado:"",respondeu:""});
+        repPend={r:r,idx:idxDaVez,parcialOk:parcialDaVez,pintarSeries:pintarDaVez,
+          vemDaSerie:true,reqId:r.id};
+        repPend.series=res.series;
         /* (4) a segunda passada nasce de um clique e ninguém pegava o erro dela: qualquer
            tropeço aqui morria em silêncio, sem aviso e sem gravar */
         try{
@@ -33984,7 +34020,7 @@ async function confirmarReposicaoItens__corpo(){
       });
       return;
     }
-    if(repPend&&repPend.series)confSer={ok:true,mapa:repPend.series};
+    if(x&&x.series)confSer={ok:true,mapa:x.series};
   }
   /* ===== O SALDO FRESCO DO ALMOXARIFADO (27/11, decisão dele) ==========================
      Aceitar É pegar: a peça sai do almoxarifado agora. Então o saldo tem de ser o do BANCO,
@@ -34013,7 +34049,7 @@ async function confirmarReposicaoItens__corpo(){
       return;
     }
     var faltaR=pidsR.filter(function(q){return podePorR[q]<querPorR[q];});
-    if(faltaR.length&&!repPend.parcialOk){
+    if(faltaR.length&&!x.parcialOk){
       var perg=faltaR.map(function(q){
         return "O almoxarifado tem "+podePorR[q]+" de "+nomePorR[q]+". Pegar "+podePorR[q]+" agora?";
       }).join("\n");
@@ -34028,7 +34064,7 @@ async function confirmarReposicaoItens__corpo(){
             return {pid:q,qtd:Math.min(querPorR[q],podePorR[q])};}),
             (confSer&&confSer.mapa)||{})});
       }
-      repPend.parcialOk=true;
+      x.parcialOk=true;if(repPend===x||!repPend)repPend=x;
     }
     /* A GRAVAÇÃO, numa transação só do banco: a conta e o movimento juntos, com o produto
        travado. Quem gravar primeiro leva. */
