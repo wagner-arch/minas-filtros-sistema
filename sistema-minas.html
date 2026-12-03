@@ -2051,6 +2051,10 @@ body.tn .tv-so{display:none!important}
   .dsc-cel input.v-dsc{flex:1;min-width:0;text-align:right}
   .dsc-cel select.v-dtp{width:52px;flex:none;padding:7px 4px}
   .it-dsc-v{color:var(--crit)}
+  /* 03/12: a pergunta da troca na linha do item (e o contorno vermelho quando falta responder) */
+  .it-troca{margin-top:8px;padding:6px 8px;border-radius:8px;background:var(--bg2,rgba(0,0,0,.03))}
+  .it-troca.campo-falta{outline:2px solid var(--crit);background:rgba(209,67,67,.08)}
+  .it-troca .chips button{min-height:40px}
   .rs-quem{border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin-bottom:8px;
     cursor:pointer;background:var(--card)}
   .rs-quem:hover{border-color:var(--accent)}
@@ -19245,17 +19249,10 @@ function notaTrocaVenda(){
   var v=descontoTrocaDe(p);
   var ja=formas.filter(function(f){return f.tipo===FORMA_TROCA;})[0];
   if(!v||ja){el.innerHTML="";return;}
+  /* 03/12 (decisão dele): a venda nova não lança mais a troca como forma de pagamento — o desconto
+     vai no item e a pergunta "Esse desconto é de troca?" diz que é troca. Fica só o aviso. */
   el.innerHTML='<div class="note ok" style="margin-top:8px"><b>'+esc(p.nome)+" aceita troca: "+BRL(v)+".</b> "+
-    "Se o cliente entregar o aparelho usado, o desconto entra como forma de pagamento — não gera comissão "+
-    "e o usado vira Purificador Sucata no seu estoque."+
-    '<div class="actions" style="justify-content:flex-start;margin-top:8px">'+
-      '<button class="btn sm" type="button" id="v_trocaUsar">Lançar a troca de '+BRL(v)+"</button></div></div>";
-  $("v_trocaUsar").onclick=function(){
-    formas.forEach(function(f){if(semJuros(f))f.__auto=false;});
-    formas.push({tipo:FORMA_TROCA,valor:v,base:v,parc:1,__auto:false});
-    renderFormas();calcular();notaTrocaVenda();
-    toast("Desconto de troca de "+BRL(v)+" lançado. Confira o valor com o aparelho em mãos — ele não gera comissão.");
-  };
+    "Se o cliente entregar o aparelho usado, lance o valor no campo Desconto do item e responda 'Sim' na pergunta da troca.</div>";
 }
 function notaPrecoForma(p){
   try{notaTrocaVenda();}catch(e){}   /* oferta da troca anda junto com a nota do preço (03/10) */
@@ -20773,6 +20770,75 @@ function trocaDasFormas(formas){
   return centavos((formas||[]).reduce(function(a,f){
     return a+((f&&f.tipo===FORMA_TROCA)?(+f.valor||0):0);},0));
 }
+/* ===== DESCONTO DE TROCA NO ITEM (03/12, decisão dele) =====
+   Na venda nova a troca não entra mais como forma de pagamento: o vendedor dá o desconto no próprio
+   item e responde "Esse desconto é de troca?" (obrigatória para todo item com desconto). A resposta
+   fica no item: `descTroca = {resp:"sim"|"nao", qtd, valor, por, em}` — `qtd` = quantos purificadores
+   o cliente entrega (1 sozinho quando o item tem quantidade 1; senão a pessoa informa, de 1 até a
+   quantidade do item); `valor` = o desconto daquele item em R$ (todas as unidades), refeito ao gravar.
+   O desconto é um desconto COMUM: faixa, depreciado, faturamento, comissão, meta e autorização
+   seguem como em qualquer desconto — o "Sim" não libera nem reduz nada. O que o "Sim" faz é ser o
+   SINAL da troca: a sucata nasce pelo caminho de sempre (v515, `trocaNoPedido`), uma por purificador
+   informado. A forma "Desconto de Troca" continua valendo para os pedidos que já a têm: os dois
+   sinais se SOMAM (valor e sucatas). */
+/* "Desconto de troca: − R$ X (N purificadores)" — tela do pedido e folha */
+function textoTrocaItem(i){
+  var n=parseInt(i&&i.descTroca&&i.descTroca.qtd,10)||0;
+  return "Desconto de troca: − "+BRL(+(i.descTroca&&i.descTroca.valor)||0)+" ("+n+(n===1?" purificador)":" purificadores)");
+}
+function itemTrocaSim(i){return !!(i&&i.descTroca&&i.descTroca.resp==="sim"&&(+i.descTroca.qtd||0)>0);}
+function trocaDosItens(its){
+  return centavos((its||[]).reduce(function(a,i){return a+(itemTrocaSim(i)?(+i.descTroca.valor||0):0);},0));
+}
+function qtdTrocaDosItens(its){
+  return (its||[]).reduce(function(a,i){return a+(itemTrocaSim(i)?(parseInt(i.descTroca.qtd,10)||0):0);},0);
+}
+/* o desconto do item na tela da venda, em R$, todas as unidades (o mesmo número da linha do item) */
+function descontoRSDoItemNaTela(i){
+  if(!i||itemCobertoSemCobranca(i))return 0;
+  var u=(i.descontoTipo!=="pct"&&i.digitou==="desconto"&&i.descontoFinalDig!=null)?+i.descontoFinalDig:descontoItemFinal(i,somaTabelaCarrinho());
+  return centavos((+u||0)*(i.qtd||1));
+}
+/* quem tem desconto precisa da resposta; sem desconto a resposta sai; a quantidade menor apaga o número */
+function itemPedeTroca(i){return !!i&&!itemCobertoSemCobranca(i)&&descontoNoCampo(i)>0.009;}
+function normalizarTrocaItens(its){
+  (its||[]).forEach(function(i){
+    if(!i||!i.descTroca)return;
+    if(!itemPedeTroca(i)){delete i.descTroca;return;}
+    if(i.descTroca.resp!=="sim"){delete i.descTroca.qtd;return;}
+    var q=i.qtd||1;
+    if(q===1)i.descTroca.qtd=1;
+    else if((+i.descTroca.qtd||0)>q)i.descTroca.qtd=0;
+  });
+}
+/* refaz o valor guardado de cada item "Sim" (chamada com os itens da tela — `itens`/`formas` globais) */
+function fixarValorTrocaItens(its){
+  (its||[]).forEach(function(i){if(itemTrocaSim(i))i.descTroca.valor=descontoRSDoItemNaTela(i);});
+}
+/* o primeiro item que ainda falta responder: {i, msg} ou null */
+function faltaTrocaItem(its){
+  var r=null;
+  (its||[]).some(function(i,ix){
+    if(!itemPedeTroca(i))return false;
+    var d=i.descTroca;
+    if(!d||(d.resp!=="sim"&&d.resp!=="nao")){r={i:i,ix:ix,msg:"Responda se o desconto de "+i.nome+" é de troca."};return true;}
+    if(d.resp==="sim"&&!((+d.qtd||0)>=1&&(+d.qtd||0)<=(i.qtd||1))){
+      r={i:i,ix:ix,msg:"Informe quantos purificadores o cliente está entregando em "+i.nome+"."};return true;}
+    return false;
+  });
+  return r;
+}
+/* o pedaço da linha do item: a pergunta e, no "Sim" com quantidade > 1, o número */
+function htmlTrocaItem(i,idx){
+  if(!itemPedeTroca(i))return "";
+  var d=i.descTroca||{},resp=d.resp||"",q=i.qtd||1;
+  var h='<div class="it-troca" data-vtrw="'+idx+'"><div class="vn-pergunta">Esse desconto é de troca? <span class="req">*</span></div>'+
+    '<div class="chips">'+chipVN('data-vtr="'+idx+'" data-vtrv',"sim","Sim",resp)+chipVN('data-vtr="'+idx+'" data-vtrv',"nao","Não",resp)+"</div>";
+  if(resp==="sim"&&q>1)h+='<div class="fld" style="margin-top:6px;max-width:300px"><label for="v_trq'+idx+'">Quantos purificadores o cliente está entregando? <span class="req">*</span></label>'+
+    '<input id="v_trq'+idx+'" type="number" min="1" max="'+q+'" step="1" inputmode="numeric" data-vtq="'+idx+'" value="'+((+d.qtd||0)>0?(+d.qtd):"")+'" placeholder="de 1 a '+q+'"></div>';
+  if(resp==="sim")h+='<div class="t-sub">O desconto deste item sai como <b>Desconto de troca</b>; o usado entra como Purificador Sucata.</div>';
+  return h+"</div>";
+}
 /* O CRÉDITO DO PLANO É UM DESCONTO (19/11, v582, regra dele): "funciona como desconto, com a
    MESMA regra do Desconto de Troca". Ele conta no total e na faixa de cada item — o vendedor não
    cai de faixa por causa dele —, mas sai da base de comissão, do faturamento e da meta: o cliente
@@ -21003,7 +21069,8 @@ async function registrarTrocaDaVenda(ped){
    aquele estoque; não achando, avisa o Administrador. Pedido de TESTE não mexe no estoque.
    Os códigos dos registros são fixos por pedido: repetir nunca duplica a sucata. */
 var sucataPend=[];   /* coleção "sucatatroca": as pendências de devolver a sucata ao cliente */
-function trocaNoPedido(p){return !!p&&trocaDasFormas(p.formas)>0;}
+/* 03/12: a troca vem da forma (pedido antigo) OU do item marcado "Sim" (venda nova) */
+function trocaNoPedido(p){return !!p&&(trocaDasFormas(p.formas)>0||qtdTrocaDosItens(p.itens)>0);}
 /* ===== PEDIDO SÓ COM ITENS COBERTOS PELO PLANO (19/11, v582, regra dele) =====
    Total R$ 0,00: ele passa pela Aprovação Financeira como os outros — o financeiro confirma e o
    estoque baixa —, mas NÃO é venda: fica fora de faturamento, meta, comissão, conversão e do
@@ -21021,7 +21088,13 @@ function pedidoSoCoberto(p){
   if(!(vInd>0))return false;
   return ((+p.total||0)-vInd-creditoDasFormas(p.formas))<=0.009;
 }
-function qtdSucataDoPedido(p){return Math.max(1,parseInt(p&&p.troca&&p.troca.qtd,10)||1);}
+function qtdSucataDoPedido(p){
+  var qi=qtdTrocaDosItens(p&&p.itens);
+  /* sem item "Sim": exatamente como antes (a forma pega um purificador por venda, 25/09) */
+  if(!qi)return Math.max(1,parseInt(p&&p.troca&&p.troca.qtd,10)||1);
+  /* 03/12: um por purificador informado no item "Sim", mais o da forma, se o pedido também a tiver */
+  return qi+(trocaDasFormas(p.formas)>0?1:0);
+}
 function instalacaoPendentePed(p){return !!(p&&p.instalacao&&!p.instaladoEm);}
 function quemRecebeSucata(p){return quemInstalaPedido(p)||(p&&p.vendedor)||usuarioAtual;}
 /* a sucata deste pedido que ainda está com a empresa (entrada nova ou do jeito antigo, confirmada) */
@@ -21104,8 +21177,54 @@ async function ajustarSucataDoPedido(p,motivo){
   var err="";
   if(sucataDoPedido(p)&&(!trocaNoPedido(p)||p.status==="Cancelada"))err=await devolverSucataAoCliente(p,motivo);
   else if(trocaNoPedido(p)&&!sucataDoPedido(p)&&!instalacaoPendentePed(p)&&p.status!=="Cancelada")err=await entrarSucataDoPedido(p);
+  /* 03/12: a troca continua, mas o número de purificadores mudou (item "Sim" acrescentado, tirado
+     ou com outro número) — entra ou volta só a DIFERENÇA. Salvar de novo com o mesmo número não faz nada. */
+  else if(trocaNoPedido(p)&&p.status!=="Cancelada"&&!p.teste){
+    var suc=sucataDoPedido(p);
+    if(suc&&!suc.antiga&&p.sucataTroca&&p.sucataTroca.entrouEm&&(+suc.qtd||0)!==qtdSucataDoPedido(p))
+      err=await ajustarQtdSucata(p,qtdSucataDoPedido(p),motivo);
+  }
   if(err)toast("A sucata da troca do pedido "+p.numero+" não foi ajustada no estoque: "+err+". Confira a internet e salve o pedido de novo.");
   return err;
+}
+/* acerta a quantidade da sucata já entrada para `alvo` (03/12). Os códigos levam a quantidade
+   final: repetir a mesma gravação nunca duplica. Devolver segue a regra de sempre — sai de onde a
+   sucata está e vira a pendência "Devolver sucata ao cliente" de quem responde por aquele estoque. */
+async function ajustarQtdSucata(p,alvo,motivo){
+  var pu=produtoUsadoTroca();if(!pu)return "o produto Purificador Sucata não está cadastrado";
+  var s=p.sucataTroca,atual=+s.qtd||0,dif=alvo-atual,ciclo=+s.ciclo||0;
+  if(!dif)return "";
+  var base={loja:p.loja||lojaAtual,produtoId:pu.id,pedidoId:p.id,pedidoNumero:p.numero,clienteId:p.clienteId||"",cliente:p.cliente||"",
+    sucataTroca:true,centroId:"",data:hojeISO(),por:usuarioAtual,em:new Date().toISOString()};
+  var antes=JSON.parse(JSON.stringify(s));
+  try{
+    if(dif>0){
+      var quem=s.quem||quemRecebeSucata(p);
+      var m=Object.assign({id:"suc-"+p.id+"-"+ciclo+"-q"+alvo,qtd:dif,origem:"troca",destino:s.local||locColab(quem),
+        doc:"Troca do pedido "+p.numero,obs:"Sucata da troca (mais "+dif+") · pedido "+p.numero+" · cliente "+(p.cliente||"")},base);
+      await gravaConf("movest",m);
+      movEst=movEst.filter(function(x){return x.id!==m.id;});movEst.push(m);
+      registrarEvento(p,"Mais "+dif+(dif===1?" Purificador Sucata":" Purificadores Sucata")+" da troca no estoque de "+(s.quem||quem)+" (agora "+alvo+")");
+    }else{
+      var n=-dif,lista=[s.local,LOC_EMPRESA,locLoja(lojaAtual)].filter(function(l,i,a){return l&&a.indexOf(l)===i;}),loc="";
+      for(var k=0;k<lista.length;k++)if(saldoEm(pu.id,lista[k])>=n){loc=lista[k];break;}
+      var pend={id:"sdc-"+p.id+"-"+ciclo+"-q"+alvo,loja:base.loja,tipo:"devolverCliente",status:loc?"pendente":"naoEncontrada",
+        pedidoId:p.id,pedidoNumero:p.numero,clienteId:base.clienteId,cliente:base.cliente,qtd:n,local:loc,localEntrada:s.local||"",
+        responsaveis:loc?respsSucata(loc):[],motivo:(motivo||"")+" (a troca ficou com "+alvo+")",criadoEm:agoraCarimbo(),criadoPor:usuarioAtual};
+      if(loc){
+        var md=Object.assign({id:"sucdev-"+p.id+"-"+ciclo+"-q"+alvo,qtd:n,origem:loc,destino:"cliente",doc:"Devolução da troca · pedido "+p.numero,
+          obs:"Sucata da troca volta ao cliente "+(p.cliente||"")+" · pedido "+p.numero+" · "+n+" de "+atual},base);
+        await gravaConf("movest",md);movEst=movEst.filter(function(x){return x.id!==md.id;});movEst.push(md);
+      }
+      await gravaConf("sucatatroca",pend);
+      sucataPend=sucataPend.filter(function(x){return x.id!==pend.id;});sucataPend.push(pend);
+      registrarEvento(p,loc?n+(n===1?" Purificador Sucata volta":" Purificadores Sucata voltam")+" ao cliente: saiu de "+nomeLocal(loc)+" (a troca ficou com "+alvo+")"
+        :"Sucata da troca NÃO encontrada no estoque para devolver "+n+" — o Administrador foi avisado");
+    }
+    s.qtd=alvo;
+    await gravaConf("pedidos",p);
+  }catch(e){p.sucataTroca=antes;return motivoBanco(e);}
+  return "";
 }
 /* a pendência: quem responde pelo estoque entrega a sucata ao cliente e confirma */
 function sucataParaDevolver(quem){
@@ -21935,6 +22054,7 @@ function calcular(){
   normalizarFormasVenda(formas);
   refazerDigitadosPelaForma(itens);
   redepreciarItensDigitados(itens);
+  try{normalizarTrocaItens(itens);}catch(eNt){console.warn("troca do item",eNt);}   /* 03/12 */
   /* ETAPA A: o valor comercial da venda */
   var xv=extrasVenda();
   var comp=composicaoVenda(itens,xv);
@@ -22164,6 +22284,8 @@ function calcular(){
         /* v517 (tela nova): no lugar das tabelas, só o aviso — amarelo na 70%, vermelho abaixo dela */
         (etq.semCom?"":(fx.abaixo?'<div class="it-aviso note crit" style="padding:6px 10px">Abaixo da tabela: este item precisa de autorização do Administrador.</div>'
           :(fx.n==="70%"?'<div class="it-aviso note warn" style="padding:6px 10px">Com este desconto, este item cai para a tabela 70%.</div>':"")))+
+        /* 03/12: "Esse desconto é de troca?" — só no item com desconto */
+        htmlTrocaItem(i,idx)+
         "</div></td>"+
       /* v224: quantidade editável na lista — "mesmo depois que o produto foi incluído o usuário
          consegue alterar o valor e a quantidade" (regra dele, 25/09) */
@@ -22265,6 +22387,27 @@ function calcular(){
       /* a retirada de estoque não pode pedir mais do que o item tem */
       if(it.retirada&&it.retirada.qtd>q)it.retirada.qtd=q;
       if(formas.length===1&&formas[0].tipo!==FORMA_ORC)formas[0].__auto=true;
+      calcular();
+    };
+    inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();inp.blur();}};
+  });
+  /* 03/12: a resposta "Esse desconto é de troca?" e quantos purificadores o cliente entrega */
+  Array.prototype.forEach.call(tb.querySelectorAll("[data-vtr]"),function(b){
+    b.onclick=function(){
+      var it=itens[+b.getAttribute("data-vtr")];if(!it)return;
+      var v=b.getAttribute("data-vtrv");
+      it.descTroca={resp:v,por:usuarioAtual,em:agoraCarimbo()};
+      if(v==="sim")it.descTroca.qtd=((it.qtd||1)===1)?1:0;
+      calcular();
+      if(v==="sim"&&(it.qtd||1)>1){var q=tb.querySelector('[data-vtq="'+b.getAttribute("data-vtr")+'"]');if(q)try{q.focus();}catch(e){}}
+    };
+  });
+  Array.prototype.forEach.call(tb.querySelectorAll("[data-vtq]"),function(inp){
+    inp.onchange=function(){
+      var it=itens[+inp.getAttribute("data-vtq")];if(!it||!it.descTroca)return;
+      var n=parseInt(inp.value,10)||0,max=it.qtd||1;
+      if(n<1||n>max){toast("Informe de 1 a "+max+" purificadores.");n=0;}
+      it.descTroca.qtd=n;it.descTroca.por=usuarioAtual;it.descTroca.em=agoraCarimbo();
       calcular();
     };
     inp.onkeydown=function(e){if(e.key==="Enter"){e.preventDefault();inp.blur();}};
@@ -22570,7 +22713,7 @@ function abrirRevisaoPedido(){
       '</td><td class="num" data-r="100% / 70%"><div class="t-faixas"><span class="tf-100">100% '+BRL(precoPelaForma(tabela,1,T))+
         '</span><span class="tf-min'+(fx.abaixo?" tf-ruim":"")+'">70% '+BRL(precoPelaForma(pisoMinimo(p),1,T))+
         '</span></div>'+
-      '</td><td class="num" data-r="Desconto">'+(dRS?("− "+BRL(dRS)+
+      '</td><td class="num" data-r="Desconto">'+(dRS&&itemTrocaSim(i)?'<div class="t-sub">Desconto de troca</div>':"")+(dRS?("− "+BRL(dRS)+
         (i.descontoTipo==="pct"?('<div class="t-sub">'+brMF(+i.desconto||0)+"%</div>"):"")):"—")+
       '</td><td class="num" data-r="Preço final"><b>'+BRL(+i.valor||0)+"</b>"+
       ((i.qtd||1)>1?('<div class="t-sub">total '+BRL(centavos((+i.valor||0)*(i.qtd||1)))+"</div>"):"")+
@@ -23268,6 +23411,17 @@ async function salvarPedidoAgora(){
   if(sinalLigadoVenda()&&!sinalOK&&r.dif>0.009){
     toast("O sinal precisa ser maior que zero e menor que o total da venda.");irEtapa(2);return;}
   if(r.dif!==0&&!sinalOK){toast(vendaNova()?("O pagamento não bate com o total: "+(r.dif>0?"faltam "+BRL(r.dif):"sobram "+BRL(-r.dif))+"."):"O que está repartido nas formas não fecha com o total base da venda.");irEtapa(2);return;}
+  /* 03/12: todo item com desconto responde "Esse desconto é de troca?" (e, no "Sim" com quantidade
+     maior que 1, quantos purificadores o cliente entrega) — sem isso a venda não finaliza */
+  normalizarTrocaItens(itens);
+  var faltaTr=faltaTrocaItem(itens);
+  if(faltaTr){
+    toast(faltaTr.msg);irEtapa(2);
+    try{calcular();}catch(eTc){}
+    setTimeout(function(){var w=document.querySelector('[data-vtrw="'+faltaTr.ix+'"]');
+      if(w){w.classList.add("campo-falta");try{w.scrollIntoView({behavior:"smooth",block:"center"});}catch(eS){}}},60);
+    return;
+  }
   /* v517 (tela nova): frete respondido com valor, e plano pago em purificador novo com o número de série */
   if(vendaNova()){
     if(freteVN.tem==="sim"&&(!freteVN.quem||!(+freteVN.valor>0))){toast("Frete: diga quem paga e o valor (ou marque que não tem frete).");irEtapa(2);return;}
@@ -23369,6 +23523,14 @@ async function salvarPedidoAgora(){
   /* a troca pega UM purificador por venda (regra dele, 25/09) */
   trocaResp=trocaV>0?{tem:true,viaForma:true,valor:Math.round(trocaV*100)/100,qtd:1,
     serie:"",quando:hojeISO()+" "+agoraHM(),por:usuarioAtual}:null;
+  /* 03/12: o desconto de troca no ITEM ("Sim") é o sinal da venda nova; com a forma também, os dois somam */
+  fixarValorTrocaItens(itens);
+  var qtI=qtdTrocaDosItens(itens);
+  if(qtI>0){
+    var vI=trocaDosItens(itens);
+    if(trocaResp){trocaResp.viaItem=true;trocaResp.valor=centavos(trocaResp.valor+vI);trocaResp.qtd=1+qtI;}
+    else trocaResp={tem:true,viaItem:true,valor:vI,qtd:qtI,serie:"",quando:hojeISO()+" "+agoraHM(),por:usuarioAtual};
+  }
   /* venda abaixo da tabela (regra do Wagner, 16/09): o vendedor pede a autorização com o motivo antes de finalizar */
   if(r.abaixo&&!descSolResp&&!(pedEditando&&pedEditando.descontoAutorizado&&autorizacaoContinua(pedEditando,itens))){abrirSolDesconto(recalcPedido(itens,formas,null,numMF(($("v_descGeral")||{}).value||0)||0,freteLojaVenda(),true));return;}
   var solDesc=r.abaixo?descSolResp:null;descSolResp=null;
@@ -56247,9 +56409,18 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
     quando:agoraCarimbo(),por:usuarioAtual}:null;
   p.indicacaoDesmarcadaPor=(!indVenda.usar&&indVenda.desmarcadoPor)?indVenda.desmarcadoPor:"";
   var trocaE=formas.filter(function(f){return f.tipo===FORMA_TROCA;}).reduce(function(a,f){return a+(+f.valor||0);},0);
-  if(trocaE>0&&!p.troca)p.troca={tem:true,viaForma:true,valor:Math.round(trocaE*100)/100,serie:"",
+  /* 03/12: com item "Sim", a troca soma a forma (se houver) e os purificadores dos itens */
+  var qIe=qtdTrocaDosItens(p.itens);
+  if(qIe>0){
+    var vTe=centavos(trocaE+trocaDosItens(p.itens)),qTe=qIe+(trocaE>0?1:0);
+    if(!p.troca)p.troca={tem:true,viaForma:trocaE>0,viaItem:true,valor:vTe,qtd:qTe,serie:"",quando:agoraCarimbo(),por:usuarioAtual};
+    else{p.troca.tem=true;p.troca.viaItem=true;p.troca.valor=vTe;p.troca.qtd=qTe;}
+  }
+  else if(trocaE>0&&!p.troca)p.troca={tem:true,viaForma:true,valor:Math.round(trocaE*100)/100,serie:"",
     quando:agoraCarimbo(),por:usuarioAtual};
-  else if(trocaE>0&&p.troca)p.troca.valor=Math.round(trocaE*100)/100;
+  else if(trocaE>0&&p.troca){p.troca.valor=Math.round(trocaE*100)/100;
+    /* o item "Sim" saiu e ficou só a forma: volta a ser um purificador, como era */
+    if(p.troca.viaItem){p.troca.viaItem=false;p.troca.qtd=1;}}
   else if(!trocaE)p.troca=null;
   /* a assinatura nunca se perde: sem traço novo, vale a que já estava */
   if(assNova)p.assinaturaImg=assNova;
@@ -65492,6 +65663,7 @@ function renderPedDet(){
     if(i.garantia)subI.push(esc(i.garantia));
     if(i.daInstalacao)subI.push("incluído na instalação");
     if(i.planoCobre)subI.push("coberto pelo plano "+esc(i.planoCobre.garantia));
+    if(itemTrocaSim(i))subI.push("<b>"+esc(textoTrocaItem(i))+"</b>");   /* 03/12 */
     /* de qual estoque o item sai, quando não é o de quem vendeu (23/10) */
     if(i.estoque)subI.push(seloEstoqueItem(i).replace(/^ /,""));
     /* v605: a situação da encomenda, com o botão de mandar a situação ao cliente */
@@ -65954,7 +66126,18 @@ function ligarPedDet(){
        perder a assinatura"). Ela é guardada antes e devolvida depois de qualquer alteração —
        nenhuma mudança futura nesta função consegue apagá-la sem querer. */
     var assGuardada=p.assinaturaImg||"";
+    /* 03/12: item com desconto de troca — desconto zerado apaga a resposta; o valor da troca é refeito */
+    try{noPedidoAberto(pedRasc,function(){normalizarTrocaItens(pedRasc.itens);fixarValorTrocaItens(pedRasc.itens);});}catch(eTi){console.warn("troca do item",eTi);}
     p.itens=pedRasc.itens.slice();p.formas=pedRasc.formas.slice();
+    if(qtdTrocaDosItens(p.itens)>0||(p.troca&&p.troca.viaItem)){
+      var trF=trocaDasFormas(p.formas),qIf=qtdTrocaDosItens(p.itens);
+      if(qIf>0){
+        var vTf=centavos(trF+trocaDosItens(p.itens)),qTf=qIf+(trF>0?1:0);
+        if(!p.troca)p.troca={tem:true,viaForma:trF>0,viaItem:true,valor:vTf,qtd:qTf,serie:"",quando:agoraCarimbo(),por:usuarioAtual};
+        else{p.troca.tem=true;p.troca.viaItem=true;p.troca.valor=vTf;p.troca.qtd=qTf;}
+      }else if(trF>0){p.troca.viaItem=false;p.troca.qtd=1;p.troca.valor=trF;}
+      else p.troca=null;
+    }
     p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;
     if(assGuardada){p.assinaturaImg=assGuardada;p.assinado=true;}
     /* v514: sem imagem da assinatura não há assinatura (o "assinado" antigo ia true sempre) */
@@ -66895,6 +67078,8 @@ function docPedido(p,c){
         /* v605: o item vendido antes de chegar da fábrica sai marcado no papel */
         return '<tr><td class="c">'+(i.qtd||1)+"</td><td>"+esc(i.cod||"")+"</td><td>"+docMaiusc(i.nome)+
           (ehEncomenda(i)?" <b>· SOB ENCOMENDA</b>":"")+
+          /* 03/12: o item da troca diz no papel quanto foi o desconto e quantos aparelhos vieram */
+          (itemTrocaSim(i)?'<div class="doc-troca" style="font-size:11px;margin-top:2px">'+esc(textoTrocaItem(i))+"</div>":"")+
           '</td><td class="n">'+BRL(i.valor)+'</td><td class="n">'+BRL((+i.valor||0)*(i.qtd||1))+"</td></tr>";
       }).join("")+
       '<tr class="tot"><td colspan="4" class="n">Total Produtos:</td><td class="n">'+BRL(totProd)+"</td></tr></table>")+
