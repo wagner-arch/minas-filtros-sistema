@@ -925,6 +925,9 @@ body.tn .tv-so{display:none!important}
     background:var(--accent);color:#fff;border:1px solid var(--accent);border-radius:var(--r-sm);
     transition:opacity .12s}
   .btn:hover{opacity:.88}
+  /* v650: o botão grande da Contagem do estoque — é a ação principal da tela */
+  .btn.big{font-size:16px;font-weight:600;padding:16px 26px;width:100%;max-width:460px}
+  @media (max-width:640px){.btn.big{max-width:none}}
   .btn.ghost{background:var(--card);color:var(--accent);border-color:var(--field-bd)}
   .btn.ghost:hover{background:var(--accent-2);border-color:var(--accent)}
   .btn.mut{background:none;color:var(--ink-2);border-color:var(--field-bd)}
@@ -5608,18 +5611,18 @@ img{max-width:100%}
     <!-- CONTAGEM DO ESTOQUE (18/11, v574): o rodízio semanal das caixinhas, a recontagem
          diária do almoxarifado e a separação da véspera. A contagem em si é o Inventário. -->
     <section class="screen" id="s-estContagem" hidden>
-      <div class="cab">
-        <div>
-          <h2>Contagem do estoque</h2>
-          <div class="sub">A semana das caixinhas, a recontagem de hoje no almoxarifado e a separação das instalações de amanhã. <b>Quem conta é o Inventário</b> — aqui ficam a agenda e a escolha.</div>
-        </div>
+      <div class="page-head"><h1>Contagem do estoque</h1>
+        <p>Conte o almoxarifado todo dia e a caixinha de cada um no dia dela. Quem conta é você; o sistema só guarda, compara e leva para quem decide.</p></div>
+      <div class="kpis" id="ctKpis"></div>
+      <div class="actions" style="margin:4px 0 16px">
+        <button class="btn big" type="button" id="ctContarAlmox">Contar estoque do almoxarifado</button>
       </div>
-      <div class="tabs" id="ctAbas">
-        <button class="tab" type="button" data-ct="semana" aria-pressed="true">Semana</button>
-        <button class="tab" type="button" data-ct="hoje">Hoje no almoxarifado</button>
-        <button class="tab" type="button" data-ct="vespera">Véspera</button>
+      <div class="afx-chips" id="ctAbas" role="tablist" aria-label="O que mostrar">
+        <button type="button" role="tab" data-ct="hoje" aria-pressed="true">Hoje</button>
+        <button type="button" role="tab" data-ct="semana" aria-pressed="false">Semana</button>
+        <button type="button" role="tab" data-ct="vespera" aria-pressed="false">Véspera</button>
       </div>
-      <div class="card" id="ctCorpo"></div>
+      <div id="ctCorpo"></div>
     </section>
 
     <section class="screen" id="s-estSerie" hidden>
@@ -5719,6 +5722,7 @@ img{max-width:100%}
             <button type="button" data-t="receber">Requisições a Receber</button>
             <button type="button" data-t="devolver">Devoluções</button>
             <button type="button" data-t="aut">Autorizações <span class="rail-badge" id="ecAutBadge" hidden></span></button>
+            <button type="button" data-t="contagens">Contagens <span class="rail-badge" id="ecCtBadge" hidden></span></button>
             <button type="button" data-t="hist">Histórico de movimentações</button>
           </div>
           <input id="ecBusca" placeholder="Buscar produto">
@@ -5728,7 +5732,9 @@ img{max-width:100%}
           <button class="btn ghost" type="button" id="ecContagem" hidden>Lançar contagem</button>
         </div>
         <div id="ecAvisoFerr"></div>
-        <div class="tw"><table>
+        <!-- v650: as contagens da caixinha, do início ao fim, com a confirmação do dono -->
+        <div id="ecContagens" hidden></div>
+        <div class="tw" id="ecTabela"><table>
           <thead><tr id="ecHead"></tr></thead>
           <tbody id="ecBody"></tbody>
         </table></div>
@@ -9204,6 +9210,32 @@ img{max-width:100%}
       <button class="btn" type="button" id="eqs_ok">Salvar a série</button>
       <button class="btn ghost" type="button" id="eqs_ler">Ler pela câmera</button>
       <button class="btn mut" type="button" id="eqs_fechar">Fechar</button>
+    </div>
+  </div>
+</div>
+<!-- v650: quantos produtos contar hoje no almoxarifado -->
+<div class="modal" id="ctQtdModal" hidden>
+  <div class="box">
+    <h3>Quantos produtos você quer contar hoje?</h3>
+    <div class="sub" id="ctq_ajuda"></div>
+    <div class="fld"><label for="ctq_n">Quantidade de produtos</label>
+      <input id="ctq_n" type="number" min="3" step="1" inputmode="numeric"></div>
+    <div id="ctq_alerta"></div>
+    <div class="acoes">
+      <button class="btn" type="button" id="ctq_ok">Começar a contagem</button>
+      <button class="btn mut" type="button" id="ctq_fechar">Fechar</button>
+    </div>
+  </div>
+</div>
+<!-- v650: as diferenças da contagem, com a decisão de cada produto -->
+<div class="modal" id="ctDecModal" hidden>
+  <div class="box">
+    <h3 id="ctd_titulo">Diferenças da contagem</h3>
+    <div class="sub" id="ctd_sub"></div>
+    <div id="ctd_corpo"></div>
+    <div id="ctd_alerta"></div>
+    <div class="acoes">
+      <button class="btn mut" type="button" id="ctd_fechar">Fechar</button>
     </div>
   </div>
 </div>
@@ -21077,6 +21109,15 @@ function trocaNoPedido(p){return !!p&&(trocaDasFormas(p.formas)>0||qtdTrocaDosIt
    Dashboard. Na aprovação não há forma de pagamento nem caixa para escolher.
    Pedido sem item nenhum não conta como coberto, e pedido MISTO (coberto + pago) é venda normal:
    só a parte paga conta, como sempre. */
+/* ===== v650 (03/12, regra dele): A COBRANÇA DA DIFERENÇA DA CONTAGEM NÃO É VENDA =====
+   O pedido que nasce do "Pagar diferença" é uma venda de verdade para o estoque e para o
+   financeiro — ele baixa a peça e vai para a aprovação —, mas NÃO é venda para a casa: fica
+   fora de faturamento, comissão, meta, conversão e Dashboard, como o pedido só coberto pelo
+   plano (v582). A marca é `descontoFolha`, gravada no pedido; nenhum pedido antigo a tem,
+   então a conta de tudo o que já existe continua EXATAMENTE a mesma. */
+function pedidoDescontoFolha(p){return !!(p&&p.descontoFolha);}
+function pedidoNaoEhVenda(p){return pedidoSoCoberto(p)||pedidoDescontoFolha(p);}
+window.__pedidoNaoEhVendaMF=function(p){return pedidoNaoEhVenda(p);};
 function pedidoSoCoberto(p){
   var its=(p&&p.itens)||[];
   if(!its.length)return false;
@@ -23960,6 +24001,9 @@ function clientesDoPrestador(id){
   return m;
 }
 function clientePermitido(c){
+  /* v650: o cadastro interno do colaborador não aparece na lista de clientes de quem vende —
+     só a gestão o enxerga, para conferir e para criar quando faltar */
+  if(ehClienteInterno(c)&&!ehGestor())return false;
   var eu=prestadorLogado();
   if(!eu||!c)return true;
   if(!eu.__cli||eu.__cliN!==pedidos.length){eu.__cli=clientesDoPrestador(eu.id);eu.__cliN=pedidos.length;}
@@ -33950,6 +33994,17 @@ function desenharColabsInv(){
   $("iv_colTodos").onclick=function(){[].forEach.call(w.querySelectorAll("[data-ivcol]:not(:disabled)"),function(c){c.checked=true;});};
 }
 function opcoesProdutosInv(inv){
+  /* v650: na contagem cega da caixinha, a LISTA de escolha também não pode entregar o que o
+     sistema acha que tem — ela passa a ser o catálogo ativo inteiro, como em qualquer busca de
+     produto. Quem conta procura o que encontrou; a tela não sugere nada. */
+  if(ehContagemNova(inv)&&inv.contagem.semLista&&inv.status!=="recontagem"){
+    var cat=produtos.filter(function(p){
+      if(ehProdSistemaInv(p))return false;
+      return (p.status||"ativo")==="ativo"||!!(inv.itens||{})[p.id];})
+      .sort(function(a,b2){return ordAZ(a.nome||"",b2.nome||"");});
+    return '<option value="">— escolha —</option>'+cat.map(function(p){
+      return '<option value="'+esc(p.id)+'" data-cod="'+esc(p.cod||"")+'">'+esc(p.nome||"")+"</option>";}).join("");
+  }
   var ps=produtosDoInv(inv).slice();
   /* estoque inteiro: o produto encontrado na prateleira que não estava na lista também entra */
   if(!Array.isArray(inv.pids)){var tem={};ps.forEach(function(p){tem[p.id]=1;});
@@ -33971,8 +34026,16 @@ function desenharContagemInv(inv,bt){
     var naoContados=faltamContarInv(inv);
     $("iv_instr").innerHTML="<b>Contagem cega.</b> Leia o código de barras ou digite o código ou o nome, e escreva <b>quantas unidades você contou</b>. "+
       "O mesmo produto em dois lugares: registre cada lugar, o sistema soma. Pode parar e continuar depois — fica tudo salvo."+naoConteInvHtml(inv.local);
+    /* v650: CONTAGEM CEGA DE VERDADE — na caixinha e no Estoque da Loja a tela não mostra o que
+       o sistema acha que tem. Quem conta acrescenta o que encontra; o que não for acrescentado
+       conta como zero no "Concluir". Por isso a lista dos "ainda não contados" não aparece. */
+    var cega=ehContagemNova(inv)&&inv.contagem.semLista;
+    if(cega)$("iv_instr").innerHTML="<b>Contagem cega.</b> Conte tudo o que estiver neste estoque e "+
+      "acrescente aqui, um por um: leia o código de barras ou digite o código ou o nome, e a "+
+      "quantidade. <b>A tela não mostra o que o sistema acha que tem</b> — é você quem diz o que "+
+      "encontrou. O que você não acrescentar conta como zero.";
     var h='<p class="sect-t" style="margin-top:14px">Contados ('+its.filter(function(it){return (it.c1||[]).length;}).length+")</p>"+listaEntradasInv(inv,"c1");
-    if(naoContados.length)h+='<details class="iv-falta" id="iv_faltaBox"'+(ivFaltaId===inv.id?' open style="border:2px solid var(--crit);padding:8px;border-radius:8px"':"")+
+    if(naoContados.length&&!cega)h+='<details class="iv-falta" id="iv_faltaBox"'+(ivFaltaId===inv.id?' open style="border:2px solid var(--crit);padding:8px;border-radius:8px"':"")+
       '><summary>Ainda não contados: '+naoContados.length+" produto(s)"+(Array.isArray(inv.pids)?" da lista":" que o sistema diz ter neste estoque")+"</summary>"+
       '<div class="t-sub">'+naoContados.slice(0,400).map(function(p){return '<span class="iv-falta-p" style="color:var(--crit)">'+esc(p.nome)+(p.cod?" ("+esc(p.cod)+")":"")+"</span>";}).join(" · ")+
       '</div><div class="help">Digite a quantidade de todos (se não encontrou, digite 0). A contagem só encerra com todos contados.</div></details>';
@@ -33980,7 +34043,7 @@ function desenharContagemInv(inv,bt){
     if(!Array.isArray(inv.pids))h='<div class="actions" style="margin-top:10px"><button class="btn ghost sm" type="button" id="iv_addEnc">Adicionar produto encontrado</button></div>'+
       '<div id="iv_encBox" hidden><div class="fld"><label for="iv_encBusca">Produto encontrado (nome ou código)</label><input id="iv_encBusca" type="search" autocomplete="off" placeholder="Digite o nome ou o código"></div><div id="iv_encRes"></div></div>'+h;
     $("iv_lista").innerHTML=h;
-    bt("iv_encerrar1","Encerrar a 1ª contagem");
+    bt("iv_encerrar1",ehContagemNova(inv)?"Concluir contagem de estoque":"Encerrar a 1ª contagem");
     $("iv_encerrar1").onclick=encerrarContagemInv;
     if($("iv_addEnc")){
       $("iv_addEnc").onclick=function(){$("iv_encBox").hidden=!$("iv_encBox").hidden;if(!$("iv_encBox").hidden)try{$("iv_encBusca").focus();}catch(e){}};
@@ -34169,6 +34232,24 @@ async function encerrarContagemInv(){
   var inv=invAtual;if(!inv)return;
   if(!podeContarInv()){$("iv_alerta").innerHTML='<div class="note crit">Quem conta é o Almoxarifado ou o Administrador.</div>';return;}
   if(IVS.alvo&&!(await ivsSalvarSeSujo()))return;
+  /* v650 (regra dele): NA CONTAGEM CEGA DA CAIXINHA a tela não mostra o que o sistema acha que
+     tem — quem conta acrescenta o que encontra. Então o que ele NÃO acrescentou conta como ZERO
+     encontrado, e é daí que sai o "faltou". Isto vale só para a contagem do fluxo novo marcada
+     como cega; o inventário de sempre continua exigindo todos contados (05/11). */
+  if(ehContagemNova(inv)&&inv.contagem.semLista&&inv.status==="contagem"){
+    var zerar=faltamContarInv(inv);
+    if(zerar.length){
+      if(!confirm("Concluir a contagem? Os "+zerar.length+" produto(s) que você não acrescentou "+
+        "contam como ZERO encontrado — é assim que a falta aparece."))return;
+      var bz=baseInv(inv.local);
+      zerar.forEach(function(p){
+        var itz=itemInv(inv,p.id);
+        itz.c1=(itz.c1||[]).concat([Object.assign(entSisInv(bz,p.id,inv.local),
+          {qtd:0,por:usuarioAtual,em:new Date().toISOString(),quando:quandoInv(),
+           obs:"não encontrado na contagem cega"})]);
+      });
+    }
+  }
   /* 05/11 (regra dele): produto sem contagem nunca vira zero sozinho — só encerra com todos contados */
   var naoC=faltamContarInv(inv);
   if(naoC.length){
@@ -34195,10 +34276,20 @@ async function encerrarContagemInv(){
       avisarRecusaBanco("iv_alerta",eS,"O inventário continua na contagem.");desenharInv();return;}
     if(regS.n)inv.seriesRegistradas=regS.n;
   }
+  /* v650: a contagem da caixinha e do Estoque da Loja NUNCA fecha sozinha — mesmo batendo tudo,
+     o dono do estoque confirma antes. A do almoxarifado, batendo, fecha como sempre. */
   if(div){inv.status="aprovacao";}
+  else if(contagemPedeConfirmacao(inv)){inv.status="aprovacao";inv.semDiferenca=true;}
   else{inv.status="fechado";inv.fechadoEm=quandoInv();inv.semDiferenca=true;}
   inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,texto:"Contagem encerrada · "+div+" diferença(s)"+(div?" · aguardando o Administrador":"")}]);
   if(!(await salvarInv(inv,antes))){if(regS)await desfazerSeriesInv(regS.feitos);return;}
+  if(ehContagemNova(inv)){
+    toast(div
+      ? (div+" produto(s) com diferença. Decida o que fazer com cada um na tela Contagem do estoque.")
+      : (contagemPedeConfirmacao(inv)
+          ? ("O estoque bateu. Agora é só "+(donoDaContagem(inv)||"o dono do estoque")+" confirmar.")
+          : "O estoque bateu: contagem fechada, sem ajuste."));
+  }else
   toast(div?div+" produto(s) com diferença. O inventário foi para a aprovação do Administrador.":"Nenhuma diferença: o estoque bateu e o inventário foi fechado.");
   desenharInv();
 }
@@ -34273,6 +34364,14 @@ function aprovarInv(){return travaSalvar("aprovarInv",aprovarInv__corpo,this,arg
 async function aprovarInv__corpo(){
   var inv=invAtual;if(!inv)return;
   if(!podeAprovarInv()){$("iv_alerta").innerHTML='<div class="note crit">Só o Administrador aprova o inventário.</div>';return;}
+  /* v650: a contagem do fluxo novo tem caminho próprio — decisão do almoxarife, decisão dos
+     administradores e confirmação do dono do estoque. Ela NÃO se aprova por aqui. */
+  if(ehContagemNova(inv)){
+    $("iv_alerta").innerHTML='<div class="note warn"><b>Esta é uma contagem de estoque.</b> '+
+      "Ela é resolvida na tela <b>Contagem do estoque</b>, produto por produto: lá o almoxarifado "+
+      "decide, os administradores aceitam ou recusam e o dono do estoque confirma.</div>";
+    return;
+  }
   if(inv.status!=="aprovacao")return;
   /* 04/11: a aprovação do inventário nº 2 foi gravada duas vezes por um toque a mais durante a
      gravação. Inventário que já tem ajuste lançado não se aprova de novo, nem forçando a tela. */
@@ -37138,6 +37237,21 @@ function renderEstColab(){
         (ut.saldo?'<div class="l" style="margin-top:4px">'+(ut.atrasado?"devolver hoje · desde "+dataCurta(ut.desde):"devolver amanhã")+"</div>":"")+"</div>";}());
 
   var h=$("ecHead"),b=$("ecBody");b.innerHTML="";
+  /* v650: a aba Contagens não é tabela — são cartões, um por contagem daquele estoque */
+  try{
+    var wCt=$("ecContagens"),tCt=$("ecTabela");
+    if(wCt&&tCt){
+      var naCt=(ecAba==="contagens");
+      wCt.hidden=!naCt;tCt.hidden=naCt;
+      if(naCt){renderContagensDoColab(wCt,quem,ehLoja?loc:"");return;}
+    }
+    var bdg=$("ecCtBadge");
+    if(bdg){
+      var esperam=contagensDoColaborador(usuarioAtual).filter(function(v){
+        return situacaoContagem(v)==="confirmar";}).length;
+      bdg.hidden=!esperam;bdg.textContent=String(esperam);
+    }
+  }catch(eCt){}
   if(ecAba==="meu"){
     /* v617: a visão do colaborador é só Produto e Quantidade (mais o botão de devolver) */
     h.innerHTML=leve
@@ -53194,7 +53308,7 @@ function realizadoMetas(quem,de,ate){
   /* 09/11 (regra dele): a meta conta a venda APROVADA, pela data em que o cliente pagou — a mesma da comissão */
   var vds=pedidos.filter(function(p){
     var dc=dataContaVenda(p);
-    return !ehTeste(p)&&!pedidoSoCoberto(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
+    return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
       (!quem||p.vendedor===quem||p.prospector===quem||p.instalador===quem);});
   var lAniv=listaMetaAniv(),lPos=metaTipos.posvenda||[];
   return {
@@ -53874,7 +53988,7 @@ function indicesDash(){
   var pc={},ac={};
   pedidos.forEach(function(p){
     if(!p.clienteId||p.loja!==lojaAtual||p.status==="Cancelada"||p.cancelada||ehTeste(p))return;
-    if(pedidoSoCoberto(p))return;   /* v582: pedido só coberto não é venda */
+    if(pedidoNaoEhVenda(p))return;   /* v582: pedido só coberto não é venda · v650: nem o desconto em folha */
     (pc[p.clienteId]=pc[p.clienteId]||[]).push(p);});
   atendimentos.forEach(function(a){
     if(!a.clienteId||a.loja!==lojaAtual||a.natureza!=="atendimento"||ehTeste(a)||!atendimentoConta(a))return;
@@ -53938,7 +54052,7 @@ function dadosDash(quem){
       passaSituacao(a,"realizadas")&&noPeriodo(dataFimAtiv(a),j);});
   /* v540: venda é da VENDEDORA, pela data do pedido */
   var vds=pedidos.filter(function(p){
-    return !ehTeste(p)&&!pedidoSoCoberto(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&p.status!=="Cancelada"&&!p.cancelada&&
+    return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&p.status!=="Cancelada"&&!p.cancelada&&
       (!quem||p.vendedor===quem);});
   var inst=pedidos.filter(function(p){
     if(ehTeste(p)||p.loja!==lojaAtual||p.status==="Cancelada"||p.cancelada)return false;
@@ -54327,7 +54441,7 @@ function cvVoltou(a){
 function cvEhVenda(p){
   if(!p||ehTeste(p)||p.loja!==lojaAtual)return false;
   if(p.status==="Cancelada"||p.cancelada)return false;
-  if(pedidoSoCoberto(p))return false;
+  if(pedidoNaoEhVenda(p))return false;
   return pedidoAprovado(p)||(p.aprovado===undefined&&!!p.encerrada);
 }
 /* UMA VENDA CONTA UMA VEZ SÓ: ela vai para o ÚLTIMO contato do cliente antes dela, dentro dos
@@ -57709,6 +57823,9 @@ function compComissao(p){var d=dataContaVenda(p);return d?comp(d):"";}
    naquele mês (cancelAjustado) e o desconto entra como acerto no mês aberto — como já era na edição */
 function vendaContaNoMes(p){
   if(!p||ehTeste(p))return false;
+  /* v650: a cobrança da diferença da contagem não entra em faturamento nem em comissão.
+     Só ela — o pedido só coberto continua contando aqui exatamente como contava. */
+  if(pedidoDescontoFolha(p))return false;
   var canc=p.status==="Cancelada"||!!p.cancelada;
   if(canc)return !!p.cancelAjustado;
   return pedidoAprovado(p)||(p.aprovado===undefined&&!!p.encerrada);
@@ -57967,6 +58084,23 @@ var COD_CLI_TESTE="TESTE-TREINAMENTO";
 var NOME_CLI_TESTE="CLIENTE DE TESTE (TREINAMENTO)";
 var STATUS_TESTE="Teste — não contabilizada";
 function ehClienteTeste(c){return !!(c&&c.teste);}
+/* ===== v650 (03/12, regra dele): O CADASTRO INTERNO DO COLABORADOR =====
+   A cobrança da diferença da contagem vira uma venda para o próprio colaborador, e venda
+   precisa de cliente. Não existia nenhuma ligação entre colaborador e cliente, então nasceu
+   esta: um cadastro por colaborador, com a marca `interno` e o nome dele em `colaborador`.
+   É cadastro INTERNO — não entra em funil, aniversariantes, manutenção periódica nem na
+   lista de clientes de quem vende. NÃO é cliente de teste: `teste` anularia a venda e ela
+   não baixaria o estoque, que é justamente o que esta cobrança precisa fazer.
+   O código NUNCA cria este cadastro sozinho: quem cria é o Administrador, pelo botão. */
+function ehClienteInterno(c){return !!(c&&c.interno);}
+function clienteDoColaborador(nome){
+  nome=String(nome||"").trim();
+  if(!nome)return null;
+  return (clientes||[]).filter(function(c){
+    return c&&c.loja===lojaAtual&&ehClienteInterno(c)&&
+      String(c.colaborador||"").trim().toLowerCase()===nome.toLowerCase();})[0]||null;
+}
+window.__clienteDoColabMF=function(n){return clienteDoColaborador(n);};
 /* a marca GRAVADA dentro do registro (é ela que o pedido e a OS copiam ao nascer) */
 function temMarcaTeste(r){return !!(r&&r.teste);}
 /* registro de treinamento: a marca gravada nele OU o cadastro do cliente estar marcado.
@@ -58870,7 +59004,9 @@ function montarPreManut(modoMes,jmes,tetoAtr,limiteAtr,perDatas){
   var C={};
   /* aparelho de outra marca, criado por uma OS, só entra nesta lista depois que alguém clicar em
      "Acompanhar este aparelho" na ficha dele (decisão dele, 05/10) */
-  var base=equipamentos.filter(function(e){return e.loja===lojaAtual&&aparelhoAcompanhado(e)&&!aparelhoForaDaManut(e);});
+  /* v650: aparelho do cadastro interno de um colaborador não entra na manutenção periódica */
+  var base=equipamentos.filter(function(e){return e.loja===lojaAtual&&aparelhoAcompanhado(e)&&
+    !aparelhoForaDaManut(e)&&!ehClienteInterno(cliPorId(e.clienteId));});
   /* as visitas de cada aparelho, de uma vez (antes: um filtro sobre todos os atendimentos POR aparelho) */
   IDX_VISITAS={};
   atendimentos.forEach(function(a){if(a.equipId)(IDX_VISITAS[a.equipId]||(IDX_VISITAS[a.equipId]=[])).push(a);});
@@ -68253,6 +68389,7 @@ async function atualizarFunilClienteAgora(cid,motivo,quem){
   if(!cid)return null;
   var c=cliPorId(cid);if(!c)return null;
   if(ehClienteTeste(c))return null;   /* cliente de treinamento não entra no funil (v376) */
+  if(ehClienteInterno(c))return null; /* v650: o cadastro interno do colaborador também não */
   var n=negocioAberto(cid),mudou=false;
   if(!n){
     var ult=ultimoNegocio(cid);
@@ -75098,28 +75235,55 @@ function estoquesParaContagem(){
     if(String(m.destino||"").indexOf("colab:")===0)saldoCaixinha[m.destino+"|"+m.produtoId]=(saldoCaixinha[m.destino+"|"+m.produtoId]||0)+q;
     if(String(m.origem||"").indexOf("colab:")===0)saldoCaixinha[m.origem+"|"+m.produtoId]=(saldoCaixinha[m.origem+"|"+m.produtoId]||0)-q;
   });
-  var comSaldo={};
+  /* v650 (regra dele): entra no rodízio quem TEM PRODUTO — saldo maior que zero. Caixinha
+     zerada não entra, mesmo marcada na ficha: não há o que contar nela. */
+  var comSaldo={},tamanho={};
   Object.keys(saldoCaixinha).forEach(function(k){
-    if(saldoCaixinha[k]!==0)comSaldo[k.split("|")[0]]=1;});
+    var q=saldoCaixinha[k];if(!(q>0))return;
+    var loc=k.split("|")[0];
+    comSaldo[loc]=1;tamanho[loc]=(tamanho[loc]||0)+q;
+  });
   (USUARIOS||[]).forEach(function(u){
     if(!u||u.ativo===false)return;
     if(u.loja&&u.loja!==lojaAtual&&u.ambas!==true)return;
     var l=locColab(u.nome);
-    /* quem tem a caixinha marcada na ficha entra mesmo com saldo zero */
-    var marcado=!!(u.estoques&&u.estoques.indexOf(l)>=0);
-    if(comSaldo[l]||marcado)out.push(l);
+    if(comSaldo[l])out.push(l);
   });
+  TAM_ESTOQUE_CONTAGEM=tamanho;
   return out.filter(function(l,i,a){return a.indexOf(l)===i;});
+}
+/* o tamanho de cada caixinha, para os maiores ficarem sozinhos no dia deles */
+var TAM_ESTOQUE_CONTAGEM={};
+function tamanhoEstoqueContagem(loc){
+  if(ehLocalLoja(loc)){
+    var t=0;
+    (movEst||[]).forEach(function(m){
+      if(m.loja!==lojaAtual)return;
+      if(m.destino===loc)t+=(+m.qtd||0);
+      if(m.origem===loc)t-=(+m.qtd||0);
+    });
+    return Math.max(0,t);
+  }
+  return +TAM_ESTOQUE_CONTAGEM[loc]||0;
 }
 /* o rodízio nasce sozinho na primeira vez: um estoque por dia útil, na ordem do nome */
 function rodizioContagem(){
   var c=cfgContagem(),r=c.rodizio||{},tem=Object.keys(r).some(function(k){return !!r[k];});
   if(tem)return r;
+  /* v650 (regra dele): UM ESTOQUE POR DIA ÚTIL. Havendo mais estoques que dias, os MENORES
+     dividem o mesmo dia e as caixinhas maiores ficam sozinhas no dia delas. */
   var ests=estoquesParaContagem(),novo={};
-  for(var i=0;i<ests.length;i++){
-    var dia=(i%5)+1;                       /* 1 = segunda … 5 = sexta */
+  var ord=ests.slice().sort(function(a,b){
+    var ta=tamanhoEstoqueContagem(a),tb=tamanhoEstoqueContagem(b);
+    if(ta!==tb)return tb-ta;                         /* maior primeiro */
+    return ordAZ(nomeEstoqueInv(a),nomeEstoqueInv(b));
+  });
+  for(var i=0;i<ord.length&&i<5;i++)novo[i+1]=[ord[i]];
+  /* o que sobrou são os menores: eles se juntam aos últimos dias, do fim para o começo */
+  for(var j=5;j<ord.length;j++){
+    var dia=5-((j-5)%5);
     if(!novo[dia])novo[dia]=[];
-    novo[dia].push(ests[i]);
+    novo[dia].push(ord[j]);
   }
   Object.keys(novo).forEach(function(d){novo[d]=novo[d].join("|");});
   return novo;
@@ -75373,8 +75537,441 @@ function ligarInvNaContagem(inv){
     if(mudou)gravarCfgContagem(null);
   }catch(e){console.warn("ligar o inventário à contagem",e);}
 }
+/* ===== v650 (03/12, demanda dele): A CONTAGEM COM DECISÃO, COBRANÇA E CONFIRMAÇÃO =========
+   A contagem continua sendo o INVENTÁRIO de sempre. O que nasce aqui é o caminho depois dela:
+   · o almoxarife decide produto a produto o que fazer com a diferença (Ajustar, Editar ou,
+     quando FALTOU na caixinha, Pagar);
+   · os administradores aceitam, recusam ou decidem a cobrança;
+   · o dono da caixinha (ou o responsável da loja) CONFIRMA — e só então os ajustes são
+     lançados e a cobrança vira venda.
+   Tudo mora DENTRO do documento do inventário, em campos novos: nenhuma coleção nova.
+   Contagem antiga, sem esses campos, continua funcionando como antes. */
+var FORMA_DESC_FOLHA="Desconto no salário";
+function formaDescontoFolha(){
+  return (formasPgto||[]).filter(function(f){
+    return f&&String(f.nome||"").trim()===FORMA_DESC_FOLHA;})[0]||null;
+}
+/* O PREÇO DA COBRANÇA (regra dele, 03/12): é o PREÇO MÍNIMO — o piso da faixa de 70%, o mesmo
+   que a função `faixa` usa como mínimo. Sem mínimo cadastrado, a Tabela 100% mínima. Sem preço
+   nenhum, não há cobrança: a tela manda ajustar. */
+function valorCobrancaProduto(p){
+  if(!p)return 0;
+  var v=+pisoMinimo(p)||0;
+  if(v>0)return v;
+  v=+pisoCem(p)||0;
+  return v>0?v:0;
+}
+function ehContagemNova(inv){return !!(inv&&inv.contagem&&inv.contagem.tipo);}
+function tipoContagem(inv){return (inv&&inv.contagem&&inv.contagem.tipo)||"";}
+function contagemPedeConfirmacao(inv){var t=tipoContagem(inv);return t==="caixinha"||t==="loja";}
+/* de quem é a caixinha contada — é ele que confirma e é dele que se cobra */
+function donoDaContagem(inv){
+  if(!inv)return "";
+  if(tipoContagem(inv)==="caixinha")
+    return String(inv.local||"").indexOf("colab:")===0?String(inv.local).slice(6):"";
+  if(tipoContagem(inv)==="loja"){
+    try{return (responsaveisDoEstoque(inv.local)||[])[0]||"";}catch(e){return "";}
+  }
+  return "";
+}
+function decisoesInv(inv){if(!inv.decisoes)inv.decisoes={};return inv.decisoes;}
+function decisaoDe(inv,pid){return (inv&&inv.decisoes&&inv.decisoes[pid])||null;}
+function difsDaContagem(inv){
+  return Object.keys((inv&&inv.itens)||{}).map(function(k){return inv.itens[k];})
+    .filter(function(it){return difInv(it)!==0;})
+    .sort(function(a,b){return ordAZ(a.nome||"",b.nome||"");});
+}
+function faltamDecidirContagem(inv){
+  return difsDaContagem(inv).filter(function(it){return !decisaoDe(inv,it.pid);});
+}
+function esperandoAdmContagem(inv){
+  return difsDaContagem(inv).filter(function(it){
+    var d=decisaoDe(inv,it.pid);
+    return !!d&&(d.acao==="ajustar"||d.acao==="pagar")&&!(d.adm&&d.adm.acao);});
+}
+/* os produtos que o ajuste de estoque vai corrigir: os aceitos pelo administrador e os que a
+   empresa resolveu arcar. O que foi COBRADO não entra — a peça sai pela venda, e descontar
+   nos dois lugares tiraria duas vezes do estoque. */
+function pidsParaAjuste(inv){
+  return difsDaContagem(inv).filter(function(it){
+    var d=decisaoDe(inv,it.pid);
+    if(!d)return false;
+    if(d.acao==="ajustar")return !!(d.adm&&d.adm.acao==="aceitar");
+    if(d.acao==="pagar")return !!(d.adm&&d.adm.acao==="empresa");
+    return false;
+  }).map(function(it){return it.pid;});
+}
+function pidsParaCobranca(inv){
+  return difsDaContagem(inv).filter(function(it){
+    var d=decisaoDe(inv,it.pid);
+    return !!d&&d.acao==="pagar"&&!!d.adm&&(d.adm.acao==="seguir"||d.adm.acao==="reajustar");
+  }).map(function(it){return it.pid;});
+}
+function valorCobrancaContagem(inv){
+  return pidsParaCobranca(inv).reduce(function(s,pid){
+    var d=decisaoDe(inv,pid)||{};
+    var un=(d.adm&&d.adm.acao==="reajustar")?(+d.adm.valor||0):(+d.valor||0);
+    return s+un*Math.max(1,+d.qtd||1);
+  },0);
+}
+/* em que pé está a contagem — um texto só, que a tela do almoxarife e o quadro do vendedor usam */
+function situacaoContagem(inv){
+  if(!inv)return "";
+  if(inv.status==="contagem"||inv.status==="recontagem")return "contando";
+  if(inv.status==="cancelado")return "cancelada";
+  if(inv.status==="fechado")return "concluida";
+  if(faltamDecidirContagem(inv).length)return "decidir";
+  if(esperandoAdmContagem(inv).length)return "adm";
+  if(contagemPedeConfirmacao(inv)){
+    var c=inv.confirmacao||{};
+    if(c.status==="recusou")return "reagendada";
+    if(c.status!=="ok")return "confirmar";
+  }
+  return "lancar";
+}
+var SIT_CONTAGEM={contando:["Contando","p-acc"],decidir:["Esperando você decidir","p-warn"],
+  adm:["Esperando os administradores","p-warn"],confirmar:["Esperando a confirmação","p-warn"],
+  reagendada:["Reagendada","p-mut"],lancar:["Pronta para fechar","p-acc"],
+  concluida:["Concluída","p-ok"],cancelada:["Cancelada","p-mut"]};
+function textoSituacaoContagem(inv){
+  var s=situacaoContagem(inv),t=SIT_CONTAGEM[s]||["",""];
+  if(s==="confirmar"){
+    var q=donoDaContagem(inv);
+    return [q?("Esperando a confirmação de "+q):"Esperando a confirmação",t[1]];
+  }
+  return t;
+}
+function contagensDaLoja(){
+  return (inventarios||[]).filter(function(v){return v.loja===lojaAtual&&ehContagemNova(v);});
+}
+function contagensAbertas(){
+  return contagensDaLoja().filter(function(v){
+    return v.status!=="fechado"&&v.status!=="cancelado";})
+    .sort(function(a,b){return (+b.numero||0)-(+a.numero||0);});
+}
+function contagensDoColaborador(nome){
+  nome=String(nome||usuarioAtual);
+  return contagensDaLoja().filter(function(v){return donoDaContagem(v)===nome;})
+    .sort(function(a,b){return (+b.numero||0)-(+a.numero||0);});
+}
+window.__contagensMF={abertas:function(){return contagensAbertas();},
+  minhas:function(n){return contagensDoColaborador(n);},
+  situacao:function(v){return situacaoContagem(v);},
+  valor:function(v){return valorCobrancaContagem(v);}};
+/* a trava não é esconder botão: quem grava relê a contagem do banco e confere de novo quem é
+   a pessoa e em que situação ela está */
+async function lerContagemNoBanco(id){
+  if(window.MODO_DEMO_MF&&window.__invBancoMF)return window.__invBancoMF[id]||null;
+  if(!db||!modoBanco())return null;
+  try{
+    var sn=await col("inventarios").doc(id).get();
+    return (sn&&sn.exists&&sn.data())||null;
+  }catch(e){return null;}
+}
+async function contagemAindaEm(inv,situacoes){
+  var d=await lerContagemNoBanco(inv.id);
+  if(d){
+    /* o que está no banco manda: outra pessoa pode ter decidido antes */
+    inv.status=d.status;inv.decisoes=d.decisoes||inv.decisoes;
+    inv.confirmacao=d.confirmacao||inv.confirmacao;
+    inv.pedidoCobranca=d.pedidoCobranca||inv.pedidoCobranca;
+  }
+  return situacoes.indexOf(situacaoContagem(inv))>=0;
+}
+/* ---------- o almoxarife decide produto a produto ---------- */
+async function decidirContagem(invId,pid,acao,motivo){
+  var inv=(inventarios||[]).filter(function(v){return v.id===invId;})[0];
+  if(!inv)return {erro:"Esta contagem não está mais na lista."};
+  if(!podeContagemEstoque())return {erro:"Quem decide é o almoxarifado, o Gerente ou o Administrador."};
+  if(!(await contagemAindaEm(inv,["decidir","adm","confirmar","lancar"])))
+    return {erro:"Esta contagem mudou de situação — abra de novo para ver como ela está."};
+  var it=(inv.itens||{})[pid];
+  if(!it)return {erro:"Este produto não está nesta contagem."};
+  var dif=difInv(it),prod=prodPorId(pid)||{};
+  if(acao==="pagar"){
+    if(!contagemPedeConfirmacao(inv))return {erro:"A cobrança só existe na contagem da caixinha e do Estoque da Loja."};
+    if(dif>=0)return {erro:"Só o que FALTOU pode ser cobrado."};
+    if(!formaDescontoFolha())
+      return {erro:"Forma de pagamento "+FORMA_DESC_FOLHA+" não cadastrada — fale com o administrador."};
+    if(!(valorCobrancaProduto(prod)>0))
+      return {erro:"Produto sem preço — use Ajustar."};
+    if(!clienteDoColaborador(donoDaContagem(inv)))
+      return {erro:"Este colaborador ainda não tem cadastro de cliente."};
+  }
+  var antes=copiaInv(inv);
+  var d=decisoesInv(inv);
+  var un=(acao==="pagar")?valorCobrancaProduto(prod):0;
+  d[pid]={acao:acao,qtd:Math.abs(dif),valor:un,por:usuarioAtual,em:new Date().toISOString(),
+    motivo:String(motivo||""),historico:((d[pid]||{}).historico||[])};
+  d[pid].historico=d[pid].historico.concat([{quando:new Date().toISOString(),por:usuarioAtual,
+    texto:"Decidido: "+({ajustar:"Ajustar",editar:"Editar",pagar:"Pagar diferença"}[acao]||acao)+
+      (acao==="pagar"?(" · "+BRL(un)+" × "+Math.abs(dif)):"")+(motivo?(" · "+motivo):"")}]);
+  inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,
+    texto:(prod.nome||pid)+": "+({ajustar:"ajustar",editar:"editar",pagar:"cobrar"}[acao]||acao)}]);
+  if(acao==="editar"){
+    /* volta para a contagem só daquele produto, e a contagem fica marcada */
+    inv.editadaDepois=true;
+    inv.status="contagem";
+    delete d[pid];
+    inv.historico=inv.historico.concat([{quando:quandoInv(),por:usuarioAtual,
+      texto:"Editada depois de ver a diferença · "+(prod.nome||pid)}]);
+  }
+  if(!(await salvarInv(inv,antes)))return {erro:"Não foi gravado. Confira a internet e tente de novo."};
+  return {ok:true,inv:inv};
+}
+/* ---------- os administradores ---------- */
+async function decidirAdmContagem(invId,pid,acao,valor,motivo){
+  var inv=(inventarios||[]).filter(function(v){return v.id===invId;})[0];
+  if(!inv)return {erro:"Esta contagem não está mais na lista."};
+  if(!ehAdministrador())return {erro:"Só o Administrador decide isto."};
+  if(!(await contagemAindaEm(inv,["adm","decidir"])))
+    return {erro:"Esta contagem mudou de situação — abra de novo para ver como ela está."};
+  var d=decisaoDe(inv,pid);
+  if(!d)return {erro:"Este produto não está esperando decisão."};
+  if((acao==="recusar"||acao==="negar"||acao==="reajustar")&&!String(motivo||"").trim())
+    return {erro:"Escreva o motivo."};
+  if(acao==="reajustar"&&!(+valor>0))return {erro:"Informe o novo valor."};
+  var antes=copiaInv(inv);
+  d.adm={acao:acao,valor:(+valor||0),por:usuarioAtual,em:new Date().toISOString(),
+    motivo:String(motivo||"")};
+  var nomes={aceitar:"Aceitou o ajuste",recusar:"Recusou o ajuste",seguir:"Seguir com a cobrança",
+    empresa:"A empresa arca com o prejuízo",reajustar:"Reajustou o valor",negar:"Negou a cobrança"};
+  d.historico=(d.historico||[]).concat([{quando:new Date().toISOString(),por:usuarioAtual,
+    texto:(nomes[acao]||acao)+(acao==="reajustar"?(" para "+BRL(+valor||0)):"")+
+      (motivo?(" · "+motivo):"")}]);
+  inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,
+    texto:((prodPorId(pid)||{}).nome||pid)+": "+(nomes[acao]||acao)}]);
+  /* recusado ou negado, o produto volta para o almoxarife decidir de novo */
+  if(acao==="recusar"||acao==="negar"){
+    d.adm.devolvido=true;
+    delete inv.decisoes[pid];
+    inv.recusas=(inv.recusas||[]).concat([{pid:pid,acao:acao,por:usuarioAtual,
+      em:new Date().toISOString(),motivo:String(motivo||"")}]);
+  }
+  if(!(await salvarInv(inv,antes)))return {erro:"Não foi gravado. Confira a internet e tente de novo."};
+  return {ok:true,inv:inv};
+}
+/* ---------- o dono da caixinha confirma ---------- */
+async function confirmarContagem(invId,concorda,motivo){
+  var inv=(inventarios||[]).filter(function(v){return v.id===invId;})[0];
+  if(!inv)return {erro:"Esta contagem não está mais na lista."};
+  var dono=donoDaContagem(inv);
+  if(usuarioAtual!==dono)
+    return {erro:"Só "+(dono||"o dono do estoque")+" confirma esta contagem."};
+  if(!(await contagemAindaEm(inv,["confirmar"])))
+    return {erro:"Esta contagem mudou de situação — abra de novo para ver como ela está."};
+  if(!concorda&&!String(motivo||"").trim())return {erro:"Escreva o motivo."};
+  var antes=copiaInv(inv);
+  inv.confirmacao={status:concorda?"ok":"recusou",por:usuarioAtual,
+    em:new Date().toISOString(),motivo:String(motivo||"")};
+  inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,
+    texto:concorda?"Confirmada pelo dono do estoque":("NÃO concordou · "+motivo)}]);
+  if(!(await salvarInv(inv,antes)))return {erro:"Não foi gravado. Confira a internet e tente de novo."};
+  if(!concorda)return await reagendarContagem(inv,motivo);
+  return await fecharContagem(inv);
+}
+/* ---------- fechar: lança os ajustes aceitos e cria a cobrança ---------- */
+async function fecharContagem(inv){
+  var pids=pidsParaAjuste(inv),feitos=[],doc="Contagem nº "+inv.numero;
+  var negs=pids.filter(function(pid){
+    var it=inv.itens[pid];return saldoEm(pid,inv.local)+difInv(it)<0;});
+  if(negs.length)return {erro:"Estes ajustes deixariam o estoque negativo: "+
+    negs.map(function(pid){return (prodPorId(pid)||{}).nome||pid;}).join(", ")+". Nada foi lançado."};
+  try{
+    for(var i=0;i<pids.length;i++){
+      var it=inv.itens[pids[i]],dd=difInv(it);
+      var m={id:uid(),loja:lojaAtual,produtoId:it.pid,qtd:Math.abs(dd),
+        origem:dd>0?"ajuste":inv.local,destino:dd>0?inv.local:"ajuste",doc:doc,
+        obs:"Contagem "+(totalFaseInv(it,"c1"))+" · diferença "+(dd>0?"+":"")+dd,
+        inventarioId:inv.id,centroId:"",data:hojeISO(),por:usuarioAtual,em:new Date().toISOString()};
+      await gravaConf("movest",m);movEst.push(m);feitos.push(m);
+    }
+  }catch(e){
+    try{await desfazerMovsInv(feitos);}catch(eD){}
+    return {erro:"Os ajustes não foram lançados: "+((e&&e.message)||e)};
+  }
+  var ped=null;
+  if(pidsParaCobranca(inv).length){
+    var r=await criarPedidoCobranca(inv);
+    if(r.erro){try{await desfazerMovsInv(feitos);}catch(eD2){}return r;}
+    ped=r.pedido;
+  }
+  var antes=copiaInv(inv);
+  inv.status="fechado";inv.fechadoEm=quandoInv();inv.aprovadoPor=usuarioAtual;
+  inv.ajustes=feitos.map(function(m){return m.id;});
+  if(ped){inv.pedidoCobranca=ped.id;inv.pedidoCobrancaNumero=ped.numero;}
+  inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,
+    texto:"Contagem concluída · "+feitos.length+" ajuste(s)"+
+      (ped?(" · cobrança no pedido "+ped.numero):"")}]);
+  if(!(await salvarInv(inv,antes))){
+    try{await desfazerMovsInv(feitos);}catch(eD3){}
+    return {erro:"Não foi gravado. Confira a internet e tente de novo."};
+  }
+  return {ok:true,ajustes:feitos.length,pedido:ped};
+}
+/* ---------- a venda do desconto em folha ---------- */
+async function criarPedidoCobranca(inv){
+  var dono=donoDaContagem(inv);
+  var cli=clienteDoColaborador(dono);
+  if(!cli)return {erro:"Este colaborador ainda não tem cadastro de cliente."};
+  if(!formaDescontoFolha())
+    return {erro:"Forma de pagamento "+FORMA_DESC_FOLHA+" não cadastrada — fale com o administrador."};
+  var its=[],total=0;
+  pidsParaCobranca(inv).forEach(function(pid){
+    var d=decisaoDe(inv,pid)||{},p=prodPorId(pid)||{};
+    var un=(d.adm&&d.adm.acao==="reajustar")?(+d.adm.valor||0):(+d.valor||0);
+    var q=Math.max(1,+d.qtd||1);
+    total+=un*q;
+    its.push({pid:pid,nome:p.nome||"",cod:p.cod||"",qtd:q,
+      valorBase:un,valorTabela:+p.cheia||0,valor:un,valorFinal:un,
+      estoque:inv.local,pontos:0,garantia:"",vinculo:uid(),
+      daContagem:inv.numero});
+  });
+  if(!its.length)return {erro:"Não há nada a cobrar."};
+  total=centavos(total);
+  var ped={id:uid(),loja:lojaAtual,numero:(await numeroNovo("pedido",pedidos,20801)),
+    data:hojeISO(),hora:agoraHM(),
+    cliente:cli.nome,clienteId:cli.id,
+    vendedor:dono,prospector:"",instalador:"",respInstalacao:"",instalacao:"",
+    itens:its,formas:[{tipo:FORMA_DESC_FOLHA,parc:1,valor:total,base:total}],
+    total:total,totalBase:total,depreciado:total,base:total,pontos:0,
+    modelo:"base",acrescimo:0,frete:0,descontoGeral:0,descontoEspecial:0,
+    /* v650: é venda para o estoque e para o financeiro, NUNCA para comissão, meta ou faturamento */
+    descontoFolha:true,contagemId:inv.id,contagemNumero:inv.numero,
+    obs:"Diferença da contagem nº "+inv.numero+" · "+nomeEstoqueInv(inv.local),
+    status:"Aguardando aprovação financeira",encerrada:false,
+    criadoEm:hojeISO(),criadoPor:usuarioAtual,
+    historico:[{quando:quandoInv(),por:usuarioAtual,
+      texto:"Pedido criado pela contagem nº "+inv.numero+" · desconto no salário de "+dono}]};
+  try{await gravaConf("pedidos",ped);pedidos.push(ped);}
+  catch(e){return {erro:"O pedido da cobrança não foi gravado: "+((e&&e.message)||e)};}
+  return {ok:true,pedido:ped};
+}
+/* ---------- o cadastro interno, criado pelo Administrador ----------
+   O código NUNCA cria sozinho: quem cria é o Administrador, por este caminho, com o nome que
+   já está na ficha do colaborador. Sem este cadastro, "Pagar diferença" fica bloqueado. */
+async function criarClienteDoColaborador(nome){
+  nome=String(nome||"").trim();
+  if(!ehAdministrador())return {erro:"Só o Administrador cria este cadastro."};
+  if(!nome)return {erro:"Sem o nome do colaborador não dá para criar."};
+  if(clienteDoColaborador(nome))return {erro:"Este colaborador já tem cadastro de cliente."};
+  var c={id:uid(),loja:lojaAtual,nome:nome,tipo:"Pessoa Física",
+    interno:true,colaborador:nome,origem:"Cadastro interno",
+    criadoEm:hojeISO(),criadoPor:usuarioAtual,
+    historico:[{quando:new Date().toISOString(),por:usuarioAtual,
+      texto:"Cadastro interno criado para descontar diferença de contagem no salário"}]};
+  try{await gravaConf("clientes",c);clientes.push(c);try{esquecerIndices();}catch(eI){}}
+  catch(e){return {erro:"O cadastro não foi criado: "+((e&&e.message)||e)};}
+  return {ok:true,cliente:c};
+}
+window.__criarClienteColabMF=function(n){return criarClienteDoColaborador(n);};
+/* ---------- o vendedor não concordou: remarca ---------- */
+async function reagendarContagem(inv,motivo){
+  var dia=primeiroDiaUtilLivre(inv.local);
+  var m=null;
+  try{
+    var antesC=JSON.parse(JSON.stringify(CFG_CONTAGEM));
+    var c=cfgContagem();
+    m={id:uid(),local:inv.local,colaborador:donoDaContagem(inv),almoxarife:inv.abertoPor||usuarioAtual,
+      data:dia,inicio:"09:00",fim:"10:00",status:"marcada",invId:"",
+      reagendadaDe:inv.id,
+      historico:[{quando:new Date().toISOString(),por:usuarioAtual,
+        texto:"Reagendada: "+(donoDaContagem(inv)||"o dono do estoque")+" não concordou com a contagem nº "+
+          inv.numero+" · "+motivo}]};
+    c.marcadas.push(m);
+    await gravarCfgContagem(antesC);
+  }catch(e){console.warn("reagendar a contagem",e);}
+  var antes=copiaInv(inv);
+  inv.status="cancelado";
+  inv.reagendadaPara=dia;
+  inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,
+    texto:"Reagendada para "+dataBR(dia)}]);
+  await salvarInv(inv,antes);
+  return {ok:true,reagendada:dia};
+}
+/* o primeiro dia útil (sem feriado) que ainda não tem contagem marcada para AQUELE estoque */
+function primeiroDiaUtilLivre(local){
+  var d=hojeISO();
+  for(var i=0;i<30;i++){
+    d=somaDias(d,1);
+    if(!diaUtil(d)||feriadoEm(d))continue;
+    var ocupado=contagensMarcadas(d).some(function(m){return m.local===local&&m.status==="marcada";});
+    if(!ocupado)return d;
+  }
+  return somaDias(hojeISO(),1);
+}
+/* ---------- abrir a contagem ---------- */
+var MIN_PROD_CONTAGEM=3;
+function sugestaoQtdContagem(){
+  var n=+minRecontagem()||0;
+  return n>=MIN_PROD_CONTAGEM?n:MIN_PROD_CONTAGEM;
+}
+function produtosAtivosParaContagem(){
+  return produtos.filter(function(p){
+    if((p.status||"ativo")!=="ativo")return false;
+    try{if(ehProdSistemaInv(p))return false;}catch(e){}
+    return true;}).length;
+}
+async function abrirContagemAlmox(quantos){
+  if(!podeContagemEstoque())return {erro:"Esta contagem é do almoxarifado, do Gerente ou do Administrador."};
+  var n=parseInt(quantos,10);
+  if(!(n>=MIN_PROD_CONTAGEM))
+    return {erro:"O mínimo são "+MIN_PROD_CONTAGEM+" produtos por contagem."};
+  var teto=produtosAtivosParaContagem();
+  if(n>teto)return {erro:"O catálogo tem "+teto+" produto(s) ativo(s) — não dá para contar "+n+"."};
+  await carregarInventarios();
+  if(invAbertoDe(LOC_EMPRESA))
+    return {erro:"Já existe uma contagem em andamento no almoxarifado (nº "+invAbertoDe(LOC_EMPRESA).numero+")."};
+  var pids=produtosRecontagemHoje(n);
+  if(!pids.length)return {erro:"Não há produto para contar hoje."};
+  var inv={id:uid(),loja:lojaAtual,numero:proximoNumeroInv(),local:LOC_EMPRESA,grupo:"",
+    status:"contagem",abertoEm:quandoInv(),abertoPor:usuarioAtual,criadoEm:new Date().toISOString(),
+    itens:{},foto:{},historico:[],pids:pids.slice(),
+    contagem:{tipo:"almox",semLista:false,pedidos:n,em:new Date().toISOString()}};
+  produtosDoInv(inv).forEach(function(p){var s=saldoEm(p.id,inv.local);if(s!==0)inv.foto[p.id]=s;});
+  inv.historico.push({quando:inv.abertoEm,por:usuarioAtual,
+    texto:"Contagem do almoxarifado aberta · "+pids.length+" produto(s) escolhidos pelo sistema"});
+  inventarios.push(inv);
+  if(!(await salvarInv(inv,null)))return {erro:"A contagem não foi aberta. Confira a internet."};
+  try{
+    var antesC=JSON.parse(JSON.stringify(CFG_CONTAGEM));
+    var c=cfgContagem(),d=hojeISO();
+    c.diarias[d]=c.diarias[d]||{pids:[],feita:false,invId:"",montadaEm:new Date().toISOString()};
+    c.diarias[d].pids=(c.diarias[d].pids||[]).concat(pids).filter(function(x,i,a){return a.indexOf(x)===i;});
+    c.diarias[d].invId=inv.id;
+    await gravarCfgContagem(antesC);
+  }catch(eC){console.warn("ligar a contagem do dia",eC);}
+  return {ok:true,inv:inv};
+}
+async function abrirContagemEstoque(local){
+  if(!podeContagemEstoque())return {erro:"Quem conta é o almoxarifado, o Gerente ou o Administrador."};
+  if(!local)return {erro:"Escolha o estoque."};
+  await carregarInventarios();
+  if(invAbertoDe(local))
+    return {erro:"Já existe uma contagem em andamento neste estoque (nº "+invAbertoDe(local).numero+")."};
+  var tipo=ehLocalLoja(local)?"loja":"caixinha";
+  var inv={id:uid(),loja:lojaAtual,numero:proximoNumeroInv(),local:local,grupo:"",
+    status:"contagem",abertoEm:quandoInv(),abertoPor:usuarioAtual,criadoEm:new Date().toISOString(),
+    itens:{},foto:{},historico:[],
+    contagem:{tipo:tipo,semLista:true,em:new Date().toISOString()}};
+  produtosDoInv(inv).forEach(function(p){var s=saldoEm(p.id,inv.local);if(s!==0)inv.foto[p.id]=s;});
+  inv.historico.push({quando:inv.abertoEm,por:usuarioAtual,
+    texto:"Contagem cega aberta · "+nomeEstoqueInv(local)});
+  inventarios.push(inv);
+  if(!(await salvarInv(inv,null)))return {erro:"A contagem não foi aberta. Confira a internet."};
+  try{ligarInvNaContagem(inv);}catch(eL){}
+  return {ok:true,inv:inv};
+}
+window.__contagemNovaMF={almox:function(n){return abrirContagemAlmox(n);},
+  estoque:function(l){return abrirContagemEstoque(l);},
+  sugestao:function(){return sugestaoQtdContagem();}};
+window.__contagemAcaoMF={decidir:function(i,p,a,m){return decidirContagem(i,p,a,m);},
+  adm:function(i,p,a,v,m){return decidirAdmContagem(i,p,a,v,m);},
+  confirmar:function(i,c,m){return confirmarContagem(i,c,m);},
+  livre:function(l){return primeiroDiaUtilLivre(l);}};
+
 /* ---------- a tela ---------- */
-var ctAba="semana";
+var ctAba="hoje";
 var DIAS_SEM_CT={1:"Segunda",2:"Terça",3:"Quarta",4:"Quinta",5:"Sexta"};
 function ligarAbasContagem(){
   var w=$("ctAbas");if(!w||w.__ligado)return;
@@ -75392,10 +75989,71 @@ function renderContagemEstoque(){
   var w=$("ctCorpo");if(!w)return;
   try{var ab=$("ctAbas");if(ab)Array.prototype.forEach.call(ab.querySelectorAll("[data-ct]"),function(b){
     b.setAttribute("aria-pressed",String(b.getAttribute("data-ct")===ctAba));});}catch(e){}
-  if(!podeContagemEstoque()){w.innerHTML='<div class="note">Esta tela é do almoxarifado, do Gerente e do Administrador.</div>';return;}
+  if(!podeContagemEstoque()){
+    w.innerHTML='<div class="note">Esta tela é do almoxarifado, do Gerente e do Administrador.</div>';
+    try{$("ctKpis").innerHTML="";$("ctContarAlmox").hidden=true;}catch(e){}
+    return;}
+  try{$("ctContarAlmox").hidden=false;ligarBotaoContarAlmox();renderKpisContagem();}catch(e){}
   if(ctAba==="semana")renderContagemSemana(w);
   else if(ctAba==="hoje")renderContagemHoje(w);
   else renderContagemVespera(w);
+}
+/* v650: os números de cima, no mesmo formato das outras telas novas */
+function renderKpisContagem(){
+  var k=$("ctKpis");if(!k)return;
+  var abertas=contagensAbertas();
+  var decidir=abertas.filter(function(v){return situacaoContagem(v)==="decidir";}).length;
+  var adm=abertas.filter(function(v){return situacaoContagem(v)==="adm";}).length;
+  var hoje=estoquesDoDiaRodizio(diaDaSemanaISO(hojeISO())).length;
+  var semana=contagensDaLoja().filter(function(v){
+    return v.status==="fechado"&&String(v.fechadoEm||"").slice(6,10)!=="";}).length;
+  k.innerHTML=
+    '<div class="kpi"><div class="l">Para contar hoje</div><div class="v">'+hoje+"</div></div>"+
+    '<div class="kpi"><div class="l">Esperando você decidir</div><div class="v" style="color:'+
+      (decidir?"var(--warn)":"inherit")+'">'+decidir+"</div></div>"+
+    '<div class="kpi"><div class="l">Esperando os administradores</div><div class="v" style="color:'+
+      (adm?"var(--warn)":"inherit")+'">'+adm+"</div></div>"+
+    '<div class="kpi"><div class="l">Contagens em andamento</div><div class="v">'+abertas.length+"</div></div>";
+}
+function ligarBotaoContarAlmox(){
+  var b=$("ctContarAlmox");if(!b||b.__ligado)return;
+  b.__ligado=true;
+  b.onclick=function(){abrirQuantosContagem();};
+}
+/* a pergunta "quantos produtos você quer contar hoje?" */
+function abrirQuantosContagem(){
+  var m=$("ctQtdModal");if(!m)return;
+  $("ctq_n").value=String(sugestaoQtdContagem());
+  $("ctq_alerta").innerHTML="";
+  $("ctq_ajuda").innerHTML="Mínimo "+MIN_PROD_CONTAGEM+" produtos. O sistema escolhe quais: "+
+    "primeiro os zerados na transição, depois os de mais movimento nos últimos 30 dias, depois "+
+    "os que estão há mais tempo sem contagem. Produto inativo não entra. O catálogo tem <b>"+
+    produtosAtivosParaContagem()+"</b> produto(s) ativo(s).";
+  m.hidden=false;
+  try{$("ctq_n").focus();$("ctq_n").select();}catch(e){}
+}
+function cartaoContagem(inv){
+  var st=situacaoContagem(inv),t=textoSituacaoContagem(inv);
+  var cor=(st==="decidir"||st==="adm"||st==="confirmar")?"var(--warn)":
+    (st==="concluida"?"var(--ok)":(st==="reagendada"?"var(--ink-3)":"var(--accent)"));
+  var dif=difsDaContagem(inv).length;
+  var bts=[];
+  if(st==="contando")bts.push(["abrir","Continuar a contagem"]);
+  if(st==="decidir")bts.push(["abrir","Ver as diferenças"]);
+  if(st==="adm")bts.push(["abrir",ehAdministrador()?"Decidir":"Acompanhar"]);
+  if(st==="confirmar"||st==="lancar")bts.push(["abrir","Acompanhar"]);
+  if(st==="lancar")bts.push(["fechar","Fechar a contagem"]);
+  return '<div class="card" style="border-left:5px solid '+cor+';margin-bottom:12px">'+
+    '<div class="t-sub" style="font-weight:600;color:'+cor+'">'+esc(t[0])+"</div>"+
+    '<div class="t-main" style="font-size:15.5px;font-weight:600;margin:4px 0">'+
+      esc(nomeEstoqueInv(inv.local))+' <span class="t-sub">· contagem nº '+esc(inv.numero)+"</span></div>"+
+    '<div class="t-sub">Aberta por '+esc(inv.abertoPor||"—")+" em "+esc(inv.abertoEm||"")+
+      (dif?(" · <b>"+dif+"</b> produto(s) com diferença"):" · sem diferença")+
+      (inv.editadaDepois?' · <span class="pill p-warn">editada depois de ver a diferença</span>':"")+"</div>"+
+    (inv.reagendadaPara?'<div class="t-sub">Reagendada para <b>'+esc(dataBR(inv.reagendadaPara))+"</b></div>":"")+
+    '<div class="actions" style="margin-top:10px">'+bts.map(function(a){
+      return '<button class="btn '+(a[0]==="abrir"?"ghost":"")+' sm" type="button" data-cta="'+a[0]+
+        '" data-ctinv="'+esc(inv.id)+'">'+esc(a[1])+"</button>";}).join(" ")+"</div></div>";
 }
 function renderContagemSemana(w){
   var rod=rodizioContagem(),ests=estoquesParaContagem();
@@ -75454,27 +76112,326 @@ async function trocarDiaRodizio(dia){
   var escolhidos=String(r).split(",").map(function(x){return ests[(+x.trim())-1];}).filter(Boolean);
   if(await mudarRodizioContagem(dia,escolhidos)){toast("Rodízio atualizado.");renderContagemEstoque();}
 }
+/* v650: a aba "Hoje" — o estoque marcado para hoje no rodízio e as contagens em andamento.
+   A lista dos produtos do dia saiu daqui de propósito: a contagem é CEGA, e quem conta vê os
+   produtos só dentro dela. Nenhum saldo do sistema aparece nesta tela. */
 function renderContagemHoje(w){
-  var d=recontagemDoDia(),inv=null;
-  try{inv=invAbertoDe(LOC_EMPRESA);}catch(e){}
-  var pids=(d&&d.pids)||produtosRecontagemHoje();
-  var nomes=pids.map(function(pid){var p=prodPorId(pid)||{};
-    var z=p.zeradoTransicao&&p.zeradoTransicao[lojaAtual];
-    return "<tr><td>"+esc((p.cod?p.cod+" · ":"")+(p.nome||""))+"</td>"+
-      "<td>"+(z?'<span class="pill warn">zerado na transição</span>':"")+"</td>"+
-      '<td style="text-align:right">'+saldoEm(pid,LOC_EMPRESA)+"</td></tr>";}).join("");
-  w.innerHTML='<p class="sect-t" style="margin:0 0 6px">Recontagem de hoje no almoxarifado</p>'+
-    '<div class="help" style="margin:0 0 10px">'+minRecontagem()+" produto(s) por dia útil. Primeiro os <b>zerados na transição</b> que ainda não foram recontados, "+
-    "depois os de maior movimento nos últimos 30 dias, depois o rodízio de quem está há mais tempo sem contagem. Produto inativo nunca entra.</div>"+
-    (!diaUtil(hojeISO())||feriadoEm(hojeISO())
-      ? '<div class="note">Hoje não é dia útil: a recontagem volta no próximo.</div>'
-      : '<table class="tb"><thead><tr><th>Produto</th><th></th><th>Saldo do sistema</th></tr></thead><tbody>'+nomes+"</tbody></table>"+
-        '<div class="actions" style="margin-top:12px">'+
-        (inv?'<div class="note ok" style="margin:0">Já existe inventário aberto no almoxarifado (nº '+inv.numero+"). Conte por ele.</div>"
-            :'<button class="btn" type="button" id="ct_abrirInv">Abrir a contagem no Inventário</button>')+
-        "</div>");
-  var b=$("ct_abrirInv");
-  if(b)b.onclick=function(){abrirContagemDoDia(pids);};
+  var hoje=hojeISO(),dia=diaDaSemanaISO(hoje);
+  var marcadasHoje=contagensMarcadas(hoje).filter(function(m){return m.status==="marcada";});
+  var doDia=estoquesDoDiaRodizio(dia);
+  var jaAberto={};
+  contagensAbertas().forEach(function(v){jaAberto[v.local]=v;});
+  var h="";
+  if(!diaUtil(hoje)||feriadoEm(hoje)){
+    h+='<div class="note">Hoje não é dia útil: o rodízio volta no próximo.</div>';
+  }else if(!doDia.length&&!marcadasHoje.length){
+    h+='<div class="note">Nenhum estoque marcado para hoje no rodízio. O almoxarifado pode contar assim mesmo pela aba <b>Semana</b>.</div>';
+  }else{
+    h+='<p class="sect-t" style="margin:0 0 8px">Para contar hoje</p>';
+    var vistos={};
+    doDia.concat(marcadasHoje.map(function(m){return m.local;})).forEach(function(loc){
+      if(vistos[loc])return;vistos[loc]=1;
+      var mk=marcadasHoje.filter(function(m){return m.local===loc;})[0];
+      var ab=jaAberto[loc];
+      h+='<div class="card" style="margin-bottom:10px"><div class="t-main" style="font-weight:600">'+
+        esc(nomeEstoqueInv(loc))+"</div>"+
+        '<div class="t-sub">'+(mk?("marcada para "+esc(mk.inicio)+(mk.fim?(" às "+esc(mk.fim)):"")):"no rodízio de hoje")+"</div>"+
+        '<div class="actions" style="margin-top:8px">'+
+        (ab?'<button class="btn ghost sm" type="button" data-cta="abrir" data-ctinv="'+esc(ab.id)+
+             '">Continuar a contagem nº '+esc(ab.numero)+"</button>"
+           :'<button class="btn sm" type="button" data-ctnova="'+esc(loc)+'">Começar a contagem</button>')+
+        "</div></div>";
+    });
+  }
+  var abertas=contagensAbertas();
+  h+='<p class="sect-t" style="margin:18px 0 8px">Em andamento</p>';
+  h+=abertas.length?abertas.map(cartaoContagem).join("")
+    :'<div class="empty"><div class="big">Nenhuma contagem em andamento</div>Comece pelo botão de cima ou pelo estoque de hoje.</div>';
+  var fechadas=contagensDaLoja().filter(function(v){return v.status==="fechado";})
+    .sort(function(a,b){return (+b.numero||0)-(+a.numero||0);}).slice(0,5);
+  if(fechadas.length)
+    h+='<p class="sect-t" style="margin:18px 0 8px">Últimas concluídas</p>'+fechadas.map(cartaoContagem).join("");
+  w.innerHTML=h;
+  ligarBotoesContagem(w);
+}
+/* v650: o quadro do dono da caixinha (ou do responsável da loja) — a contagem do início ao
+   fim, com a situação, o que foi contado, as diferenças, as decisões e a confirmação. */
+function renderContagensDoColab(w,quem,localLoja){
+  var lista;
+  if(localLoja)lista=contagensDaLoja().filter(function(v){return v.local===localLoja;});
+  else lista=contagensDaLoja().filter(function(v){return donoDaContagem(v)===quem;});
+  lista=lista.sort(function(a,b){return (+b.numero||0)-(+a.numero||0);}).slice(0,30);
+  if(!lista.length){
+    w.innerHTML='<div class="empty"><div class="big">Nenhuma contagem deste estoque</div>'+
+      "Quando o almoxarifado contar este estoque, cada contagem aparece aqui do início ao fim.</div>";
+    return;
+  }
+  var eu=usuarioAtual;
+  w.innerHTML=lista.map(function(inv){
+    var st=situacaoContagem(inv),t=textoSituacaoContagem(inv);
+    var difs=difsDaContagem(inv);
+    var contados=Object.keys(inv.itens||{}).filter(function(k){return (inv.itens[k].c1||[]).length;});
+    var meu=(donoDaContagem(inv)===eu);
+    var passos=["contando","decidir","adm","confirmar","concluida"];
+    var ondeEsta=passos.indexOf(st==="lancar"?"confirmar":st);
+    var trilha=[["Aguardando o almoxarifado concluir",0],["Aguardando os administradores",2],
+      ["Aguardando a sua confirmação",3],["Concluída",4]].map(function(p){
+      var feito=ondeEsta>p[1],agora=(ondeEsta===p[1]||(p[1]===2&&st==="decidir"));
+      return '<span class="pill '+(feito?"p-ok":(agora?"p-warn":"p-mut"))+'">'+esc(p[0])+"</span>";
+    }).join(" ");
+    var valor=valorCobrancaContagem(inv);
+    return '<div class="card" style="margin-bottom:12px">'+
+      '<div class="t-main" style="font-weight:600">Contagem nº '+esc(inv.numero)+" · "+
+        esc(dataBR(String(inv.abertoEm||"").slice(0,10).split("/").reverse().join("-")||hojeISO()))+
+        ' <span class="t-sub">por '+esc(inv.abertoPor||"—")+"</span></div>"+
+      '<div style="margin:6px 0">'+(st==="reagendada"
+        ?'<span class="pill p-mut">Reagendada'+(inv.reagendadaPara?(" para "+esc(dataBR(inv.reagendadaPara))):"")+"</span>"
+        :trilha)+"</div>"+
+      '<div class="t-sub">Contado: '+contados.length+" produto(s) · "+
+        (difs.length?("<b>"+difs.length+"</b> com diferença"):"tudo bateu")+"</div>"+
+      (difs.length?'<div class="t-sub">'+difs.map(function(it){
+        var d=difInv(it),dec=decisaoDe(inv,it.pid);
+        var nm={ajustar:"ajustar",pagar:"cobrar",editar:"editar"};
+        return esc(it.nome||"")+": "+(d<0?"faltou ":"sobrou ")+Math.abs(d)+
+          (dec?(" · "+(nm[dec.acao]||dec.acao)):"");}).join("<br>")+"</div>":"")+
+      (valor>0?'<div class="note warn" style="margin:8px 0 0">A descontar no salário: <b>'+
+        BRL(valor)+"</b></div>":"")+
+      ((st==="confirmar"&&meu)
+        ?'<div class="actions" style="margin-top:10px">'+
+          '<button class="btn" type="button" data-ecct="ok" data-ecinv="'+esc(inv.id)+'">Confirmo que foi contado e está certo</button>'+
+          '<button class="btn ghost" type="button" data-ecct="nao" data-ecinv="'+esc(inv.id)+'">Não concordo</button></div>'
+        :"")+
+      (inv.confirmacao&&inv.confirmacao.status==="recusou"
+        ?'<div class="note crit" style="margin-top:8px">Você não concordou: '+esc(inv.confirmacao.motivo||"")+"</div>":"")+
+      "</div>";
+  }).join("");
+  Array.prototype.forEach.call(w.querySelectorAll("[data-ecct]"),function(b){
+    b.onclick=async function(){
+      var id=b.getAttribute("data-ecinv"),ok=(b.getAttribute("data-ecct")==="ok");
+      var inv=(inventarios||[]).filter(function(v){return v.id===id;})[0];
+      if(!inv)return;
+      var mot="";
+      if(!ok){
+        mot=prompt("Por que você não concorda com esta contagem?","")||"";
+        if(!String(mot).trim()){toast("Escreva o motivo.");return;}
+      }else if(!confirm("Confirmar a contagem nº "+inv.numero+"?"+
+        (valorCobrancaContagem(inv)>0?("\n\nSerá descontado "+BRL(valorCobrancaContagem(inv))+" do seu salário."):"")))return;
+      b.disabled=true;
+      var r=await confirmarContagem(id,ok,mot);
+      b.disabled=false;
+      if(r&&r.erro){toast(r.erro);return;}
+      if(r&&r.reagendada)toast("Contagem reagendada para "+dataBR(r.reagendada)+".");
+      else toast("Contagem confirmada"+((r&&r.pedido)?(" · pedido "+r.pedido.numero+" criado"):"")+".");
+      renderEstColab();
+    };
+  });
+}
+/* ---------- a janela das diferenças: decisão, administradores e confirmação ---------- */
+var ctDecId="";
+function abrirDecisoesContagem(inv){
+  if(!inv)return;
+  ctDecId=inv.id;
+  desenharDecisoesContagem();
+  $("ctDecModal").hidden=false;
+}
+function fecharDecisoesContagem(){$("ctDecModal").hidden=true;ctDecId="";}
+function linhaDifContagem(inv,it,st){
+  var d=decisaoDe(inv,it.pid),dif=difInv(it),p=prodPorId(it.pid)||{};
+  var un=valorCobrancaProduto(p),faltou=dif<0;
+  var vc=podeVerCusto();
+  var h='<div class="card" style="margin-bottom:10px"><div class="t-main" style="font-weight:600">'+
+    esc(it.nome||"")+(it.cod?' <span class="t-sub">'+esc(it.cod)+"</span>":"")+"</div>"+
+    '<div class="t-sub">contou <b>'+totalFaseInv(it,"c1")+'</b> · o sistema tinha <b>'+
+      sisFaseInv(it,"c1")+"</b> · "+(faltou?"faltou ":"sobrou ")+"<b>"+Math.abs(dif)+"</b>"+
+      ((faltou&&un>0)?(" · "+BRL(un*Math.abs(dif))+" pelo preço mínimo"):"")+"</div>";
+  if(d){
+    var nomes={ajustar:"Ajustar",pagar:"Pagar diferença",editar:"Editar"};
+    h+='<div class="t-sub">Decisão de '+esc(d.por||"")+": <b>"+esc(nomes[d.acao]||d.acao)+"</b>"+
+      (d.acao==="pagar"?(" · "+BRL(d.valor)+" × "+d.qtd):"")+"</div>";
+    if(d.adm&&d.adm.acao){
+      var na={aceitar:"Aceitou",recusar:"Recusou",seguir:"Seguir com a cobrança",
+        empresa:"A empresa arca",reajustar:"Reajustou para "+BRL(d.adm.valor||0),negar:"Negou"};
+      h+='<div class="t-sub">Administrador '+esc(d.adm.por||"")+": <b>"+esc(na[d.adm.acao]||d.adm.acao)+
+        "</b>"+(d.adm.motivo?(" · "+esc(d.adm.motivo)):"")+"</div>";
+    }
+  }
+  /* os botões de quem está olhando */
+  var bts=[];
+  if(st==="decidir"&&!d&&podeContagemEstoque()){
+    bts.push(["ajustar","Ajustar"]);
+    bts.push(["editar","Editar"]);
+    if(faltou&&contagemPedeConfirmacao(inv))bts.push(["pagar","Pagar diferença"]);
+  }
+  if(st==="adm"&&d&&!(d.adm&&d.adm.acao)&&ehAdministrador()){
+    if(d.acao==="ajustar"){bts.push(["aceitar","Aceitar o ajuste"]);bts.push(["recusar","Recusar"]);}
+    if(d.acao==="pagar"){bts.push(["seguir","Seguir adiante"]);bts.push(["empresa","A empresa arca"]);
+      bts.push(["reajustar","Reajustar o valor"]);bts.push(["negar","Negar"]);}
+  }
+  if(bts.length)h+='<div class="actions" style="margin-top:8px">'+bts.map(function(a){
+    return '<button class="btn '+(a[0]==="ajustar"||a[0]==="aceitar"||a[0]==="seguir"?"":"ghost")+
+      ' sm" type="button" data-ctd="'+a[0]+'" data-ctdp="'+esc(it.pid)+'">'+esc(a[1])+"</button>";
+  }).join(" ")+"</div>";
+  return h+"</div>";
+}
+function desenharDecisoesContagem(){
+  var inv=(inventarios||[]).filter(function(v){return v.id===ctDecId;})[0];
+  var w=$("ctd_corpo");if(!w)return;
+  if(!inv){w.innerHTML='<div class="note crit">Esta contagem não está mais na lista.</div>';return;}
+  var st=situacaoContagem(inv),t=textoSituacaoContagem(inv);
+  $("ctd_titulo").textContent="Contagem nº "+inv.numero+" · "+nomeEstoqueInv(inv.local);
+  $("ctd_sub").innerHTML=esc(t[0])+
+    (inv.editadaDepois?' · <span class="pill p-warn">editada depois de ver a diferença</span>':"");
+  $("ctd_alerta").innerHTML="";
+  var difs=difsDaContagem(inv);
+  var h="";
+  /* o que impede a cobrança, dito antes de a pessoa tentar */
+  if(contagemPedeConfirmacao(inv)&&st==="decidir"){
+    var dono=donoDaContagem(inv);
+    if(!formaDescontoFolha())
+      h+='<div class="note crit">Forma de pagamento <b>'+esc(FORMA_DESC_FOLHA)+
+        "</b> não cadastrada — fale com o administrador. Sem ela, a diferença só pode ser "+
+        "ajustada ou editada.</div>";
+    else if(!clienteDoColaborador(dono))
+      h+='<div class="note crit">Este colaborador ainda não tem cadastro de cliente'+
+        (dono?(" ("+esc(dono)+")"):"")+". Sem ele a cobrança não tem para quem ir."+
+        (ehAdministrador()
+          ?'<div class="actions" style="margin-top:8px"><button class="btn sm" type="button" '+
+           'data-ctd="criarcli">Criar o cadastro de cliente deste colaborador</button></div>'
+          :" Peça ao Administrador para criar.")+"</div>";
+  }
+  if(!difs.length)h+='<div class="note ok">O estoque bateu: nenhuma diferença.</div>';
+  else h+=difs.map(function(it){return linhaDifContagem(inv,it,st);}).join("");
+  if(st==="confirmar"){
+    var dono=donoDaContagem(inv);
+    h+='<div class="note warn" style="margin-top:10px">Esperando <b>'+esc(dono||"o dono do estoque")+
+      "</b> confirmar. Ele vê este resumo na aba <b>Contagens</b> do estoque dele."+
+      (valorCobrancaContagem(inv)>0?(" Valor a descontar: <b>"+BRL(valorCobrancaContagem(inv))+"</b>."):"")+"</div>";
+    if(usuarioAtual===dono)
+      h+='<div class="actions" style="margin-top:10px">'+
+        '<button class="btn" type="button" data-ctd="confirmo">Confirmo que foi contado e está certo</button>'+
+        '<button class="btn ghost" type="button" data-ctd="naoconcordo">Não concordo</button></div>';
+  }
+  if(st==="lancar")
+    h+='<div class="note" style="margin-top:10px">Tudo decidido. Falta só fechar a contagem — os ajustes aceitos são lançados e a cobrança vira venda.</div>'+
+      '<div class="actions" style="margin-top:8px"><button class="btn" type="button" data-ctd="fechar">Fechar a contagem</button></div>';
+  if(inv.reagendadaPara)
+    h+='<div class="note" style="margin-top:10px">Reagendada para <b>'+esc(dataBR(inv.reagendadaPara))+"</b>.</div>";
+  w.innerHTML=h;
+  ligarBotoesDecisao(w,inv);
+}
+function ligarBotoesDecisao(w,inv){
+  Array.prototype.forEach.call(w.querySelectorAll("[data-ctd]"),function(b){
+    b.onclick=async function(){
+      var a=b.getAttribute("data-ctd"),pid=b.getAttribute("data-ctdp")||"";
+      var r=null,mot="",val=0;
+      if(a==="ajustar"||a==="pagar"||a==="editar"){
+        if(a==="pagar"){
+          var p=prodPorId(pid)||{},it=(inv.itens||{})[pid]||{};
+          var q=Math.abs(difInv(it)),un=valorCobrancaProduto(p);
+          if(!confirm("Cobrar "+BRL(un*q)+" ("+q+" × "+BRL(un)+", preço mínimo)?\n\n"+
+            "Será registrado para descontar no salário de "+(donoDaContagem(inv)||"—")+"."))return;
+        }
+        mot=prompt(a==="editar"
+          ? "Por que está editando a contagem deste produto?"
+          : "Escreva o motivo desta decisão (fica no histórico):","")||"";
+        if(a==="editar"&&!String(mot).trim()){toast("Escreva o motivo.");return;}
+        b.disabled=true;
+        r=await decidirContagem(inv.id,pid,a,mot);
+        b.disabled=false;
+      }else if(["aceitar","recusar","seguir","empresa","reajustar","negar"].indexOf(a)>=0){
+        if(a==="reajustar"){
+          var sv=prompt("Novo valor por unidade (R$):","");
+          val=numMF(sv)||0;
+          if(!(val>0)){toast("Informe o novo valor.");return;}
+        }
+        if(a==="recusar"||a==="negar"||a==="reajustar"){
+          mot=prompt("Escreva o motivo:","")||"";
+          if(!String(mot).trim()){toast("Escreva o motivo.");return;}
+        }
+        b.disabled=true;
+        r=await decidirAdmContagem(inv.id,pid,a,val,mot);
+        b.disabled=false;
+      }else if(a==="confirmo"||a==="naoconcordo"){
+        var ok=(a==="confirmo");
+        if(!ok){
+          mot=prompt("Por que você não concorda com esta contagem?","")||"";
+          if(!String(mot).trim()){toast("Escreva o motivo.");return;}
+        }else if(!confirm("Confirmar a contagem nº "+inv.numero+"?"+
+          (valorCobrancaContagem(inv)>0?("\n\nSerá descontado "+BRL(valorCobrancaContagem(inv))+" do seu salário."):"")))return;
+        b.disabled=true;
+        r=await confirmarContagem(inv.id,ok,mot);
+        b.disabled=false;
+      }else if(a==="criarcli"){
+        var dn=donoDaContagem(inv);
+        if(!confirm("Criar o cadastro de cliente de "+dn+"?\n\nÉ um cadastro interno, só para "+
+          "descontar diferença de contagem no salário: não entra em funil, aniversariantes, "+
+          "manutenção periódica nem na lista de clientes de quem vende."))return;
+        b.disabled=true;
+        r=await criarClienteDoColaborador(dn);
+        b.disabled=false;
+        if(!r.erro)toast("Cadastro interno de "+dn+" criado.");
+      }else if(a==="fechar"){
+        if(!confirm("Fechar a contagem nº "+inv.numero+"?"))return;
+        b.disabled=true;
+        r=await fecharContagem(inv);
+        b.disabled=false;
+      }
+      if(r&&r.erro){$("ctd_alerta").innerHTML='<div class="note crit">'+esc(r.erro)+"</div>";return;}
+      if(a==="editar"){
+        fecharDecisoesContagem();
+        toast("Conte este produto de novo.");
+        abrirInv(inv);
+        try{renderContagemEstoque();}catch(e){}
+        return;
+      }
+      if(r&&r.reagendada){
+        toast("Contagem reagendada para "+dataBR(r.reagendada)+".");
+        fecharDecisoesContagem();try{renderContagemEstoque();}catch(e){}return;
+      }
+      if(a==="fechar"||a==="confirmo"){
+        toast("Contagem nº "+inv.numero+" concluída"+
+          ((r&&r.pedido)?(" · cobrança no pedido "+r.pedido.numero):"")+".");
+        fecharDecisoesContagem();try{renderContagemEstoque();}catch(e){}
+        try{if(telaAtual==="estColab")renderEstColab();}catch(e){}
+        return;
+      }
+      desenharDecisoesContagem();
+      try{renderContagemEstoque();}catch(e){}
+    };
+  });
+}
+function ligarBotoesContagem(w){
+  Array.prototype.forEach.call(w.querySelectorAll("[data-ctnova]"),function(b){
+    b.onclick=async function(){
+      b.disabled=true;
+      var r=await abrirContagemEstoque(b.getAttribute("data-ctnova"));
+      b.disabled=false;
+      if(r.erro){toast(r.erro);return;}
+      toast("Contagem nº "+r.inv.numero+" aberta. Conte tudo e vá acrescentando.");
+      abrirInv(r.inv);
+    };
+  });
+  Array.prototype.forEach.call(w.querySelectorAll("[data-cta]"),function(b){
+    b.onclick=async function(){
+      var inv=(inventarios||[]).filter(function(v){return v.id===b.getAttribute("data-ctinv");})[0];
+      if(!inv){toast("Esta contagem não está mais na lista.");return;}
+      var a=b.getAttribute("data-cta");
+      if(a==="abrir"){
+        if(inv.status==="contagem"||inv.status==="recontagem"){abrirInv(inv);return;}
+        abrirDecisoesContagem(inv);return;
+      }
+      if(a==="fechar"){
+        if(!confirm("Fechar a contagem nº "+inv.numero+"? Os ajustes aceitos são lançados agora."))return;
+        b.disabled=true;
+        var r=await fecharContagem(inv);
+        b.disabled=false;
+        if(r.erro){toast(r.erro);return;}
+        toast("Contagem nº "+inv.numero+" concluída: "+r.ajustes+" ajuste(s)"+
+          (r.pedido?(" · cobrança no pedido "+r.pedido.numero):"")+".");
+        renderContagemEstoque();
+      }
+    };
+  });
 }
 async function abrirContagemDoDia(pids){
   if(!podeContarInv()){toast("Quem conta é o almoxarifado ou o Administrador.");return;}
@@ -78334,6 +79291,46 @@ function pendenciasMF(){
   function põe(o){L.push(o);}
   /* v541: atividade criada ou reagendada para mim por outra pessoa */
   try{avisosAtivDeOutros().forEach(põe);}catch(eAv){console.warn("aviso de atividade",eAv);}
+  /* v650: a contagem do estoque — cada um é avisado do que depende dele */
+  try{
+    contagensAbertas().forEach(function(inv){
+      var st=situacaoContagem(inv),nome=nomeEstoqueInv(inv.local);
+      var quando=String(inv.abertoEm||"");
+      if(st==="decidir"&&podeContagemEstoque())
+        põe({chave:"ctdec:"+inv.id,icone:"📋",
+          titulo:"Contagem nº "+inv.numero+" esperando a sua decisão",
+          texto:difsDaContagem(inv).length+" produto(s) com diferença em "+nome+
+            ". Decida o que fazer com cada um.",
+          quando:quando,
+          ir:function(){try{ir("estContagem");ctAba="hoje";renderContagemEstoque();abrirDecisoesContagem(inv);}catch(e){}}});
+      if(st==="adm"&&ehAdministrador())
+        põe({chave:"ctadm:"+inv.id,icone:"✅",
+          titulo:"Contagem nº "+inv.numero+" esperando os administradores",
+          texto:esperandoAdmContagem(inv).length+" decisão(ões) do almoxarifado em "+nome+
+            " esperando aceitar, recusar ou decidir a cobrança.",
+          quando:quando,
+          ir:function(){try{ir("estContagem");ctAba="hoje";renderContagemEstoque();abrirDecisoesContagem(inv);}catch(e){}}});
+      if(st==="confirmar"&&donoDaContagem(inv)===usuarioAtual)
+        põe({chave:"ctconf:"+inv.id,icone:"🖐️",
+          titulo:"Confirme a contagem do seu estoque",
+          texto:"A contagem nº "+inv.numero+" de "+nome+" espera a sua confirmação"+
+            (valorCobrancaContagem(inv)>0?(" · "+BRL(valorCobrancaContagem(inv))+" a descontar"):"")+".",
+          quando:quando,
+          ir:function(){try{ir("estColab");ecAba="contagens";renderEstColab();}catch(e){}}});
+    });
+    /* não concordou: o Administrador e o almoxarife ficam sabendo */
+    contagensDaLoja().forEach(function(inv){
+      var cf=inv.confirmacao||{};
+      if(cf.status!=="recusou")return;
+      if(!(ehAdministrador()||usuarioAtual===inv.abertoPor))return;
+      põe({chave:"ctrec:"+inv.id,icone:"⚠️",
+        titulo:(cf.por||"O dono do estoque")+" não concordou com a contagem nº "+inv.numero,
+        texto:cf.motivo||"Sem motivo escrito."+
+          (inv.reagendadaPara?(" Reagendada para "+dataBR(inv.reagendadaPara)+"."):""),
+        quando:String(cf.em||""),
+        ir:function(){try{ir("estContagem");ctAba="hoje";renderContagemEstoque();abrirDecisoesContagem(inv);}catch(e){}}});
+    });
+  }catch(eCt){console.warn("aviso de contagem",eCt);}
   /* v624 (27/11): o PEDIDO QUE PERDEU A SÉRIE. Outra pessoa pegou no almoxarifado a caixa que
      estava marcada nesta venda — quem pega primeiro leva. A venda não para: ela só precisa de
      outra série, e quem vendeu é avisado aqui. */
@@ -79920,7 +80917,7 @@ function renderAniversariantes(){
     var op=ss.querySelector('option[value="'+o[0]+'"]');if(op)op.textContent=o[1];});
   var sit=ss.value,per=$("anPer").value,tipo=$("anTipo").value,quem=$("anQuem").value;
   var q=semAcento($("anBusca").value||"").trim(),qd=($("anBusca").value||"").replace(/\D/g,"");
-  var base=clientes.filter(function(c){return c.loja===lojaAtual&&c.nasc;})
+  var base=clientes.filter(function(c){return c.loja===lojaAtual&&c.nasc&&!ehClienteInterno(c);})
     .map(function(c){return situacaoAniv(c,h);}).filter(Boolean);
   function noPeriodo(dt,p){
     var dd=diasEntre(h,dt),m=+dt.slice(5,7)-1,y=+dt.slice(0,4);
@@ -82038,6 +83035,23 @@ function ligar(){
   var bSfF=$("sf_fechar");
   if(bSfF)bSfF.onclick=function(){
     $("sfModal").hidden=true;sfCtx=null;try{serBoxZerar();}catch(eZf){}};
+  /* v650: a contagem do estoque — quantos produtos contar e a janela das diferenças */
+  var bCtq=$("ctq_ok");
+  if(bCtq)bCtq.onclick=async function(){
+    var n=parseInt(($("ctq_n")||{}).value,10);
+    bCtq.disabled=true;
+    var rq=await abrirContagemAlmox(n);
+    bCtq.disabled=false;
+    if(rq.erro){$("ctq_alerta").innerHTML='<div class="note crit">'+esc(rq.erro)+"</div>";return;}
+    $("ctQtdModal").hidden=true;
+    toast("Contagem nº "+rq.inv.numero+" aberta com "+(rq.inv.pids||[]).length+" produto(s).");
+    try{renderContagemEstoque();}catch(eR){}
+    abrirInv(rq.inv);
+  };
+  var bCtqF=$("ctq_fechar");
+  if(bCtqF)bCtqF.onclick=function(){$("ctQtdModal").hidden=true;};
+  var bCtdF=$("ctd_fechar");
+  if(bCtdF)bCtdF.onclick=function(){fecharDecisoesContagem();};
   $("ins_pdf").onclick=function(){if(instAberta)abrirDocVenda(instAberta);};
   $("docv_imprimir").onclick=function(){window.print();};
   /* baixar o arquivo sem passar pela janela de impressão (pedido dele, 19/10). O PDF é o MESMO
