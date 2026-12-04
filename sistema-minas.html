@@ -32126,8 +32126,14 @@ function podeAprovarInv(){return ehAdministrador();}
 function invDaLoja(){return inventarios.filter(function(v){return v.loja===lojaAtual;});}
 function invAbertoDe(local){return invDaLoja().filter(function(v){return v.local===local&&INV_ABERTOS.indexOf(v.status)>=0;})[0]||null;}
 /* 30/11: além dos produtos de sistema, o inventário também não conta plano nem serviço — eles
-   não estão na prateleira para serem contados. Os 71 serviços do catálogo entravam na lista. */
-function ehProdSistemaInv(p){try{return produtoDeSistema(p)||semPrateleira(p);}catch(e){return false;}}
+   não estão na prateleira para serem contados. Os 71 serviços do catálogo entravam na lista.
+   04/12 (v654, regra dele): A SUCATA É A EXCEÇÃO. O Purificador Sucata está na CODS_SISTEMA_MF,
+   então a produtoDeSistema o derrubava junto com os planos e os serviços — e a contagem da
+   caixinha de quem tem sucata no saldo não conferia o aparelho, que anda de verdade no carro
+   até ser devolvido. A exceção é SÓ aqui, no inventário: a produtoDeSistema não muda, porque a
+   manutenção periódica, a junção de produtos e a limpeza em massa dependem dela como está.
+   Serviço, plano e o equipamento de cliente da OS continuam fora pela semPrateleira. */
+function ehProdSistemaInv(p){try{return (produtoDeSistema(p)&&!ehProdutoSucata(p))||semPrateleira(p);}catch(e){return false;}}
 function produtosDoInv(inv){
   /* inventário de alguns produtos: só os escolhidos, mais nada */
   if(inv&&Array.isArray(inv.pids))return produtos.filter(function(p){return inv.pids.indexOf(p.id)>=0;});
@@ -32259,7 +32265,9 @@ function avisoDupEntrada(){
 }
 function buscarProdEntrada(){
   var q=semAcento($("mx_prodBusca").value||"").trim();
-  var res=q.length<2?[]:produtos.filter(function(p){return (p.status||"ativo")==="ativo"&&!ehProdSistemaInv(p)&&semAcento((p.cod||"")+" "+(p.nome||"")).indexOf(q)>=0;}).slice(0,20);
+  /* 04/12: a entrada de nota NÃO é inventário. A sucata passou a entrar na ehProdSistemaInv por
+     causa da contagem, mas ninguém compra purificador sucata de fornecedor: ela fica fora daqui. */
+  var res=q.length<2?[]:produtos.filter(function(p){return (p.status||"ativo")==="ativo"&&!ehProdSistemaInv(p)&&!ehProdutoSucata(p)&&semAcento((p.cod||"")+" "+(p.nome||"")).indexOf(q)>=0;}).slice(0,20);
   $("mx_prodRes").innerHTML=q.length<2?"":(res.length?res.map(function(p){return '<button class="btn ghost sm" type="button" data-enp="'+esc(p.id)+'" style="margin:2px">+ '+
     esc((p.cod?p.cod+" · ":"")+(p.nome||""))+"</button>";}).join(""):'<div class="help">Nenhum produto ativo encontrado.</div>');
   [].forEach.call($("mx_prodRes").querySelectorAll("[data-enp]"),function(b){b.onclick=function(){addProdEntrada(b.getAttribute("data-enp"));};});
@@ -76281,6 +76289,8 @@ async function decidirContagem(invId,pid,acao,motivo){
   if(acao==="pagar"){
     if(!contagemPedeConfirmacao(inv))return {erro:"A cobrança só existe na contagem da caixinha e do Estoque da Loja."};
     if(dif>=0)return {erro:"Só o que FALTOU pode ser cobrado."};
+    /* 04/12 (v654): a sucata entrou na contagem, mas não tem preço de venda — só Ajustar/Editar */
+    if(ehProdutoSucata(prod))return {erro:"A sucata não tem preço de venda — use Ajustar."};
     if(!formaDescontoFolha())
       return {erro:"Forma de pagamento "+FORMA_DESC_FOLHA+" não cadastrada — fale com o administrador."};
     if(!(valorCobrancaProduto(prod)>0))
@@ -76836,12 +76846,16 @@ function fecharDecisoesContagem(){$("ctDecModal").hidden=true;ctDecId="";}
 function linhaDifContagem(inv,it,st){
   var d=decisaoDe(inv,it.pid),dif=difInv(it),p=prodPorId(it.pid)||{};
   var un=valorCobrancaProduto(p),faltou=dif<0;
+  /* 04/12 (v654): a sucata entrou na contagem, mas não tem preço de venda — a diferença dela
+     aparece como R$ 0,00, dito com letras, e não há o que cobrar. */
+  var suc=false;try{suc=ehProdutoSucata(p);}catch(eS){suc=false;}
   var vc=podeVerCusto();
   var h='<div class="card" style="margin-bottom:10px"><div class="t-main" style="font-weight:600">'+
     esc(it.nome||"")+(it.cod?' <span class="t-sub">'+esc(it.cod)+"</span>":"")+"</div>"+
     '<div class="t-sub">contou <b>'+totalFaseInv(it,"c1")+'</b> · o sistema tinha <b>'+
       sisFaseInv(it,"c1")+"</b> · "+(faltou?"faltou ":"sobrou ")+"<b>"+Math.abs(dif)+"</b>"+
-      ((faltou&&un>0)?(" · "+BRL(un*Math.abs(dif))+" pelo preço mínimo"):"")+"</div>";
+      (suc?(" · "+BRL(0)+" (sucata não tem preço de venda)")
+        :((faltou&&un>0)?(" · "+BRL(un*Math.abs(dif))+" pelo preço mínimo"):""))+"</div>";
   if(d){
     var nomes={ajustar:"Ajustar",pagar:"Pagar diferença",editar:"Editar"};
     h+='<div class="t-sub">Decisão de '+esc(d.por||"")+": <b>"+esc(nomes[d.acao]||d.acao)+"</b>"+
@@ -76858,7 +76872,7 @@ function linhaDifContagem(inv,it,st){
   if(st==="decidir"&&!d&&podeContagemEstoque()){
     bts.push(["ajustar","Ajustar"]);
     bts.push(["editar","Editar"]);
-    if(faltou&&contagemPedeConfirmacao(inv))bts.push(["pagar","Pagar diferença"]);
+    if(faltou&&contagemPedeConfirmacao(inv)&&!suc)bts.push(["pagar","Pagar diferença"]);
   }
   if(st==="adm"&&d&&!(d.adm&&d.adm.acao)&&ehAdministrador()){
     if(d.acao==="ajustar"){bts.push(["aceitar","Aceitar o ajuste"]);bts.push(["recusar","Recusar"]);}
