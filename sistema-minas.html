@@ -237,6 +237,8 @@
 #s-venda.vn .it-faixa{display:block;margin-top:6px}
 .it-aviso{display:none;margin-top:4px}
 #s-venda.vn .it-aviso{display:block}
+/* v652: o valor digitado ajustado pela forma de pagamento (na tela nova e na antiga) */
+#s-venda .it-digaj{display:block;margin-top:4px;padding:6px 10px;font-size:13px}
 /* a linha das três tabelas: pequena, cinza e sem caixa — o cliente pode estar olhando a tela */
 .it-tabelas{font-size:12px;color:var(--ink-3);margin-top:3px;line-height:1.5}
 .it-tabelas .tb-ag{color:var(--ink-2);font-weight:600}
@@ -20717,7 +20719,7 @@ function cobrirItensPelaGarantia(lista,o){
     if(!itemAceitaGarantia(i)||i.garantiaTirada)return;
     i.garantiaCobre={tipo:m.tipo,osId:m.osId,osNumero:m.osNumero};
     i.valorCheio=(i.valorCheio!=null)?i.valorCheio:(+i.valor||0);
-    i.valor=0;i.valorFinal=0;i.digitou="";
+    i.valor=0;i.valorFinal=0;i.digitou="";i.digForma=null;
     n++;
   });
   return n;
@@ -21929,7 +21931,7 @@ function aplicarFinalDigitado(it,v,semFixar){
 /* o DESCONTO foi o digitado por último: ele vale sobre a tabela da forma, não sobre um valor final antigo */
 function marcarDescontoDigitado(it){
   if(+it.valorFinal>0){var tb=tabelaNaFormaItem(it);if(tb>0)it.valorBase=baseDoFinal(tb,it.qtd||1,tabelaTotalVenda(false));}
-  it.digitou="desconto";it.finalDigitado=0;it.valorFinal=0;it.valorFixo=null;
+  it.digitou="desconto";it.finalDigitado=0;it.valorFinal=0;it.valorFixo=null;it.digForma=null;
   if(assinFormasItem)assinFormasItem.delete(it);
 }
 /* DESCONTO EM REAIS NO VALOR QUE O CLIENTE PAGA (10/11, v533, regra dele): o campo mostra e recebe o
@@ -21938,7 +21940,7 @@ function marcarDescontoDigitado(it){
    pela mesma conta do campo "Valor final" (`aplicarFinalDigitado`). */
 function aplicarDescontoFinalDigitado(it,d,semFixar){
   d=Math.max(0,centavos(+d||0));
-  it.digitou="desconto";it.descontoTipo="rs";it.descontoFinalDig=d;it.finalDigitado=0;
+  it.digitou="desconto";it.descontoTipo="rs";it.descontoFinalDig=d;it.finalDigitado=0;it.digForma=null;
   if(assinFormasItem)assinFormasItem.delete(it);
   var tabU=tabelaNaFormaItem(it);
   if(!(d>0)||!(tabU>0)){
@@ -21960,9 +21962,83 @@ function assinaturaFormasVenda(){
   return JSON.stringify((formas||[]).map(function(f){return [f.tipo||"",+f.parc||1];}))+"|"+(formasComJuros().length?centavos(entradaSemJuros()||0):0);
 }
 var assinFormasItem=(typeof WeakMap!=="undefined")?new WeakMap():null;
+/* O VALOR DIGITADO ACOMPANHA A FORMA DE PAGAMENTO (04/12, v652, decisão dele — substitui a v637
+   SÓ para o valor digitado à mão). O item guarda em `digForma` o que foi digitado:
+     v    = o valor exato digitado, por unidade, no centavo;
+     base = v dividido pelo fator da forma daquele momento (`baseDoFinal`, seis casas);
+     sig  = a forma daquele momento (forma, parcelas e divisão — `assinaturaFormasVenda`);
+     fd   = o nome da forma daquele momento, para o aviso.
+   Na mesma forma o item vale `v` EXATO, sem conta nenhuma (o centavo da v637 não volta); em outra,
+   vale `precoPelaForma(base)` — a MESMA conta do preço de tabela, centavo para cima. Com duas ou
+   mais formas o fator é o de sempre: a parte sem juros vale 1 e o resto vai pela forma com juros
+   de menor acréscimo. Digitou de novo, recomeça do valor novo. Faixa, comissão, depreciado e
+   aprovação continuam saindo do valor final do item, pelas contas de antes.
+   - pedido aprovado, encerrado ou reaberto: a regra fica DESLIGADA e vale a v637 (o valor não muda);
+   - item gravado antes (sem o campo): abrir não muda nada; a base é tirada do valor e da forma com
+     que ele abriu, e só na primeira troca de forma o campo vai para o item (gravado ao salvar). */
+var digLegado=(typeof WeakMap!=="undefined")?new WeakMap():null;
+var DIG_FORMA_DESLIGADA=false;
+function pedidoTravaDigForma(p){return !!(p&&typeof p==="object"&&(p.encerrada||p.aprovado||p.reabertura));}
+function digFormaDesligada(){return DIG_FORMA_DESLIGADA||pedidoTravaDigForma(typeof pedEditando!=="undefined"?pedEditando:null);}
+function textoFormasDig(){
+  return (formas||[]).filter(function(f){return f&&f.tipo;}).map(function(f){return f.tipo+" "+(+f.parc||1)+"×";}).join(" + ");
+}
+/* valor digitado gravado sem a marca de digitado (OS e ficha antigas): fica fixo pelo valorFinal */
+function itemDigSemMarca(i){return !!(i&&!i.digitou&&i.precoAuto===false&&+i.valorFinal>0&&!(+i.desconto>0));}
+/* o vendedor digitou o valor agora: a base e a forma são anotadas na próxima conta */
+function marcarDigForma(it,v){
+  if(!it)return;
+  it.digForma={v:centavos(+v||0)};
+  if(digLegado)digLegado.delete(it);
+}
+function ajustarDigitadoPelaForma(i,sig){
+  var semMarca=itemDigSemMarca(i);
+  if(!(i.digitou==="final"&&+i.finalDigitado>0)&&!semMarca)return;
+  var T=tabelaTotalVenda(false),q=i.qtd||1;
+  var d=i.digForma;
+  if(d&&+d.v>0&&!d.sig){d.sig=sig;d.base=baseDoFinal(+d.v,q,T);d.fd=textoFormasDig();}
+  if(!d||!(+d.v>0)||!d.sig){
+    /* item de antes: na primeira vista anota a base na forma com que abriu, sem mexer nele */
+    if(!digLegado)return;
+    var L=digLegado.get(i);
+    if(!L){
+      var vAt=semMarca?+i.valorFinal:(valorFixoDoItem(i)||+i.finalDigitado||0);
+      if(vAt>0)digLegado.set(i,{v:centavos(vAt),base:baseDoFinal(vAt,q,T),sig:sig,fd:textoFormasDig()});
+      return;
+    }
+    if(L.sig===sig)return;
+    d=i.digForma={v:L.v,base:L.base,sig:L.sig,fd:L.fd};
+    digLegado.delete(i);
+    if(semMarca){i.digitou="final";}
+  }
+  var nv=(d.sig===sig)?centavos(+d.v):precoPelaForma(+d.base,q,T);
+  if(!(nv>0))return;
+  i.finalDigitado=nv;
+  i.valorFixo=nv;   /* o cobrado da forma atual (a v637 lê daqui: total, formas, PDF e link) */
+}
+/* o aviso da linha do item: de quanto para quanto, e em que forma */
+function ajusteDigDoItem(i){
+  if(!i||i.digitou!=="final"||!i.digForma||!i.digForma.sig||digFormaDesligada()||itemForaDoDigitado(i))return null;
+  if(i.digForma.sig===assinaturaFormasVenda())return null;
+  var de=+i.digForma.v||0,para=+i.valor||0;
+  if(!(de>0)||Math.abs(para-de)<0.005)return null;
+  return {de:de,para:para,fdDe:i.digForma.fd||"",fdAgora:textoFormasDig()};
+}
+function textoAjusteDig(a){
+  return "Valor ajustado pela forma de pagamento: de "+BRL(a.de)+(a.fdDe?" ("+a.fdDe+")":"")+
+    " para "+BRL(a.para)+(a.fdAgora?" ("+a.fdAgora+")":"");
+}
+function htmlAjusteDig(i,idx){
+  var a=ajusteDigDoItem(i);if(!a)return "";
+  return '<div class="it-digaj note warn" data-vdaj="'+idx+'">'+esc(textoAjusteDig(a))+"</div>";
+}
+/* PRODUTO SEM TABELA (04/12, só tela): sem Tabela 100% e sem mínimo, a linha diz isso em vez de
+   "abaixo da tabela · 100% 0,00". A faixa, a comissão e a aprovação NÃO mudam. */
+function produtoSemTabela(p){return !!(p&&!(precoTabela(p)>0)&&!(pisoMinimo(p)>0));}
+var ETIQ_SEM_TABELA={cls:"p-mut",t:"Sem tabela cadastrada"};
 function refazerDigitadosPelaForma(lista){
   if(!lista||!lista.length)return;
-  if(!lista.some(function(i){return i&&(i.digitou==="final"||(i.digitou==="desconto"&&+i.descontoFinalDig>0)||(!i.digitou&&+i.desconto>0));}))return;
+  if(!lista.some(function(i){return i&&(i.digitou==="final"||(i.digitou==="desconto"&&+i.descontoFinalDig>0)||(!i.digitou&&+i.desconto>0)||itemDigSemMarca(i)||(i.digForma&&+i.digForma.v>0));}))return;
   /* a divisão digitada nas formas vale já nesta conta (o calcular só a copia para o valor mais adiante) */
   (formas||[]).forEach(function(f){if(f.__auto===false&&f.base!=null&&f.base!=="")f.valor=centavos(+f.base||0);});
   var sig=assinaturaFormasVenda();
@@ -21976,6 +22052,8 @@ function refazerDigitadosPelaForma(lista){
       if(ant===sig)return;
       if(+i.valor>0){i.digitou="final";i.finalDigitado=+i.valor;}
     }
+    /* v652: o valor digitado acompanha a forma (desligado no pedido aprovado ou reaberto) */
+    if(!digFormaDesligada())ajustarDigitadoPelaForma(i,sig);
     /* v637: item gravado antes do valor fixo (sem o campo) — ao abrir, nada muda; mudou a forma,
        as parcelas ou a divisão, ele passa a ter o valor fixo */
     var semFixar=false;
@@ -22285,6 +22363,9 @@ function calcular(){
     /* v581: a etiqueta da faixa e o "faltam R$ X", uma conta só por linha
        v583: mais a linha discreta com as três tabelas, no dinheiro da forma escolhida */
     var etq=etiquetaDaFaixa(i,p,fx),ftx=faltaParaFaixa(i,p,fx,somaTab,true);
+    /* v652 (só tela): produto sem Tabela 100% e sem mínimo diz isso; faixa e aprovação não mudam */
+    var semTab=!cobPl&&!i.garantiaCobre&&!etq.semCom&&produtoSemTabela(prodPorId(i.pid));
+    if(semTab){etq={cls:ETIQ_SEM_TABELA.cls,t:ETIQ_SEM_TABELA.t,semCom:true};ftx="";}
     var maxU=cobPl?0:precoPelaForma(precoTabela(p),1,somaTab);
     var dscU=cobPl?0:(i.descontoTipo!=="pct"&&i.digitou==="desconto"&&i.descontoFinalDig!=null?+i.descontoFinalDig:descontoItemFinal(i,somaTab));
     tr.innerHTML='<td><div class="t-main"><button class="lixo" type="button" data-rm="'+idx+
@@ -22321,7 +22402,9 @@ function calcular(){
         (!cobPl&&fx.n!==(fx.f*100).toFixed(0)+"%"?' <span class="t-sub">paga '+(fx.f*100).toFixed(0)+"%</span>":"")+
         "</div>"+
         /* v583: as três tabelas numa linha pequena e cinza, com o "faltam" curto no fim */
-        (cobPl?"":'<div class="it-tabelas">'+linhaTabelasItem(p,fx,maxU,tabU,minU,ftx)+"</div>")+
+        ((cobPl||semTab)?"":'<div class="it-tabelas">'+linhaTabelasItem(p,fx,maxU,tabU,minU,ftx)+"</div>")+
+        /* v652: o valor digitado foi ajustado pela forma de pagamento */
+        htmlAjusteDig(i,idx)+
         /* v517 (tela nova): no lugar das tabelas, só o aviso — amarelo na 70%, vermelho abaixo dela */
         (etq.semCom?"":(fx.abaixo?'<div class="it-aviso note crit" style="padding:6px 10px">Abaixo da tabela: este item precisa de autorização do Administrador.</div>'
           :(fx.n==="70%"?'<div class="it-aviso note warn" style="padding:6px 10px">Com este desconto, este item cai para a tabela 70%.</div>':"")))+
@@ -22366,7 +22449,7 @@ function calcular(){
       if(v<0)v=0;
       /* v224: o campo é o valor FINAL — volta para o comercial, que é a base da comissão.
          v532: guarda que foi o VALOR FINAL o digitado por último (ele fica ao trocar a forma) */
-      it.digitou="final";it.finalDigitado=v;
+      it.digitou="final";it.finalDigitado=v;marcarDigForma(it,v);
       if(assinFormasItem)assinFormasItem.delete(it);
       /* O VALOR DIGITADO É O VALOR (relato dele, 03/10): "toda vez que coloco um valor no produto
          ele não aceita e aumenta um pouco — coloquei 3.400,00 e o sistema pôs 3.404,28".
@@ -22489,7 +22572,7 @@ function calcular(){
     it.valorTabela=precoTabela(pr)||(+it.valorCheio||0);
     it.valorBase=baseDoCampoValor(pr,it.qtd||1)||(+it.valorTabela||0);
     it.valor=precoPelaForma(+it.valorTabela||0,it.qtd||1,tabelaTotalVenda(true));
-    it.precoAuto=true;it.valorFinal=0;it.digitou="";
+    it.precoAuto=true;it.valorFinal=0;it.digitou="";it.digForma=null;
     toast(it.nome+" saiu da garantia: volta a ser cobrado pelo preço de tabela.");
     calcular();};});
   Array.prototype.forEach.call(tb.querySelectorAll("[data-garvol]"),function(b){b.onclick=function(){
@@ -22500,7 +22583,7 @@ function calcular(){
     delete it.garantiaTirada;
     it.garantiaCobre={tipo:m.tipo,osId:m.osId,osNumero:m.osNumero};
     it.valorCheio=(it.valorCheio!=null)?it.valorCheio:(+it.valor||0);
-    it.valor=0;it.valorFinal=0;it.digitou="";
+    it.valor=0;it.valorFinal=0;it.digitou="";it.digForma=null;
     toast(it.nome+" voltou para a garantia, sem cobrança.");
     calcular();};});
 
@@ -22747,17 +22830,22 @@ function abrirRevisaoPedido(){
     var dRS=descontoItemFinal(i,T);
     var fx=faixa(centavos(valorBaseItem(i)*fatorRev),p);
     var etq=etiquetaDaFaixa(i,p,fx),ftR=faltaParaFaixa(i,p,fx,T);
+    var semTabR=!i.garantiaCobre&&!etq.semCom&&produtoSemTabela(prodPorId(i.pid));   /* v652, só tela */
+    if(semTabR){etq={cls:ETIQ_SEM_TABELA.cls,t:ETIQ_SEM_TABELA.t,semCom:true};ftR="";}
+    var ajR=ajusteDigDoItem(i);
     if(etq.abaixo)abaixoRev.push(i.nome);
     return "<tr"+(fx.abaixo?' class="it-abaixo"':"")+'><td data-r="Produto">'+esc(i.nome)+
       (i.serie?('<div class="t-sub">série '+esc(i.serie)+"</div>"):"")+
       '</td><td class="num" data-r="Qtd">'+(i.qtd||1)+
-      '</td><td class="num" data-r="100% / 70%"><div class="t-faixas"><span class="tf-100">100% '+BRL(precoPelaForma(tabela,1,T))+
+      '</td><td class="num" data-r="100% / 70%">'+(semTabR?'<span class="t-sub">Sem tabela cadastrada</span>':
+        '<div class="t-faixas"><span class="tf-100">100% '+BRL(precoPelaForma(tabela,1,T))+
         '</span><span class="tf-min'+(fx.abaixo?" tf-ruim":"")+'">70% '+BRL(precoPelaForma(pisoMinimo(p),1,T))+
-        '</span></div>'+
+        '</span></div>')+
       '</td><td class="num" data-r="Desconto">'+(dRS&&itemTrocaSim(i)?'<div class="t-sub">Desconto de troca</div>':"")+(dRS?("− "+BRL(dRS)+
         (i.descontoTipo==="pct"?('<div class="t-sub">'+brMF(+i.desconto||0)+"%</div>"):"")):"—")+
       '</td><td class="num" data-r="Preço final"><b>'+BRL(+i.valor||0)+"</b>"+
       ((i.qtd||1)>1?('<div class="t-sub">total '+BRL(centavos((+i.valor||0)*(i.qtd||1)))+"</div>"):"")+
+      (ajR?'<div class="t-sub rv-digaj">'+esc(textoAjusteDig(ajR))+"</div>":"")+
       '</td><td data-r="Faixa">'+pillDaFaixa(etq)+
       (ftR?'<div class="t-sub">'+esc(ftR)+"</div>":"")+"</td></tr>";
   }).join("");
@@ -65546,7 +65634,7 @@ async function virarVenda(o){
        pedido cobra exatamente o mesmo e o desconto é refeito pela tabela da forma */
     if(i.precoAuto===false||+i.desconto>0){
       var fu=valorOrcItem(i);
-      if(fu>0){n.digitou="final";n.finalDigitado=fu;n.valorFixo=fu;n.precoAuto=false;n.valor=fu;}
+      if(fu>0){n.digitou="final";n.finalDigitado=fu;n.valorFixo=fu;n.precoAuto=false;n.valor=fu;n.digForma={v:centavos(fu)};}
     }
     /* O DESCONTO DE CADA ITEM PASSA IGUAL, E O PREÇO FINAL NÃO MUDA (21/10, regra dele).
        No orçamento o desconto é sobre o valor FINAL; no pedido, sobre o COMERCIAL. Em
@@ -66054,7 +66142,10 @@ function recomporFormasPedido(rasc,p){
     rasc.itens.forEach(function(i){if(!i.planoCobre&&i.valorBase!=null)i.valorFinal=0;});
     normalizarValoresItens(rasc.itens);
     /* v637: o item de valor fixo refaz o desconto pela forma DESTE pedido (o antigo não mexido fica) */
-    noPedidoAberto(rasc,function(){refazerDigitadosPelaForma(rasc.itens);});
+    /* v652: no pedido aprovado, encerrado ou reaberto o valor digitado não acompanha a forma (v637) */
+    DIG_FORMA_DESLIGADA=pedidoTravaDigForma(p);
+    try{noPedidoAberto(rasc,function(){refazerDigitadosPelaForma(rasc.itens);});}
+    finally{DIG_FORMA_DESLIGADA=false;}
     var base=composicaoVenda(rasc.itens,{frete:+((p||{}).frete)||0,desconto:+((p||{}).descontoGeral)||0}).base;
     var fixas=0,alvo=null;
     rasc.formas.forEach(function(f){
@@ -66133,7 +66224,7 @@ function ligarPedDet(){
       if(el.getAttribute("data-pi")==="qtd")i.qtd=Math.max(1,parseInt(el.value,10)||1);
       /* v637: o campo é o valor FINAL (o que o cliente paga) e ele fica fixo; o desconto se ajusta */
       else if(i.valorBase!=null){var vF=Math.max(0,numMF(el.value)||0);
-        noPedidoAberto(pedRasc,function(){i.digitou="final";i.finalDigitado=vF;if(assinFormasItem)assinFormasItem.delete(i);
+        noPedidoAberto(pedRasc,function(){i.digitou="final";i.finalDigitado=vF;marcarDigForma(i,vF);if(assinFormasItem)assinFormasItem.delete(i);
           aplicarFinalDigitado(i,vF);i.precoAuto=false;});}
       else i.valor=numMF(el.value);
       recomporFormasPedido(pedRasc,p);
