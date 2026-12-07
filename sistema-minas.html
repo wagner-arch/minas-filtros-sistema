@@ -4234,6 +4234,9 @@ img{max-width:100%}
         <div id="os_testeFaixa"></div>
         <!-- faixa fixa do que falta fazer (pedido dele, 07/10) -->
         <div id="os_proximo"></div>
+        <!-- v660: o pedido de cancelamento esperando o Administrador. Fica FORA dos cartões de
+             etapa, acima de todos, porque é aviso da OS inteira e não de uma etapa. -->
+        <div id="os_cancelNota"></div>
         <!-- os cartões de etapa; montarCartoesOS() move as seções abaixo para dentro deles -->
         <div id="os_cartoes"></div>
         <div class="os-etapas" id="os_etapas" hidden></div>
@@ -4431,7 +4434,18 @@ img{max-width:100%}
           </div>
           <!-- o que o técnico encontrou: vai para o cartão "Avaliação técnica" -->
           <div id="os_blocoAval">
-          <div class="fld"><label for="os_laudo">Problema encontrado <span class="req">*</span></label>
+          <!-- v660 (07/12, regra dele): A AVALIAÇÃO DO TÉCNICO DA LOJA. Na OS que veio do
+               atendimento externo, o técnico da loja SEMPRE escreve a avaliação dele, inclusive
+               as condições em que o aparelho chegou. O laudo do técnico de campo fica em cima,
+               só para leitura, e continua guardado em `laudoCampo`. -->
+          <div id="os_avalLoja" hidden>
+            <div id="os_avalCampoNota"></div>
+            <div class="fld"><label for="os_avCond">Condições em que o aparelho chegou <span class="req">*</span></label>
+              <textarea id="os_avCond" rows="3" placeholder="Riscos, peças faltando, sujeira, acessórios — como o aparelho chegou na sua mão"></textarea></div>
+            <div class="fld"><label for="os_avDiag">Diagnóstico do técnico da loja <span class="req">*</span></label>
+              <textarea id="os_avDiag" rows="3" placeholder="O que você encontrou no aparelho, aqui na loja"></textarea></div>
+          </div>
+          <div class="fld" id="os_laudoCampo"><label for="os_laudo">Problema encontrado <span class="req">*</span></label>
             <textarea id="os_laudo" rows="3" placeholder="O que o técnico encontrou no equipamento"></textarea></div>
           <div class="grid g2" style="margin-top:14px">
             <div class="fld"><label for="os_reparo">O que será necessário para o reparo <span class="req">*</span></label>
@@ -57506,6 +57520,13 @@ async function addItemDiagOS(){
   var o=editandoOS;if(!o){toast("Abra a OS antes de lançar as peças.");return;}
   if(recusaEtapaOS(o,etapaPecasOS(o)))return;
   if(!podeTecnicoOS(o)){toast("Só o técnico responsável ("+(o.tecnico||"—")+") lança as peças.");return;}
+  /* v660: a tranca de verdade — sem a avaliação do técnico da loja, esta etapa não abre */
+  if(faltaAvaliacaoLojaOS(o)){
+    $("os_alerta").innerHTML='<div class="note crit"><b>Escreva primeiro a sua avaliação.</b> '+
+      "Na OS que veio do atendimento externo, as peças só entram depois das condições em que o "+
+      "aparelho chegou e do diagnóstico do técnico da loja.</div>";
+    return;
+  }
   if(o.pedidoId){toast("O pedido "+(o.numeroPedido||"")+" da OS já foi lançado: altere as peças pelo pedido.");return;}
   var pid=$("os_dprod").value,p=prodPorId(pid);
   var qtd=parseInt($("os_dqtd").value,10)||0,val=numMF($("os_dvalor").value);
@@ -57642,6 +57663,12 @@ async function campoLevei__corpo(){
     var kC=null;try{kC=custodiaDaOS(o.id);}catch(eK){kC=null;}
     if(!kC||kC.localAtual==="devolvido")await entrarCustodia(o,"loja",quem);
     else if(kC.localAtual!=="loja")await transferirCustodia(kC,"loja",quem);
+    /* v660: o laudo do campo é GUARDADO AQUI, em campo próprio, antes de a OS virar interna — o
+       técnico da loja vai escrever o diagnóstico dele no `laudo`, e o do campo não se perde. É a
+       existência desta cópia que faz a etapa de avaliação abrir para o técnico da loja (OS que
+       virou na v659 não tem o campo e continua com a avaliação concluída). */
+    o.laudoCampo={texto:o.laudo||"",infoTec:o.infoTec||"",por:quem,
+      em:o.diagnosticoEm||hojeISO(),hora:agoraHM()};
     o.localAntes=o.local||"externo";
     o.local="loja";
     o.virouInterna=true;o.virouInternaEm=hojeISO();o.virouInternaHora=agoraHM();
@@ -62763,8 +62790,19 @@ function calcOS(){
       ac+='<button class="btn ghost" type="button" id="osEntregar">Registrar entrega</button>';
     if(osGarantiaFabrica(editandoOS)&&!editandoOS.fabricantePagou&&editandoOS.status!=="aberta")
       ac+='<button class="btn ghost" type="button" id="osFab">Fabricante pagou</button>';
-    if(editandoOS.status!=="cancelada")
-      ac+='<button class="btn mut" type="button" id="osCancelarOS">Cancelar OS</button>';
+    /* v660 (regra dele): cancelar OS passou a depender do Administrador. Quem não é administrador
+       PEDE o cancelamento; o administrador cancela direto, aprova ou recusa o pedido. */
+    var admOS=false;try{admOS=ehAdministrador();}catch(eAo){admOS=false;}
+    var pedCanOS=null;try{pedCanOS=cancelPedidoAberto(editandoOS);}catch(ePc){pedCanOS=null;}
+    var fechOS=false;try{fechOS=osFechada(editandoOS);}catch(eFo){fechOS=false;}
+    /* o botão é UM só, com o id de sempre: o que muda é o nome e o que ele faz */
+    var podeCanOS=admOS?(editandoOS.status!=="cancelada"):(!fechOS&&!pedCanOS);
+    if(podeCanOS)
+      ac+='<button class="btn mut" type="button" id="osCancelarOS">'+
+        (admOS?"Cancelar OS":"Pedir cancelamento")+"</button>";
+    if(admOS&&pedCanOS)
+      ac+='<button class="btn" type="button" id="osCancelAprovar">Aprovar cancelamento</button>'+
+          '<button class="btn ghost" type="button" id="osCancelRecusar">Recusar pedido</button>';
   }
   $("os_acoes").innerHTML=ac;
   ligarAcoesOS();
@@ -63069,16 +63107,13 @@ function ligarAcoesOS(){
       o.fabricantePagou=false;o.fabricantePagouEm="";o.historico.pop();
       avisarRecusaBanco("os_alerta",eGr,"Nada foi alterado — tente de novo.");abrirOS(o);return;}
     toast("Pendência com o fabricante encerrada.");abrirOS(o);renderOS();});
-  on("osCancelarOS",async function(){
-    var o=editandoOS;if(!o)return;
-    var m=prompt("Cancelar a OS "+o.numero+". Por quê?");
-    if(m===null)return;
-    var undoCan=aplicarSitOS(o,"cancelada",m.trim()||"sem motivo informado");
-    try{await gravaConf("ordens",o);}
-    catch(eGr){
-      undoCan();
-      avisarRecusaBanco("os_alerta",eGr,"A OS NÃO foi cancelada — tente de novo.");abrirOS(o);return;}
-    toast("OS cancelada.");abrirOS(o);renderOS();});
+  /* v660: o mesmo botão, dois caminhos — o administrador cancela, quem não é administrador pede */
+  on("osCancelarOS",function(){
+    var adm=false;try{adm=ehAdministrador();}catch(e){adm=false;}
+    return adm?cancelarOSAdm():pedirCancelamentoOS();
+  });
+  on("osCancelAprovar",aprovarCancelamentoOS);
+  on("osCancelRecusar",recusarCancelamentoOS);
 }
 /* ---------- OS em etapas (pedido do Wagner, 14/09) ----------
    1 Abertura (quem atende abre) → 2 Diagnóstico técnico (o técnico, com a OS aberta) → 3 Valores (mão de obra,
@@ -63837,6 +63872,20 @@ function quandoAtivOS(a){
    ATENÇÃO: a OS interna deste sistema é `local:"loja"`, não "interno" — é esse valor que a
    `concluirExecucaoOS`, o `localOSN` e os cartões de etapa conhecem. */
 function veioDeExternaOS(o){return !!(o&&o.virouInternaEm);}
+/* v660 (07/12, regra dele): A AVALIAÇÃO DO TÉCNICO DA LOJA. Na v659 o laudo escrito na casa do
+   cliente valia como diagnóstico da OS, então a etapa "Avaliação técnica" já nascia CONCLUÍDA e o
+   técnico da loja não tinha onde escrever o que ele mesmo viu. Agora, nessas OS, a etapa fica
+   ABERTA para ele: o laudo do campo aparece em cima, só para leitura, e ele preenche dois campos
+   obrigatórios — as condições em que o aparelho chegou e o diagnóstico dele —, gravados em
+   `avaliacaoLoja`. O laudo do campo é copiado para `laudoCampo` NO MOMENTO da virada, e é essa
+   cópia que diz se a OS pede a avaliação da loja: a OS que virou na v659 não tem o campo e
+   continua exatamente como está, com a avaliação concluída. */
+function pedeAvaliacaoLoja(o){return !!(o&&o.virouInternaEm&&o.laudoCampo);}
+function faltaAvaliacaoLojaOS(o){
+  if(!pedeAvaliacaoLoja(o))return false;
+  var a=o.avaliacaoLoja||null;
+  return !(a&&a.em&&String(a.condicoes||"").trim()&&String(a.diagnostico||"").trim());
+}
 /* QUEM AGENDOU o técnico desta OS: quem criou a ATIVIDADE técnica dela (a `criadorDaAtividade`,
    que já sabe deduzir isso sem o `criadoPor` gravado). Sem atividade ou sem como saber, fica quem
    já responde pela OS. Nunca devolve o rótulo "Atendente não definido" — isso é texto de tela. */
@@ -63874,12 +63923,18 @@ function etapasDaOS(o){
   /* a abertura só está pronta quando o equipamento chegou: aberta com "o cliente vai trazer", ela
      fica esperando o botão "Equipamento recebido" (09/10) */
   var esperaEq=sitDaOS(o)==="agEquip";
+  /* v660: a avaliação do técnico da loja, só na OS que veio do atendimento externo */
+  var pedeAvL=false,faltaAvL=false;
+  try{pedeAvL=pedeAvaliacaoLoja(o);faltaAvL=faltaAvaliacaoLojaOS(o);}catch(eAvL){pedeAvL=false;faltaAvL=false;}
   var listaInt=[
     {k:"abertura",n:"Abertura",dono:atd,papel:"atendente",ok:!esperaEq,espera:"a chegada do equipamento",
       falta:esperaEq?(atd+" precisa registrar a chegada do equipamento em \"Equipamento recebido\""):""},
-    {k:"avaliacao",n:"Avaliação técnica",dono:tec,papel:"técnico",ok:diag,
+    /* v660: a OS que veio do externo espera a avaliação DO TÉCNICO DA LOJA, não o laudo do campo */
+    {k:"avaliacao",n:"Avaliação técnica",dono:tec,papel:"técnico",ok:pedeAvL?!faltaAvL:diag,
       espera:"a avaliação técnica",
-      falta:daTec("registrar a avaliação técnica")+(semTec?"":quandoAtivOS(atTec))},
+      falta:(pedeAvL
+        ? daTec("escrever as condições em que o aparelho chegou e o diagnóstico dele")
+        : daTec("registrar a avaliação técnica"))+(semTec?"":quandoAtivOS(atTec))},
     /* QUEM DIZ QUE ESTA ETAPA ACABOU É O TÉCNICO (v350): ter item lançado não basta — ele
        pode estar no meio do lançamento. A etapa do orçamento só abre depois do botão
        "Concluir o orçamento". OS que já andou (orçamento gerado, autorizada, com pedido ou
@@ -63998,6 +64053,17 @@ function resumoEtapaOS(o,e){
         (o.recebidoHora?" às "+o.recebidoHora:"")+(o.recebidoPor?" por "+o.recebidoPor:""):"");
     }
   }else if(e.k==="avaliacao"||e.k==="campo"){
+    /* v660: a OS que veio do externo mostra o laudo do campo E a avaliação da loja */
+    if(e.k==="avaliacao"&&o.laudoCampo){
+      L+=linhaFeitoOS("O técnico de campo encontrou",(o.laudoCampo.texto||"")+
+        (o.laudoCampo.por?" ("+o.laudoCampo.por+")":""));
+      if(o.avaliacaoLoja){
+        L+=linhaFeitoOS("Condições em que o aparelho chegou",o.avaliacaoLoja.condicoes||"");
+        L+=linhaFeitoOS("Diagnóstico do técnico da loja",(o.avaliacaoLoja.diagnostico||"")+
+          (o.avaliacaoLoja.em?" · "+dataBR(o.avaliacaoLoja.em)+
+            (o.avaliacaoLoja.por?" por "+o.avaliacaoLoja.por:""):""));
+      }
+    }
     L+=linhaFeitoOS("Problema encontrado",o.laudo||"");
     if(e.k==="avaliacao")L+=linhaFeitoOS("O que o reparo precisa",o.reparo||"");
     L+=linhaFeitoOS("Observações técnicas",o.infoTec||"");
@@ -64395,6 +64461,8 @@ function ajustarEtapasOS(){
   /* v659: o canhoto e o técnico da loja (OS que veio do externo) e a saída do aparelho. Erro aqui
      não pode travar a tela de OS: cada um no seu try. */
   try{renderCanhotoOS();}catch(e){console.warn("canhoto",e);}
+  try{renderAvalLojaOS();}catch(e){console.warn("avaliação da loja",e);}
+  try{renderCancelOS();}catch(e){console.warn("cancelamento pedido",e);}
   try{renderTecLojaOS();}catch(e){console.warn("técnico da loja",e);}
   try{renderSaidaOS();}catch(e){console.warn("saída do aparelho",e);}
   try{renderExecucaoOS();}catch(e){console.warn("execução",e);}
@@ -64411,14 +64479,39 @@ async function salvarDiagnosticoOS__corpo(){
   var o=editandoOS;if(!o)return;
   if(recusaEtapaOS(o,etapaDiagOS(o)))return;
   if(!podeTecnicoOS(o)){toast("Só o técnico responsável ("+(o.tecnico||"—")+") lança o diagnóstico.");return;}
-  if(!$("os_laudo").value.trim()||!$("os_reparo").value.trim()){
+  /* v660: na OS que veio do atendimento externo, o que o técnico da loja preenche são os DOIS
+     campos dele; o "Problema encontrado" do campo fica guardado em `laudoCampo`. */
+  var pedeLoja=false;try{pedeLoja=pedeAvaliacaoLoja(o);}catch(ePl){pedeLoja=false;}
+  var cond="",diagLoja="";
+  if(pedeLoja){
+    cond=(($("os_avCond")||{}).value||"").trim();
+    diagLoja=(($("os_avDiag")||{}).value||"").trim();
+    if(!cond||!diagLoja){
+      $("os_alerta").innerHTML='<div class="note crit"><b>Escreva as condições em que o aparelho chegou e o seu diagnóstico.</b> '+
+        "Os dois são obrigatórios na OS que veio do atendimento externo.</div>";
+      try{(cond?$("os_avDiag"):$("os_avCond")).focus();}catch(e){}return;
+    }
+    if(!$("os_reparo").value.trim()){
+      $("os_alerta").innerHTML='<div class="note crit"><b>Informe também o que será necessário para o reparo.</b></div>';
+      try{$("os_reparo").focus();}catch(e){}return;
+    }
+  }else if(!$("os_laudo").value.trim()||!$("os_reparo").value.trim()){
     $("os_alerta").innerHTML='<div class="note crit"><b>Informe o problema encontrado e o que será necessário para o reparo.</b></div>';
     try{$("os_laudo").focus();}catch(e){}return;}
   var primeiro=!o.diagnosticoEm;
   var s=await salvarOS();if(!s)return;
+  var antesAvL=s.avaliacaoLoja||null,antesLaudo=s.laudo;
+  if(pedeLoja){
+    s.avaliacaoLoja={condicoes:cond,diagnostico:diagLoja,por:usuarioAtual,em:hojeISO(),hora:agoraHM()};
+    /* o diagnóstico que vale de agora em diante é o da loja — o do campo está em `laudoCampo` */
+    s.laudo=diagLoja;
+  }
   if(primeiro){s.diagnosticoEm=hojeISO();}
   s.diagnosticoPor=usuarioAtual;
-  s.historico.push({quando:hojeISO(),por:usuarioAtual,texto:(primeiro?"Diagnóstico lançado: ":"Diagnóstico atualizado: ")+s.laudo});
+  s.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:pedeLoja
+      ? ("Avaliação do técnico da loja · condições de chegada: "+cond+" · diagnóstico: "+diagLoja)
+      : ((primeiro?"Diagnóstico lançado: ":"Diagnóstico atualizado: ")+s.laudo)});
   /* o status anda por botão: lançado o diagnóstico, a OS está Em avaliação (09/10) */
   var undoDiag=(["aberta","agEquip"].indexOf(sitDaOS(s))>=0)
     ? aplicarSitOS(s,"avaliacao","diagnóstico lançado") : function(){};
@@ -64428,6 +64521,8 @@ async function salvarDiagnosticoOS__corpo(){
   catch(eGr){
     undoDiag();s.historico.pop();
     if(primeiro){s.diagnosticoEm="";s.diagnosticoPor="";}
+    /* v660: a avaliação da loja também volta ao que era */
+    if(pedeLoja){if(antesAvL)s.avaliacaoLoja=antesAvL;else delete s.avaliacaoLoja;s.laudo=antesLaudo;}
     return avisarRecusaBanco("os_alerta",eGr,"O diagnóstico continua aqui na tela — tente de novo.");
   }
   /* A ATIVIDADE DO ATENDENTE NÃO NASCE MAIS AQUI (v350, pedido dele): quando o diagnóstico é
@@ -64435,9 +64530,11 @@ async function salvarDiagnosticoOS__corpo(){
      falar com o cliente sem ter os valores. Quem chama o atendente agora é o botão
      "Concluir o orçamento e avisar o atendente", no fim da lista de peças. */
   $("os_alerta").innerHTML="";
-  toast(primeiro
-    ? "Diagnóstico salvo. Agora lance as peças e os serviços com o preço e toque em Concluir o orçamento."
-    : "Diagnóstico atualizado.");
+  toast(pedeLoja
+    ? "Avaliação da loja salva. Agora lance as peças e os serviços com o preço e toque em Concluir o orçamento."
+    : (primeiro
+      ? "Diagnóstico salvo. Agora lance as peças e os serviços com o preço e toque em Concluir o orçamento."
+      : "Diagnóstico atualizado."));
   abrirOS(s);renderOS();render();
   setTimeout(function(){try{$("os_blocoPecas").scrollIntoView({block:"start"});}catch(e){}},60);
 }
@@ -64453,6 +64550,14 @@ function renderConcluirPecas(o){
   box.hidden=true;nota.innerHTML="";
   if(!o||!o.id)return;
   if(o.local==="externo"||osFechada(o))return;      /* externo não tem orçamento (v318) */
+  /* v660: sem a avaliação do técnico da loja, o botão de concluir o orçamento não aparece */
+  var faltaAvL=false;try{faltaAvL=faltaAvaliacaoLojaOS(o);}catch(eFa){faltaAvL=false;}
+  if(faltaAvL){
+    nota.innerHTML='<div class="note warn"><b>Esta OS espera a avaliação de '+esc(donoTecOS(o))+
+      ".</b> As peças e os serviços entram depois das condições em que o aparelho chegou e do "+
+      "diagnóstico do técnico da loja.</div>";
+    return;
+  }
   var itens=(o.itensOS||[]).filter(function(i){return !i.orcamentoOS;});
   if(o.pecasProntasEm){
     nota.innerHTML='<div class="note ok"><b>Orçamento concluído pelo técnico</b> em '+
@@ -64480,6 +64585,12 @@ async function concluirPecasOS(){
   var o=editandoOS;if(!o)return;
   if(recusaEtapaOS(o,etapaPecasOS(o)))return;
   if(!podeTecnicoOS(o)){toast("Só o técnico responsável ("+(o.tecnico||"—")+") conclui o orçamento.");return;}
+  /* v660: na OS que veio do externo, a avaliação do técnico da loja vem antes */
+  if(faltaAvaliacaoLojaOS(o)){
+    $("os_alerta").innerHTML='<div class="note crit"><b>Escreva primeiro a sua avaliação.</b> '+
+      "As condições em que o aparelho chegou e o seu diagnóstico são obrigatórios nesta OS.</div>";
+    return;
+  }
   if(!o.diagnosticoEm){
     $("os_alerta").innerHTML='<div class="note crit"><b>Salve o diagnóstico antes.</b> O atendente precisa dele para falar com o cliente.</div>';
     return;
@@ -65043,6 +65154,30 @@ async function confirmarCanhotoOS__corpo(){
   abrirOS(o);renderOS();render();
   avisoVerde("Canhoto confirmado na OS "+o.numero+". Agora escolha o técnico que vai mexer no aparelho.");
 }
+/* v660: a avaliação do técnico da loja dentro do cartão "Avaliação técnica" */
+function renderAvalLojaOS(){
+  var o=editandoOS,w=$("os_avalLoja");if(!w)return;
+  var pede=false;try{pede=pedeAvaliacaoLoja(o);}catch(e){pede=false;}
+  w.hidden=!pede;
+  /* nessas OS o "Problema encontrado" sai da frente: o do campo está na nota, só para leitura, e
+     o da loja é o campo próprio abaixo dela. O valor continua gravado na OS, como sempre. */
+  var fl=$("os_laudoCampo");if(fl)fl.hidden=pede;
+  if(!pede)return;
+  var lc=o.laudoCampo||{},av=o.avaliacaoLoja||null;
+  var n=$("os_avalCampoNota");
+  if(n)n.innerHTML='<div class="note"><b>O que '+esc(o.tecnicoCampo||lc.por||"o técnico de campo")+
+      " encontrou na casa do cliente:</b> "+esc(lc.texto||"—")+
+      (lc.infoTec?" · Observações dele: "+esc(lc.infoTec):"")+
+      (lc.em?" · "+esc(dataBR(lc.em)):"")+"</div>"+
+    (av&&av.em
+      ? '<div class="note ok"><b>Avaliação do técnico da loja</b> em '+esc(dataBR(av.em))+
+        (av.hora?" às "+esc(av.hora):"")+" por "+esc(av.por||"")+".</div>"
+      : '<div class="note warn os-instrucao"><b>Escreva a sua avaliação.</b> As condições em que o '+
+        "aparelho chegou e o seu diagnóstico são obrigatórios — sem os dois, a etapa de peças e "+
+        "serviços não abre.</div>");
+  var c=$("os_avCond");if(c)c.value=(av&&av.condicoes)||"";
+  var d=$("os_avDiag");if(d)d.value=(av&&av.diagnostico)||"";
+}
 function renderTecLojaOS(){
   var o=editandoOS,sec=$("os_secTecLoja");if(!sec)return;
   var mostra=veioDeExternaOS(o)&&!osFechada(o);
@@ -65301,6 +65436,158 @@ async function concluirSaidaOS__corpo(){
   avisoVerde("OS "+o.numero+" "+(recusa?"encerrada recusada":"entregue")+": "+def.feito+
     ". A custódia do aparelho foi encerrada.");
 }
+/* ================= v660 (07/12): CANCELAR OS PASSA PELO ADMINISTRADOR =================
+   Até aqui o botão "Cancelar OS" não conferia ninguém: qualquer pessoa que abrisse a tela de OS
+   cancelava, só informando o motivo. Pela regra dele, agora **qualquer pessoa PEDE** e **só o
+   Administrador cancela**. O pedido fica na OS (`cancelPedido`), a OS NÃO muda de situação e
+   continua andando; o Administrador aprova (e aí a OS é cancelada pelo caminho de sempre, pela
+   `aplicarSitOS`) ou recusa, com motivo, e quem pediu é avisado no sino. O Administrador continua
+   podendo cancelar direto, sem pedido. OS fechada não recebe pedido. */
+function cancelPedidoAberto(o){
+  var c=o&&o.cancelPedido;
+  return (c&&!c.resolvidoEm)?c:null;
+}
+function renderCancelOS(){
+  var w=$("os_cancelNota");if(!w)return;
+  var o=editandoOS;
+  if(!o){w.innerHTML="";return;}
+  var c=null;try{c=cancelPedidoAberto(o);}catch(e){c=null;}
+  var r=o.cancelRecusa||null;
+  var adm=false;try{adm=ehAdministrador();}catch(eA){adm=false;}
+  w.innerHTML=c
+    ? '<div class="note crit"><b>Cancelamento pedido por '+esc(c.por||"")+" — aguardando o administrador.</b>"+
+      (c.motivo?" Motivo: "+esc(c.motivo):"")+(c.em?" · "+esc(dataBR(c.em))+(c.hora?" às "+esc(c.hora):""):"")+
+      (adm?" Aprove ou recuse nos botões do fim desta OS.":"")+"</div>"
+    : (r&&!o.cancelPedido
+      ? ""
+      : (r
+        ? '<div class="note warn"><b>Último pedido de cancelamento recusado</b> por '+esc(r.por||"")+
+          (r.em?" em "+esc(dataBR(r.em)):"")+(r.motivo?" · "+esc(r.motivo):"")+".</div>"
+        : ""));
+}
+/* o pedido de quem não é Administrador */
+function pedirCancelamentoOS(){return gravacaoSegura("pedirCancelamentoOS",{},pedirCancelamentoOS__corpo,this,arguments);}
+async function pedirCancelamentoOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  if(osFechada(o)){toast("Esta OS já está fechada: não há o que cancelar.");return;}
+  if(cancelPedidoAberto(o)){
+    toast("Já existe um pedido de cancelamento desta OS, de "+(o.cancelPedido.por||"")+", esperando o administrador.");
+    return;
+  }
+  var m=prompt("Pedir o cancelamento da OS "+o.numero+". Por quê?");
+  if(m===null)return;
+  m=String(m||"").trim();
+  if(!m){
+    $("os_alerta").innerHTML='<div class="note crit"><b>Escreva o motivo do pedido de cancelamento.</b> É ele que o administrador vai ler.</div>';
+    return;
+  }
+  var antes=o.cancelPedido||null,nH=(o.historico||[]).length;
+  o.cancelPedido={por:usuarioAtual,em:hojeISO(),hora:agoraHM(),motivo:m};
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:"Cancelamento pedido por "+usuarioAtual+" · "+m+" — aguardando o administrador"});
+  try{await gravaConf("ordens",o);}
+  catch(e){
+    if(antes)o.cancelPedido=antes;else delete o.cancelPedido;
+    if((o.historico||[]).length>nH)o.historico.length=nH;
+    return avisarRecusaBanco("os_alerta",e,"O pedido NÃO foi registrado — tente de novo.");
+  }
+  try{renderSino();}catch(eS){}
+  abrirOS(o);renderOS();render();
+  avisoVerde("Pedido de cancelamento da OS "+o.numero+" registrado. A OS continua andando até um administrador decidir.");
+}
+/* o cancelamento em si: SÓ o Administrador, e a trava vale por dentro */
+function cancelarOSAdm(motivoPronto){return gravacaoSegura("cancelarOSAdm",{},cancelarOSAdm__corpo,this,arguments);}
+async function cancelarOSAdm__corpo(motivoPronto){
+  var o=editandoOS;if(!o)return false;
+  if(!ehAdministrador()){
+    toast("Só um administrador cancela a OS. Use \"Pedir cancelamento\" — o administrador decide.");
+    return false;
+  }
+  if(sitDaOS(o)==="cancelada"){toast("Esta OS já está cancelada.");return false;}
+  var m=motivoPronto;
+  if(!m){
+    var p=prompt("Cancelar a OS "+o.numero+". Por quê?");
+    if(p===null)return false;
+    m=String(p||"").trim()||"sem motivo informado";
+  }
+  var undoCan=aplicarSitOS(o,"cancelada",m);
+  try{await gravaConf("ordens",o);}
+  catch(eGr){
+    undoCan();
+    avisarRecusaBanco("os_alerta",eGr,"A OS NÃO foi cancelada — tente de novo.");abrirOS(o);return false;}
+  try{renderSino();}catch(eS){}
+  abrirOS(o);renderOS();render();
+  toast("OS "+o.numero+" cancelada.");
+  return true;
+}
+function aprovarCancelamentoOS(){return gravacaoSegura("aprovarCancelamentoOS",{},aprovarCancelamentoOS__corpo,this,arguments);}
+async function aprovarCancelamentoOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  if(!ehAdministrador()){toast("Só um administrador aprova o cancelamento.");return;}
+  var c=cancelPedidoAberto(o);
+  if(!c){toast("Esta OS não tem pedido de cancelamento esperando.");return;}
+  if(!confirm("Aprovar o cancelamento da OS "+o.numero+"?\n\nPedido por "+(c.por||"")+": "+(c.motivo||"")))return;
+  /* o pedido é marcado ANTES, para a aprovação já gravar tudo de uma vez; recusado pelo banco,
+     a `cancelarOSAdm` desfaz a situação e aqui a marca volta atrás */
+  var antes={r:c.resolvidoEm,p:c.resolvidoPor,res:c.resultado};
+  c.resolvidoEm=hojeISO();c.resolvidoHora=agoraHM();c.resolvidoPor=usuarioAtual;c.resultado="aprovado";
+  o.historico=o.historico||[];
+  var nH=o.historico.length;
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:"Cancelamento pedido por "+(c.por||"")+" aprovado por "+usuarioAtual});
+  var ok=await cancelarOSAdm((c.motivo||"sem motivo informado")+" · pedido por "+(c.por||"")+
+    " e aprovado por "+usuarioAtual);
+  if(!ok){
+    c.resolvidoEm=antes.r;c.resolvidoHora="";c.resolvidoPor=antes.p;c.resultado=antes.res;
+    if(o.historico.length>nH)o.historico.length=nH;
+    try{abrirOS(o);}catch(e){}
+    return;
+  }
+  avisoVerde("OS "+o.numero+" cancelada: pedido de "+(c.por||"")+" aprovado.");
+}
+function recusarCancelamentoOS(){return gravacaoSegura("recusarCancelamentoOS",{},recusarCancelamentoOS__corpo,this,arguments);}
+async function recusarCancelamentoOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  if(!ehAdministrador()){toast("Só um administrador recusa o pedido de cancelamento.");return;}
+  var c=cancelPedidoAberto(o);
+  if(!c){toast("Esta OS não tem pedido de cancelamento esperando.");return;}
+  var p=prompt("Recusar o pedido de cancelamento de "+(c.por||"")+" na OS "+o.numero+". Por quê?");
+  if(p===null)return;
+  var m=String(p||"").trim();
+  if(!m){
+    $("os_alerta").innerHTML='<div class="note crit"><b>Escreva o motivo da recusa.</b> É ele que volta para quem pediu.</div>';
+    return;
+  }
+  var antesC=JSON.parse(JSON.stringify(c)),antesR=o.cancelRecusa||null,nH=(o.historico||[]).length;
+  c.resolvidoEm=hojeISO();c.resolvidoHora=agoraHM();c.resolvidoPor=usuarioAtual;
+  c.resultado="recusado";c.motivoRecusa=m;
+  /* o aviso volta para quem pediu, no sino dele, até ele abrir a OS (como o aviso do orçamento) */
+  o.cancelRecusa={quemPediu:c.por||"",por:usuarioAtual,em:hojeISO(),hora:agoraHM(),motivo:m,visto:false};
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:"Cancelamento pedido por "+(c.por||"")+" em "+dataBR(c.em||"")+" RECUSADO por "+usuarioAtual+" · "+m});
+  try{await gravaConf("ordens",o);}
+  catch(e){
+    Object.keys(c).forEach(function(k){if(!(k in antesC))delete c[k];});Object.assign(c,antesC);
+    if(antesR)o.cancelRecusa=antesR;else delete o.cancelRecusa;
+    if((o.historico||[]).length>nH)o.historico.length=nH;
+    return avisarRecusaBanco("os_alerta",e,"A recusa NÃO foi registrada — tente de novo.");
+  }
+  try{renderSino();}catch(eS){}
+  abrirOS(o);renderOS();render();
+  avisoVerde("Pedido de cancelamento recusado. "+(c.por||"Quem pediu")+" foi avisado no sino, com o motivo.");
+}
+/* quem pediu abre a OS pelo sino: o aviso da recusa fica visto */
+async function verRecusaCancelOS(o){
+  try{ir("os");abrirOS(o);}catch(e){}
+  var r=o&&o.cancelRecusa;
+  if(r&&r.visto===false&&r.quemPediu===usuarioAtual){
+    r.visto=true;r.vistoEm=hojeISO()+" "+agoraHM();
+    try{await gravaConf("ordens",o);}catch(e){}
+    try{renderSino();}catch(e){}
+  }
+}
 /* ---------- A RESPOSTA DO CLIENTE: recusa e devolução (etapa do atendente) ---------- */
 async function recusarOrcamentoOS(){
   var o=editandoOS;if(!o)return;
@@ -65383,7 +65670,13 @@ function orcamentoOS(){
         '<div style="text-align:right"><div class="osnum">OS '+o.numero+"</div>"+
         '<div style="font-size:11.5px;color:#5A6875">'+esc(EMPRESA.razao||nomeLoja())+"</div></div></div>"+
       lin("Cliente",o.cliente)+lin("Telefone",o.tel)+lin("Equipamento",o.equipamento)+lin("Número de série",o.serie)+
-      lin("Alegação do cliente",o.defeito)+lin("Problema encontrado",o.laudo)+lin("Reparo necessário",o.reparo)+
+      lin("Alegação do cliente",o.defeito)+
+      /* v660: a OS que veio do externo mostra o laudo do campo e a avaliação da loja, sem tirar
+         nenhum dos dois */
+      (o.laudoCampo?lin("O técnico de campo encontrou",(o.laudoCampo.texto||"")+
+        (o.laudoCampo.por?" ("+o.laudoCampo.por+")":"")):"")+
+      ((o.avaliacaoLoja&&o.avaliacaoLoja.condicoes)?lin("Condições em que o aparelho chegou",o.avaliacaoLoja.condicoes):"")+
+      lin(o.avaliacaoLoja?"Diagnóstico do técnico da loja":"Problema encontrado",o.laudo)+lin("Reparo necessário",o.reparo)+
       (o.pecasNec?lin("Peças necessárias",o.pecasNec):"")+(o.infoTec?lin("Informações técnicas",o.infoTec):"")+lin("Técnico",o.tecnico)+
       '<table style="width:100%;border-collapse:collapse;margin:14px 0 6px;font-size:12.5px">'+
         '<thead><tr><th '+td+'>Peça ou produto</th><th '+tdn+'>Qtd</th><th '+tdn+'>Unitário</th><th '+tdn+">Subtotal</th></tr></thead><tbody>"+
@@ -65480,7 +65773,12 @@ function fichaOS(){
     '<div class="peca">'+
       '<div class="os-cab">'+cabecalhoEmpresaDoc()+"</div>"+
       titulo("Ficha do equipamento","Prender no produto",true)+
-      '<div class="lins">'+comum+lin("Técnico",o.tecnico)+(o.laudo?lin("Laudo",o.laudo,true,true):"")+"</div>"+
+      '<div class="lins">'+comum+lin("Técnico",o.tecnico)+
+        /* v660: na OS que veio do externo a ficha leva as três coisas */
+        ((o.laudoCampo&&o.laudoCampo.texto)?lin("O técnico de campo encontrou",
+          o.laudoCampo.texto+(o.laudoCampo.por?" ("+o.laudoCampo.por+")":""),true,true):"")+
+        ((o.avaliacaoLoja&&o.avaliacaoLoja.condicoes)?lin("Condições de chegada",o.avaliacaoLoja.condicoes,true,true):"")+
+        (o.laudo?lin(o.avaliacaoLoja?"Diagnóstico da loja":"Laudo",o.laudo,true,true):"")+"</div>"+
     "</div>"+
     '<div class="tesoura"><span>✂ recorte aqui</span></div>'+
     '<div class="canhoto">'+
@@ -68563,7 +68861,13 @@ function htmlFichaOS(o,p){
   function par(r,v){return "<span>"+esc(r)+"</span><span>"+(v==null||v===""?"—":v)+"</span>";}
   function cx(tit,corpo,cresce){
     return '<div class="os-cx"'+(cresce?' style="flex:1 1 auto"':"")+'><div class="tit">'+esc(tit)+"</div>"+corpo+"</div>";}
-  var infoTec=[o.laudo,o.reparo,o.infoTec].filter(function(t){return (t||"").trim();}).join("\n");
+  /* v660: na OS que veio do atendimento externo entram também o que o técnico de campo encontrou
+     e as condições em que o aparelho chegou à loja — sem tirar nada do que já saía */
+  var infoTec=[
+    (o.laudoCampo&&o.laudoCampo.texto)?("O técnico de campo encontrou: "+o.laudoCampo.texto+
+      (o.laudoCampo.por?" ("+o.laudoCampo.por+")":"")):"",
+    (o.avaliacaoLoja&&o.avaliacaoLoja.condicoes)?("Condições em que o aparelho chegou: "+o.avaliacaoLoja.condicoes):"",
+    o.laudo,o.reparo,o.infoTec].filter(function(t){return (t||"").trim();}).join("\n");
   /* atendimento interno: acessórios e avarias da entrada saem sempre (regra dele, 20/09);
      no externo o aparelho fica com o cliente e não há entrada na loja (v184) */
   var entrada=o.local==="externo"?"":
@@ -80621,6 +80925,32 @@ function pendenciasMF(){
         ir:function(){verAvisoTecOrcOS(o);}});
     });
   }catch(eOo){console.warn("pend orçamento OS",eOo);}
+  /* v660 (regra dele): a OS com CANCELAMENTO PEDIDO espera o Administrador — só da empresa que
+     ele está vendo. E a recusa volta para quem pediu, no sino dele, até ele abrir a OS. */
+  try{
+    if(ehAdministrador())ordens.forEach(function(o){
+      if(!o||(o.loja&&o.loja!==lojaAtual))return;
+      var c=cancelPedidoAberto(o);
+      if(!c)return;
+      põe({chave:"oscan:"+o.id,icone:"🚫",titulo:"OS "+o.numero+": cancelamento pedido",
+        texto:(c.por||"Alguém")+" pediu o cancelamento · "+(c.motivo||"sem motivo escrito")+
+          ". Aprove ou recuse na OS.",
+        quando:String(c.em||""),
+        ir:function(){try{ir("os");abrirOS(o);}catch(e){}}});
+    });
+  }catch(eCn){console.warn("pend cancelamento de OS",eCn);}
+  try{
+    ordens.forEach(function(o){
+      if(!o||(o.loja&&o.loja!==lojaAtual))return;
+      var r=o.cancelRecusa;
+      if(!r||r.visto!==false||r.quemPediu!==usuarioAtual)return;
+      põe({chave:"oscanrec:"+o.id+":"+String(r.em||""),icone:"↩",
+        titulo:"OS "+o.numero+": o cancelamento foi recusado",
+        texto:(r.por||"O administrador")+" recusou o seu pedido · "+(r.motivo||"sem motivo escrito"),
+        quando:String(r.em||""),
+        ir:function(){verRecusaCancelOS(o);}});
+    });
+  }catch(eCr){console.warn("pend recusa de cancelamento",eCr);}
   /* v517: pedido cancelado com o frete da loja já pago — o Administrador decide o que fazer */
   try{
     if(ehAdministrador())pedidos.forEach(function(p){
