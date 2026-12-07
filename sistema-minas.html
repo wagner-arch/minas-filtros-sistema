@@ -4237,6 +4237,8 @@ img{max-width:100%}
         <!-- v660: o pedido de cancelamento esperando o Administrador. Fica FORA dos cartões de
              etapa, acima de todos, porque é aviso da OS inteira e não de uma etapa. -->
         <div id="os_cancelNota"></div>
+        <!-- v661: a OS fechada cujo pedido ainda pode ser corrigido (ou que já foi aprovado) -->
+        <div id="os_pedCorrNota"></div>
         <!-- os cartões de etapa; montarCartoesOS() move as seções abaixo para dentro deles -->
         <div id="os_cartoes"></div>
         <div class="os-etapas" id="os_etapas" hidden></div>
@@ -57106,6 +57108,19 @@ function desenharAssinaturaSalva(src){
    salvarPedido — este ramo entra depois delas. */
 async function aplicarEdicaoPedido(cli,r,solDesc){
   var p=pedEditando;if(!p)return null;
+  /* v661: a correção que veio do botão da OS FECHADA confere de novo ANTES de mexer em nada — o
+     financeiro pode ter aprovado a venda enquanto esta tela estava aberta. Só este caminho passa
+     por aqui: a edição normal do pedido continua igual. */
+  if(CORR_PED_OS&&CORR_PED_OS.pedidoId===p.id){
+    var rzOS="";
+    try{rzOS=recusaCorrecaoPedidoOS(p);}catch(eRz){rzOS="";}
+    if(rzOS){
+      CORR_PED_OS=null;
+      $("v_alerta").innerHTML='<div class="note crit"><b>'+esc(rzOS)+"</b> A correção NÃO foi gravada.</div>";
+      toast(rzOS);
+      return null;
+    }
+  }
   var descAut0=descontoDaAutorizacao(p);   /* antes de trocar os itens (v532) */
   var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
   var assNova=assinaturaParaDoc();
@@ -57198,6 +57213,8 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   try{await criarReqsDaVenda(p);}catch(eRv){console.warn("requisição da venda",eRv);}
   /* v515: renegociado sem a troca → a sucata volta ao cliente; com troca nova → a sucata entra */
   try{await ajustarSucataDoPedido(p,"pedido renegociado sem a troca");}catch(eSc){console.warn("sucata",eSc);}
+  /* v661: veio do botão "Corrigir o pedido desta OS" → a OS fechada registra o que mudou */
+  try{await registrarCorrecaoPedidoOS(p);}catch(eCo){console.warn("histórico da OS",eCo);}
   var alvo=p;
   pedEditando=null;
   try{limparPedido();}catch(e){}
@@ -62795,6 +62812,14 @@ function calcOS(){
     var admOS=false;try{admOS=ehAdministrador();}catch(eAo){admOS=false;}
     var pedCanOS=null;try{pedCanOS=cancelPedidoAberto(editandoOS);}catch(ePc){pedCanOS=null;}
     var fechOS=false;try{fechOS=osFechada(editandoOS);}catch(eFo){fechOS=false;}
+    /* v661: OS fechada com pedido — corrigir antes da aprovação, ou reabrir depois dela */
+    try{
+      var rCp=corrigirPedidoOS(editandoOS);
+      if(rCp.tem&&!rCp.aprovado&&rCp.pode)
+        ac+='<button class="btn" type="button" id="osCorrigirPed">Corrigir o pedido desta OS</button>';
+      if(rCp.tem&&rCp.aprovado&&rCp.reabrir)
+        ac+='<button class="btn ghost" type="button" id="osReabrirPed">Reabrir a venda desta OS</button>';
+    }catch(eCp){console.warn("corrigir o pedido da OS",eCp);}
     /* o botão é UM só, com o id de sempre: o que muda é o nome e o que ele faz */
     var podeCanOS=admOS?(editandoOS.status!=="cancelada"):(!fechOS&&!pedCanOS);
     if(podeCanOS)
@@ -63114,6 +63139,9 @@ function ligarAcoesOS(){
   });
   on("osCancelAprovar",aprovarCancelamentoOS);
   on("osCancelRecusar",recusarCancelamentoOS);
+  /* v661: o pedido da OS fechada */
+  on("osCorrigirPed",abrirCorrecaoPedidoOS);
+  on("osReabrirPed",abrirReaberturaPedidoOS);
 }
 /* ---------- OS em etapas (pedido do Wagner, 14/09) ----------
    1 Abertura (quem atende abre) → 2 Diagnóstico técnico (o técnico, com a OS aberta) → 3 Valores (mão de obra,
@@ -64463,6 +64491,7 @@ function ajustarEtapasOS(){
   try{renderCanhotoOS();}catch(e){console.warn("canhoto",e);}
   try{renderAvalLojaOS();}catch(e){console.warn("avaliação da loja",e);}
   try{renderCancelOS();}catch(e){console.warn("cancelamento pedido",e);}
+  try{renderCorrPedOS();}catch(e){console.warn("corrigir o pedido da OS",e);}
   try{renderTecLojaOS();}catch(e){console.warn("técnico da loja",e);}
   try{renderSaidaOS();}catch(e){console.warn("saída do aparelho",e);}
   try{renderExecucaoOS();}catch(e){console.warn("execução",e);}
@@ -65587,6 +65616,117 @@ async function verRecusaCancelOS(o){
     try{await gravaConf("ordens",o);}catch(e){}
     try{renderSino();}catch(e){}
   }
+}
+/* ================= v661 (07/12): CORRIGIR O PEDIDO DE UMA OS FECHADA =================
+   O técnico encerra a OS externa e lança o pagamento na forma errada. A OS fica "Entregue
+   (finalizada)" e o pedido dela, "Aguardando aprovação financeira" — mas pela OS não havia mais
+   como abrir o pedido para corrigir, e o único caminho era achar o pedido na tela de Pedidos.
+   Agora a OS fechada que tem pedido mostra o caminho, e ele é o QUE JÁ EXISTE:
+   · pedido ainda NÃO aprovado e a pessoa pode editar pedido antes da aprovação (`editavel`, a
+     mesma conta do botão "Editar o pedido" da tela de Pedidos) → "Corrigir o pedido desta OS",
+     que abre o MESMO editor de sete etapas (`abrirPedidoParaEditar`). Nada de outro editor: o
+     depreciado, a trava da v658, o estoque, a comissão e a Aprovação Financeira seguem iguais;
+   · pedido JÁ aprovado → quem pode reabrir venda encerrada vê "Reabrir a venda desta OS", que
+     leva ao reabrir que já existe (`abrirReabertura`); quem não pode vê só o aviso.
+   A OS NÃO muda de situação em nenhum dos dois casos: ela só ganha uma linha no histórico dizendo
+   o que mudou no pedido. */
+var CORR_PED_OS=null;
+function resumoFormasPed(p){
+  var l=((p&&p.formas)||[]).map(function(f){
+    return String(f.forma||f.tipo||"—")+" "+BRL(+f.valor||0);});
+  return l.length?l.join(" + "):"sem forma de pagamento";
+}
+/* a OS fechada que tem pedido: o que a tela mostra e quem pode o quê */
+function corrigirPedidoOS(o){
+  var r={tem:false,ped:null,aprovado:false,pode:false,reabrir:false};
+  if(!o||!o.pedidoId)return r;
+  if(!osFechada(o)||sitDaOS(o)==="cancelada")return r;
+  var p=null;try{p=pedidoDaOS(o);}catch(e){p=null;}
+  if(!p)return r;
+  /* separação das empresas: ninguém corrige pedido da outra */
+  if(p.loja&&p.loja!==lojaAtual)return r;
+  r.tem=true;r.ped=p;
+  try{r.aprovado=pedidoAprovado(p);}catch(eA){r.aprovado=false;}
+  if(r.aprovado){
+    /* a permissão que ele citou ("Reabrir e alterar venda encerrada") mais quem já alcançava o
+       reabrir na tela de Pedidos, que é a gestão — assim ninguém perde o que já tinha */
+    try{r.reabrir=pode("reabrirVenda")||ehGestor();}catch(eR){r.reabrir=false;}
+  }else{
+    try{r.pode=editavel(p);}catch(eE){r.pode=false;}
+  }
+  return r;
+}
+/* a conferência de novo, na hora de gravar: o financeiro pode ter aprovado com a tela aberta */
+function recusaCorrecaoPedidoOS(p){
+  if(!p)return "O pedido desta OS não foi encontrado.";
+  if(p.loja&&p.loja!==lojaAtual)return "Este pedido é da outra empresa.";
+  var ap=false;try{ap=pedidoAprovado(p);}catch(e){ap=false;}
+  if(ap)return "O financeiro aprovou esta venda enquanto a tela estava aberta — agora só o Financeiro reabre.";
+  var ed=false;try{ed=editavel(p);}catch(e2){ed=false;}
+  if(!ed)return "Você não pode mais alterar este pedido.";
+  return "";
+}
+function renderCorrPedOS(){
+  var w=$("os_pedCorrNota");if(!w)return;
+  var o=editandoOS;
+  if(!o){w.innerHTML="";return;}
+  var r=corrigirPedidoOS(o);
+  if(!r.tem){w.innerHTML="";return;}
+  var p=r.ped;
+  w.innerHTML=r.aprovado
+    ? '<div class="note'+(r.reabrir?" warn":"")+'"><b>Venda já aprovada pelo financeiro'+
+      (p.aprovadoPor?" por "+esc(p.aprovadoPor):"")+(p.aprovadoEm?" em "+esc(dataBR(p.aprovadoEm)):"")+
+      ".</b> "+(r.reabrir
+        ? "Para corrigir o pedido "+esc(String(p.numero))+", reabra a venda — os recebimentos que já estão no caixa são tratados na nova aprovação."
+        : "Só o Financeiro pode reabrir.")+"</div>"
+    : '<div class="note warn"><b>O pedido '+esc(String(p.numero))+" desta OS ainda não foi aprovado pelo financeiro.</b> "+
+      (r.pode
+        ? "Dá para corrigir a forma de pagamento, as parcelas, os itens e os valores: ele volta às sete etapas, com tudo preenchido, e segue para a Aprovação Financeira. A OS continua fechada."
+        : "Só quem participa desta venda ou a gestão pode corrigi-lo.")+
+      "<br>Pagamento lançado: "+esc(resumoFormasPed(p))+" · total "+BRL(p.total)+"</div>";
+}
+function abrirCorrecaoPedidoOS(){
+  var o=editandoOS;if(!o)return;
+  var r=corrigirPedidoOS(o);
+  if(!r.tem){toast("Esta OS não tem pedido para corrigir.");return;}
+  if(r.aprovado){
+    toast("A venda desta OS já foi aprovada pelo financeiro — agora só o Financeiro reabre.");
+    return;
+  }
+  var rz=recusaCorrecaoPedidoOS(r.ped);
+  if(rz){toast(rz);return;}
+  /* o que vale para o histórico da OS depois, com o de → para */
+  CORR_PED_OS={osId:o.id,pedidoId:r.ped.id,numero:r.ped.numero,
+    formas:resumoFormasPed(r.ped),total:+r.ped.total||0};
+  try{abrirPedidoParaEditar(r.ped);}
+  catch(e){CORR_PED_OS=null;console.warn("abrir o pedido da OS",e);toast("Não foi possível abrir o pedido para corrigir.");}
+}
+function abrirReaberturaPedidoOS(){
+  var o=editandoOS;if(!o)return;
+  var r=corrigirPedidoOS(o);
+  if(!r.tem||!r.aprovado){toast("Esta OS não tem venda aprovada para reabrir.");return;}
+  if(!r.reabrir){toast("Só o Financeiro pode reabrir uma venda já aprovada.");return;}
+  try{ir("pedidos");abrirPedido(r.ped);abrirReabertura(r.ped);}
+  catch(e){console.warn("reabrir a venda da OS",e);toast("Não foi possível abrir a reabertura desta venda.");}
+}
+/* chamada no fim da edição do pedido, SÓ quando ela veio pelo botão da OS fechada: a OS registra
+   no histórico dela o que mudou. A OS não muda de situação nem de status. */
+async function registrarCorrecaoPedidoOS(p){
+  var m=CORR_PED_OS;
+  if(!m||!p||m.pedidoId!==p.id)return;
+  CORR_PED_OS=null;
+  var o=ordens.filter(function(x){return x.id===m.osId;})[0];
+  if(!o)return;
+  var dep=[],fNovo=resumoFormasPed(p);
+  if(m.formas!==fNovo)dep.push("forma de pagamento: "+m.formas+" → "+fNovo);
+  if(Math.round((+m.total||0)*100)!==Math.round((+p.total||0)*100))
+    dep.push("total: "+BRL(m.total)+" → "+BRL(p.total));
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:"Pedido corrigido depois do fechamento · pedido "+(p.numero||"")+
+      (dep.length?" · "+dep.join(" · "):" · sem mudança na forma de pagamento nem no total")});
+  try{await gravaConf("ordens",o);}
+  catch(e){console.warn("histórico da OS corrigida",e);}
 }
 /* ---------- A RESPOSTA DO CLIENTE: recusa e devolução (etapa do atendente) ---------- */
 async function recusarOrcamentoOS(){
@@ -85507,7 +85647,17 @@ function ligar(){
   /* o documento do cliente: a ficha da OS em A4 deitada (v186) */
   $("osPdfOS").onclick=async function(){if(osNovaSemAtiv())return;var o=await salvarOS();if(o)abrirDocFichaOS(o,pedidoDaOS(o));};
   /* envio da OS em PDF: salva, mostra a ficha que vai e começa a gerar no botão da ficha */
-  $("osZap").onclick=async function(){if(osNovaSemAtiv())return;var o=await salvarOS();if(!o)return;fichaOS();enviarOSWhatsApp(o,$("osImpZap"));};
+  /* v661 (regra dele): o envio continua valendo com a OS FECHADA. O botão já aparecia, mas o
+     clique passava pelo `salvarOS`, que reescreve a OS inteira a partir dos campos da tela — numa
+     OS encerrada isso não tem por que acontecer (e a validação da abertura pode nem deixar
+     enviar). Fechada, a ficha e o envio saem do que está GRAVADO; aberta, nada muda. */
+  $("osZap").onclick=async function(){
+    if(osNovaSemAtiv())return;
+    var o=editandoOS,fech=false;
+    try{fech=!!o&&osFechada(o);}catch(eF){fech=false;}
+    if(!fech){o=await salvarOS();if(!o)return;}
+    fichaOS();enviarOSWhatsApp(o,$("osImpZap"));
+  };
   $("osImpZap").onclick=function(){if(editandoOS)enviarOSWhatsApp(editandoOS,this);};
   $("os_nome").oninput=function(){osCli=null;$("os_achou").innerHTML="";$("os_end").readOnly=false;$("os_cidade").readOnly=false;
     try{marcarLocalOS();}catch(e){}buscarClienteOS();};
