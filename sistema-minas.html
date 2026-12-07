@@ -4372,6 +4372,31 @@ img{max-width:100%}
           </div>
         </div>
 
+        <!-- v659 (07/12, regra dele): A OS EXTERNA QUE VIRA OS NA LOJA. O técnico que leva o
+             aparelho da casa do cliente para a loja devolve a OS para quem o agendou, e essa
+             pessoa tem duas etapas novas antes de a OS andar para o técnico da loja: prender o
+             canhoto no purificador e escolher o técnico que vai mexer nele. As duas só aparecem
+             na OS que passou pelo "Levei o equipamento para a loja" DEPOIS desta versão — é o
+             `virouInternaEm` que as liga. -->
+        <div class="sect" id="os_secCanhoto" hidden>
+          <p class="sect-t">Canhoto no purificador</p>
+          <div id="os_canhNota"></div>
+          <div class="actions" style="justify-content:flex-start">
+            <button class="btn" type="button" id="osCanhoto">Coloquei o canhoto no purificador</button>
+            <button class="btn ghost" type="button" id="osCanhImp">Imprimir a ficha e o canhoto</button>
+          </div>
+        </div>
+
+        <div class="sect" id="os_secTecLoja" hidden>
+          <p class="sect-t">Técnico da loja</p>
+          <div id="os_tlNota"></div>
+          <div class="fld" id="os_tlCampo"><label for="os_tlResp">Técnico que vai mexer no aparelho</label>
+            <select id="os_tlResp"></select></div>
+          <div class="actions" style="justify-content:flex-start">
+            <button class="btn" type="button" id="osTecLoja">Definir o técnico da loja</button>
+          </div>
+        </div>
+
         <!-- ATENDIMENTO EM CAMPO: a tela que o técnico vê na casa do cliente (regra do Wagner, 18/09:
              "está muito extensa para a operação do técnico em campo... tem que ser simples") -->
         <div class="sect" id="os_secCampo" hidden>
@@ -4536,6 +4561,18 @@ img{max-width:100%}
             <div class="fld"><label for="os_pagto">Forma de pagamento</label><select id="os_pagto"></select></div>
           </div>
           <div id="os_fabNota"></div>
+        </div>
+
+        <!-- v659 (07/12, regra dele): COMO O APARELHO VOLTA PARA O CLIENTE. Fica FORA dos cartões
+             de etapa de propósito: a escolha é do responsável, mas a instalação e a entrega na
+             casa do cliente são concluídas pelo TÉCNICO da saída — e dentro de um cartão que não
+             é dele a trava de leitura esconderia o botão. Aqui cada ação confere a permissão por
+             si. Só aparece na OS que veio do atendimento externo. -->
+        <div class="sect" id="os_secSaida" hidden>
+          <p class="sect-t">Saída do aparelho</p>
+          <div id="os_saidaNota"></div>
+          <div id="os_saidaEsc"></div>
+          <div id="os_saidaAlerta"></div>
         </div>
 
         <div id="os_hist"></div>
@@ -24100,7 +24137,17 @@ async function salvarPedidoAgora(){
     /* a OS se finaliza como o pedido (regra do Wagner, 14/09): sem instalação futura o cliente retira na loja e a OS
        fecha agora; com instalação futura ela fecha quando a instalação for finalizada (finalizarInstalacao) */
     var fimOS="";
-    if(["entregue","cancelada"].indexOf(osDoPed.status)<0){
+    /* v659 (regra dele): a OS que VEIO DO ATENDIMENTO EXTERNO não fecha pelo pedido — ela fecha
+       quando a SAÍDA do aparelho for concluída (cliente retirou, instalou ou entregou na casa do
+       cliente), que é o momento em que a custódia se encerra. O pagamento continua aqui, igual.
+       Só esta OS: as outras fecham pelo pedido exatamente como sempre. */
+    var saidaMandaOS=false;
+    try{saidaMandaOS=veioDeExternaOS(osDoPed)&&!(osDoPed.saida&&osDoPed.saida.concluidaEm);}catch(eSm){saidaMandaOS=false;}
+    if(saidaMandaOS){
+      fimOS=" · o aparelho veio do atendimento externo: a OS fecha quando a saída dele for concluída";
+      msgOSFim="OS "+osDoPed.numero+": pagamento lançado no pedido "+ped.numero+
+        ". Ela fica aberta até a saída do aparelho ser concluída.";
+    }else if(["entregue","cancelada"].indexOf(osDoPed.status)<0){
       if(ped.instalacao){
         aplicarSitOS(osDoPed,"liberada","pedido "+ped.numero+" com instalação futura");
         osDoPed.aguardaInstalacao=true;
@@ -57582,16 +57629,36 @@ async function campoLevei__corpo(){
   var quem=o.tecnico||usuarioAtual;
   var ids=leveiIds[o.id]||(leveiIds[o.id]={m:uid(),c:uid()});
   var antes=JSON.stringify(o),at=ativTecDaOS(o),antesAt=at?JSON.stringify(at):null,nAt=atendimentos.length;
+  /* v659 (regra dele): QUEM AGENDOU o técnico volta a responder pela OS */
+  var resp=quemAgendouOS(o)||usuarioAtual;
   try{
     o.equipNaLoja=true;o.equipNaLojaPor=quem;o.equipNaLojaEm=hojeISO();
-    /* o aparelho vem para a loja: a OS passa a esperar a chegada dele no balcão, e quem abriu a OS
-       confirma com "Equipamento recebido" — daí ela segue o caminho da OS interna (09/10) */
-    aplicarSitOS(o,"agEquip","equipamento a caminho da loja com "+quem);
-    o.historico.push({quando:hojeISO(),por:usuarioAtual,
-      texto:"Equipamento trazido para a loja — entrou no estoque de "+quem+" até a OS ser concluída"});
+    /* v659: A OS PASSA A SER INTERNA AQUI. Antes ela ficava externa em "Aguardando equipamento" e
+       o caminho de dentro da loja nunca abria. Agora ela vira `local:"loja"` (o valor que a OS
+       interna tem neste sistema), a custódia do aparelho entra na LOJA, o aparelho conta como
+       recebido — foi o técnico que o trouxe — e a OS volta para quem agendou o técnico. O técnico
+       de campo sai do campo `tecnico` (a responsável escolhe o técnico da loja na etapa nova) mas
+       fica guardado em `tecnicoCampo` e no histórico. */
+    var kC=null;try{kC=custodiaDaOS(o.id);}catch(eK){kC=null;}
+    if(!kC||kC.localAtual==="devolvido")await entrarCustodia(o,"loja",quem);
+    else if(kC.localAtual!=="loja")await transferirCustodia(kC,"loja",quem);
+    o.localAntes=o.local||"externo";
+    o.local="loja";
+    o.virouInterna=true;o.virouInternaEm=hojeISO();o.virouInternaHora=agoraHM();
+    o.virouInternaPor=usuarioAtual;o.tecnicoCampo=quem;
+    o.atendente=resp;
+    o.tecnico="";
+    if(!o.recebidoEm){o.recebidoEm=hojeISO();o.recebidoHora=agoraHM();o.recebidoPor=quem;}
+    aplicarSitOS(o,"avaliacao","o aparelho veio para a loja com "+quem+" · a OS virou interna e voltou para "+resp);
+    o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+      texto:"Equipamento trazido para a loja por "+quem+" — entrou no estoque dele e na custódia da loja; "+
+        "a OS virou interna e "+resp+", que agendou o técnico, voltou a responder por ela"});
     await movEquipCliente(o,quem,true,{id:ids.m,conf:true});
     await concluirAtivTecOS(o,true);
-    if(!o.atividadeContatoId)await criarContatoAtendenteOS(o,"orcamento",{conferido:true,id:ids.c});
+    if(!o.atividadeContatoId)await criarContatoAtendenteOS(o,"orcamento",{conferido:true,id:ids.c,
+      obs:"OS nº "+o.numero+": "+quem+" trouxe o aparelho para a loja.\n"+
+        "Prenda o canhoto no purificador, confirme na OS e escolha o técnico que vai mexer nele.\n\n"+
+        resumoProcessoOS(o,"orcamento")});
     await gravaConf("ordens",o);
   }catch(e){
     var b=JSON.parse(antes);Object.keys(o).forEach(function(k){if(!(k in b))delete o[k];});Object.assign(o,b);
@@ -57603,8 +57670,11 @@ async function campoLevei__corpo(){
     return;
   }
   delete leveiIds[o.id];
-  renderCampoOS();ajustarEtapasOS();render();
-  avisoVerde("OS "+o.numero+": equipamento no seu estoque e contato criado para o atendimento.");
+  /* a OS mudou de caminho: a tela se refaz inteira, agora com as etapas da OS interna (v659) */
+  try{abrirOS(o);}catch(eAb){renderCampoOS();}
+  ajustarEtapasOS();renderOS();render();
+  avisoVerde("OS "+o.numero+": o aparelho está no seu estoque e na custódia da loja. A OS virou interna e voltou para "+
+    resp+", que vai prender o canhoto no purificador e escolher o técnico da loja.");
 }
 /* 3) não resolveu: o atendimento assume o caso */
 /* trava contra toque duplo (04/11) */
@@ -62165,6 +62235,9 @@ async function criarAtivOS(o,quem,data,hora,obs,etapa){
   atendimentos.push(a);
   await grava("atendimentos",a);
   if(etapa==="receber")o.atividadeReceberId=a.id;
+  /* v659: a visita da SAÍDA (instalar ou entregar na casa do cliente) tem campo próprio — ela não
+     pode tomar o lugar da atividade do técnico, que é a avaliação desta OS */
+  else if(etapa==="saida")o.atividadeSaidaId=a.id;
   else o.atividadeTecId=a.id;
   await grava("ordens",o);
   return a;
@@ -62540,6 +62613,14 @@ function abrirOS(o,ctx){
   $("osVerOrc").onclick=orcamentoOS;
   /* etapas novas (09/10): chegada do equipamento, execução e a resposta do cliente */
   if($("osReceber"))$("osReceber").onclick=receberEquipamentoOS;
+  /* v659: as duas etapas da OS que veio do atendimento externo */
+  if($("osCanhoto"))$("osCanhoto").onclick=confirmarCanhotoOS;
+  if($("osCanhImp"))$("osCanhImp").onclick=async function(){
+    var o=editandoOS;if(!o)return;
+    osImpQue="tudo";
+    try{await fichaOS();}catch(e){console.warn("ficha do canhoto",e);}
+  };
+  if($("osTecLoja"))$("osTecLoja").onclick=definirTecLojaOS;
   if($("osExecConcluir"))$("osExecConcluir").onclick=concluirExecucaoOS;
   if($("osExecNovoOrc"))$("osExecNovoOrc").onclick=pedirNovoOrcamentoOS;
   if($("osRecusou"))$("osRecusou").onclick=recusarOrcamentoOS;
@@ -63742,6 +63823,30 @@ function quandoAtivOS(a){
   if(!a||!a.data||a.status==="finalizado")return "";
   return " · agendada para "+dataCurta(a.data)+(a.inicio?" às "+a.inicio:"");
 }
+/* ---------- v659 (07/12, regra dele): A OS EXTERNA QUE VIRA OS NA LOJA ----------
+   O técnico está na casa do cliente e precisa levar o aparelho para consertar na loja. O botão
+   "Levei o equipamento para a loja" já existia (v151) e só punha o aparelho no estoque do técnico,
+   deixando a OS EXTERNA: ela ficava em "Aguardando equipamento" com as 3 etapas do campo, sem
+   avaliação, sem orçamento e sem execução — o caminho da OS interna não abria nunca.
+   Agora o mesmo botão passa a OS para o caminho de dentro da loja, e nasceram duas etapas do
+   responsável entre a abertura e a avaliação técnica: prender o CANHOTO no purificador e escolher
+   o TÉCNICO DA LOJA. Enquanto o canhoto não é confirmado, a OS não anda para o técnico.
+   O que guarda essa história na OS: `virouInternaEm`, `virouInternaPor`, `localAntes` e
+   `tecnicoCampo` (o técnico que buscou o aparelho). É o `virouInternaEm` que liga as etapas novas
+   e a saída do aparelho — OS aberta antes desta versão não tem o campo e segue como sempre foi.
+   ATENÇÃO: a OS interna deste sistema é `local:"loja"`, não "interno" — é esse valor que a
+   `concluirExecucaoOS`, o `localOSN` e os cartões de etapa conhecem. */
+function veioDeExternaOS(o){return !!(o&&o.virouInternaEm);}
+/* QUEM AGENDOU o técnico desta OS: quem criou a ATIVIDADE técnica dela (a `criadorDaAtividade`,
+   que já sabe deduzir isso sem o `criadoPor` gravado). Sem atividade ou sem como saber, fica quem
+   já responde pela OS. Nunca devolve o rótulo "Atendente não definido" — isso é texto de tela. */
+function quemAgendouOS(o){
+  if(!o)return "";
+  var q="";
+  try{var a=ativTecDaOS(o);if(a)q=criadorDaAtividade(a)||"";}catch(e){q="";}
+  if(!q)q=o.atendente||o.criadoPor||"";
+  return q;
+}
 /* as etapas da OS, na ordem, com o dono e se já está concluída */
 function etapasDaOS(o){
   if(!o)return [];
@@ -63769,7 +63874,7 @@ function etapasDaOS(o){
   /* a abertura só está pronta quando o equipamento chegou: aberta com "o cliente vai trazer", ela
      fica esperando o botão "Equipamento recebido" (09/10) */
   var esperaEq=sitDaOS(o)==="agEquip";
-  return [
+  var listaInt=[
     {k:"abertura",n:"Abertura",dono:atd,papel:"atendente",ok:!esperaEq,espera:"a chegada do equipamento",
       falta:esperaEq?(atd+" precisa registrar a chegada do equipamento em \"Equipamento recebido\""):""},
     {k:"avaliacao",n:"Avaliação técnica",dono:tec,papel:"técnico",ok:diag,
@@ -63798,6 +63903,16 @@ function etapasDaOS(o){
       espera:"o pagamento e a entrega",
       falta:atd+" precisa receber o pagamento e entregar o aparelho"}
   ];
+  /* v659: a OS que veio do atendimento externo tem duas etapas a mais, do responsável, logo
+     depois da abertura. Elas entram SÓ aqui, pela marca da própria OS: nenhuma outra muda. */
+  if(veioDeExternaOS(o))listaInt.splice(1,0,
+    {k:"canhoto",n:"Canhoto no purificador",dono:atd,papel:"atendente",ok:!!o.canhotoEm,
+      espera:"o canhoto no purificador",
+      falta:atd+" precisa imprimir a ficha, prender o canhoto no purificador e confirmar"},
+    {k:"tecloja",n:"Técnico da loja",dono:atd,papel:"atendente",ok:!!(o.canhotoEm&&temTecOS(o)),
+      espera:"a escolha do técnico da loja",
+      falta:atd+" precisa escolher o técnico que vai mexer no aparelho aqui na loja"});
+  return listaInt;
 }
 /* ---------- FASE 2: quem edita cada etapa (regras dele, 07/10) ----------
    Etapa do técnico é do técnico responsável daquela OS — e de mais ninguém, nem do Administrador.
@@ -63890,6 +64005,17 @@ function resumoEtapaOS(o,e){
     L+=linhaFeitoOS("Registrado em",o.diagnosticoEm?dataBR(o.diagnosticoEm)+
       (o.diagnosticoPor?" por "+o.diagnosticoPor:""):"");
     if(e.k==="campo")L+=linhaFeitoOS("Desfecho",desfechoCampoOS(o));
+  /* v659: as duas etapas da OS que veio do atendimento externo */
+  }else if(e.k==="canhoto"){
+    L+=linhaFeitoOS("Aparelho trazido da casa do cliente por",o.tecnicoCampo||"");
+    L+=linhaFeitoOS("Virou OS na loja em",o.virouInternaEm?dataBR(o.virouInternaEm)+
+      (o.virouInternaPor?" (registrado por "+o.virouInternaPor+")":""):"");
+    L+=linhaFeitoOS("Canhoto preso no purificador em",o.canhotoEm?dataBR(o.canhotoEm)+
+      (o.canhotoHora?" às "+o.canhotoHora:"")+(o.canhotoPor?" por "+o.canhotoPor:""):"");
+  }else if(e.k==="tecloja"){
+    L+=linhaFeitoOS("Técnico da loja",o.tecnico||"");
+    L+=linhaFeitoOS("Escolhido em",o.tecLojaEm?dataBR(o.tecLojaEm)+
+      (o.tecLojaPor?" por "+o.tecLojaPor:""):"");
   }else if(e.k==="pecas"){
     var lst=(o.itensOS||[]).filter(function(i){return !i.orcamentoOS;});
     L+=linhaFeitoOS("Peças e serviços",lst.length?resumoItensOS(lst):"nenhum item lançado");
@@ -63918,6 +64044,14 @@ function resumoEtapaOS(o,e){
     L+=linhaFeitoOS("Pedido da OS",pedF?(pedF.numero+" · "+BRL(pedF.total||0)+" · "+(pedF.status||"")):"");
     L+=linhaFeitoOS("Pagamento",pedF?resumoPgto(pedF):"");
     L+=linhaFeitoOS("Entrega",o.retiradoPor||"");
+    /* v659: a saída do aparelho na OS que veio do atendimento externo */
+    if(o.saida){
+      var dfS=null;try{dfS=saidaOS(o.saida.tipo);}catch(xS){dfS=null;}
+      L+=linhaFeitoOS("Saída do aparelho",(dfS?dfS.n:o.saida.tipo)+
+        (o.saida.tecnico?" · "+o.saida.tecnico:"")+
+        (o.saida.concluidaEm?" · concluída em "+dataBR(o.saida.concluidaEm)+
+          (o.saida.concluidaPor?" por "+o.saida.concluidaPor:""):" · ainda não concluída"));
+    }
     L+=linhaFeitoOS("Encerrada em",o.concluidaEm?dataBR(o.concluidaEm):(o.entrega?dataBR(o.entrega):""));
   }
   return L?'<div class="os-feito">'+L+"</div>":"";
@@ -64013,6 +64147,9 @@ function secoesDaEtapaOS(k,simples){
   var m={
     abertura:["os_secAbertura","os_secCliente","os_secProduto","os_secEntrada","os_secAlegacao",
       "os_secAtivTec","os_secReceber"],
+    /* v659: as duas etapas da OS que veio do atendimento externo */
+    canhoto:["os_secCanhoto"],
+    tecloja:["os_secTecLoja"],
     avaliacao:["os_diagNota","os_blocoTec","os_blocoAval"],
     pecas:["os_blocoPecas"],
     orcamento:["os_orcBox","os_orcNota2"],
@@ -64037,7 +64174,8 @@ function acoesDaEtapaOS(k,ext,simples){
   return m[k]||[];
 }
 var OS_GERIDOS=["os_secAbertura","os_secCliente","os_secProduto","os_secEntrada","os_secAlegacao",
-  "os_secAtivTec","os_secReceber","os_secCampo","os_diagNota","os_blocoTec","os_blocoAval",
+  "os_secAtivTec","os_secReceber","os_secCanhoto","os_secTecLoja",
+  "os_secCampo","os_diagNota","os_blocoTec","os_blocoAval",
   "os_blocoPecas","os_secExec","os_valNota","os_pedOS","os_lancAntigo","os_orcBox","os_orcNota2",
   "os_secSit"];
 function montarCartoesOS(){
@@ -64254,6 +64392,11 @@ function ajustarEtapasOS(){
   renderPedOS();
   /* chegada do equipamento e execução do serviço, as duas etapas que faltavam (09/10) */
   try{renderReceberOS();}catch(e){console.warn("receber",e);}
+  /* v659: o canhoto e o técnico da loja (OS que veio do externo) e a saída do aparelho. Erro aqui
+     não pode travar a tela de OS: cada um no seu try. */
+  try{renderCanhotoOS();}catch(e){console.warn("canhoto",e);}
+  try{renderTecLojaOS();}catch(e){console.warn("técnico da loja",e);}
+  try{renderSaidaOS();}catch(e){console.warn("saída do aparelho",e);}
   try{renderExecucaoOS();}catch(e){console.warn("execução",e);}
   /* OS externa: a tela do técnico em campo manda no que aparece (v151) */
   try{renderCampoOS();}catch(e){console.warn("campo",e);}
@@ -64861,6 +65004,302 @@ async function receberEquipamentoOS(){
   abrirOS(o);renderOS();render();
   try{abrirTermoRecebimento(o);}catch(e){console.warn("termo",e);}
   toast("Equipamento recebido e na custódia. A OS "+o.numero+" está Em avaliação."+aviso);
+}
+/* ================= v659 (07/12): O CANHOTO E O TÉCNICO DA LOJA =================
+   As duas etapas do responsável na OS que veio do atendimento externo. Ver a explicação grande
+   em `veioDeExternaOS`. Nenhuma delas aparece em OS aberta antes desta versão. */
+function renderCanhotoOS(){
+  var o=editandoOS,sec=$("os_secCanhoto");if(!sec)return;
+  var mostra=veioDeExternaOS(o)&&!osFechada(o);
+  sec.hidden=!mostra;
+  if(!mostra)return;
+  var n=$("os_canhNota");
+  if(n)n.innerHTML=o.canhotoEm
+    ? '<div class="note ok"><b>Canhoto preso no purificador</b> em '+esc(dataBR(o.canhotoEm))+
+      (o.canhotoHora?" às "+esc(o.canhotoHora):"")+" por "+esc(o.canhotoPor||"")+".</div>"
+    : '<div class="note warn os-instrucao"><b>'+esc(o.tecnicoCampo||"O técnico")+
+      " trouxe este aparelho da casa do cliente.</b> Imprima a ficha e o canhoto, prenda o canhoto no "+
+      "purificador e confirme aqui. A OS só anda para o técnico da loja depois disso.</div>";
+  var bt=$("osCanhoto");if(bt)bt.hidden=!!o.canhotoEm;
+}
+function confirmarCanhotoOS(){return gravacaoSegura("confirmarCanhotoOS",{},confirmarCanhotoOS__corpo,this,arguments);}
+async function confirmarCanhotoOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  /* a tranca de verdade vale aqui dentro, não só no botão (regra da v321) */
+  if(!veioDeExternaOS(o)){toast("Esta etapa é só da OS que veio do atendimento externo.");return;}
+  if(recusaEtapaOS(o,"canhoto"))return;
+  if(o.canhotoEm){toast("O canhoto desta OS já está confirmado.");return;}
+  var antes={em:o.canhotoEm,hora:o.canhotoHora,por:o.canhotoPor,n:(o.historico||[]).length};
+  o.canhotoEm=hojeISO();o.canhotoHora=agoraHM();o.canhotoPor=usuarioAtual;
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:"Canhoto preso no purificador"});
+  try{await gravaConf("ordens",o);}
+  catch(e){
+    o.canhotoEm=antes.em;o.canhotoHora=antes.hora;o.canhotoPor=antes.por;
+    if((o.historico||[]).length>antes.n)o.historico.length=antes.n;
+    return avisarRecusaBanco("os_alerta",e,"O canhoto NÃO foi registrado — tente de novo.");
+  }
+  abrirOS(o);renderOS();render();
+  avisoVerde("Canhoto confirmado na OS "+o.numero+". Agora escolha o técnico que vai mexer no aparelho.");
+}
+function renderTecLojaOS(){
+  var o=editandoOS,sec=$("os_secTecLoja");if(!sec)return;
+  var mostra=veioDeExternaOS(o)&&!osFechada(o);
+  sec.hidden=!mostra;
+  if(!mostra)return;
+  var pronto=temTecOS(o),trava=!o.canhotoEm;
+  var n=$("os_tlNota");
+  if(n)n.innerHTML=pronto
+    ? '<div class="note ok"><b>Técnico da loja:</b> '+esc(o.tecnico)+
+      (o.tecLojaEm?" · escolhido em "+esc(dataBR(o.tecLojaEm))+" por "+esc(o.tecLojaPor||""):"")+".</div>"
+    : (trava
+      ? '<div class="note warn"><b>Primeiro confirme o canhoto.</b> A OS só anda para o técnico depois '+
+        "que o canhoto estiver preso no purificador.</div>"
+      : '<div class="note os-instrucao"><b>Escolha o técnico que vai mexer no aparelho aqui na loja.</b> '+
+        "A avaliação entra na agenda dele hoje, e ele passa a ser o técnico responsável por esta OS.</div>");
+  var sel=$("os_tlResp");
+  if(sel){
+    /* a lista é a EQUIPE desta empresa que enxerga a tela de OS (a mesma tecnicosOS da abertura):
+       nunca entra gente da outra empresa, porque a EQUIPE já é filtrada por empresa (v395) */
+    sel.innerHTML='<option value="">— escolha o técnico —</option>'+
+      tecnicosOS(o.tecnico).map(function(x){return "<option>"+esc(x)+"</option>";}).join("");
+    sel.value=o.tecnico||"";
+  }
+  var cp=$("os_tlCampo");if(cp)cp.hidden=pronto||trava;
+  var bt=$("osTecLoja");if(bt)bt.hidden=pronto||trava;
+}
+function definirTecLojaOS(){return gravacaoSegura("definirTecLojaOS",{},definirTecLojaOS__corpo,this,arguments);}
+async function definirTecLojaOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  if(!veioDeExternaOS(o)){toast("Esta etapa é só da OS que veio do atendimento externo.");return;}
+  if(recusaEtapaOS(o,"tecloja"))return;
+  if(!o.canhotoEm){toast("Confirme o canhoto no purificador antes de escolher o técnico.");return;}
+  var quem=(($("os_tlResp")||{}).value||"").trim();
+  if(!quem){
+    $("os_alerta").innerHTML='<div class="note crit"><b>Escolha o técnico que vai mexer no aparelho.</b></div>';
+    return;
+  }
+  if(tecnicosOS(o.tecnico).indexOf(quem)<0){
+    $("os_alerta").innerHTML='<div class="note crit"><b>'+esc(quem)+" não está na equipe desta empresa com acesso à tela de OS.</b></div>";
+    return;
+  }
+  $("os_alerta").innerHTML="";
+  var antes={tec:o.tecnico,em:o.tecLojaEm,por:o.tecLojaPor,n:(o.historico||[]).length};
+  o.tecnico=quem;o.tecLojaEm=hojeISO();o.tecLojaPor=usuarioAtual;
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:"Técnico da loja: "+quem+(o.tecnicoCampo?" (o aparelho foi trazido por "+o.tecnicoCampo+")":"")});
+  try{await gravaConf("ordens",o);}
+  catch(e){
+    o.tecnico=antes.tec;o.tecLojaEm=antes.em;o.tecLojaPor=antes.por;
+    if((o.historico||[]).length>antes.n)o.historico.length=antes.n;
+    return avisarRecusaBanco("os_alerta",e,"O técnico NÃO foi definido — tente de novo.");
+  }
+  /* a pendência do técnico nasce como na OS interna: a avaliação entra na agenda dele hoje */
+  var aviso="";
+  try{
+    var at=ativTecDaOS(o);
+    if(!at||at.status==="finalizado"){
+      var nova=await criarAtivOS(o,quem,hojeISO(),horaDaqui(10),
+        "Avaliar o equipamento da OS "+o.numero+" · "+(o.equipamento||"")+(o.serie?" · série "+o.serie:"")+
+        "\nO aparelho está na loja"+(o.tecnicoCampo?", trazido por "+o.tecnicoCampo:"")+
+        ".\nAlegação: "+(o.defeito||""),"avaliar");
+      aviso=" A avaliação entrou na agenda dele hoje às "+(nova.inicio||"")+".";
+    }else aviso=" Ele já tem a avaliação agendada para "+dataCurta(at.data)+".";
+  }catch(e){console.warn("atividade do técnico da loja",e);}
+  abrirOS(o);renderOS();render();
+  avisoVerde("OS "+o.numero+": "+quem+" é o técnico da loja."+aviso);
+}
+/* ================= v659 (07/12): COMO O APARELHO VOLTA PARA O CLIENTE =================
+   Três saídas, escolhidas pelo responsável na OS "Pronta para entrega" ou "Recusada — aguardando
+   devolução". A OS só fecha (Entregue ou Encerrada recusada) quando a saída for CONCLUÍDA, e é
+   nesse momento que a custódia do aparelho se encerra: ele saiu da empresa. Vale só na OS que veio
+   do atendimento externo — nas outras, nada mudou. */
+var SAIDAS_OS=[
+  {k:"retira",   n:"Cliente retira na loja",                     tec:false,
+   feito:"Cliente retirou na loja",        bt:"Confirmar que o cliente retirou"},
+  {k:"instalar", n:"Instalar na casa do cliente",                tec:true,
+   feito:"Instalado na casa do cliente",   bt:"Instalação concluída"},
+  {k:"entregar", n:"Entregar na casa do cliente, sem instalação",tec:true,
+   feito:"Entregue na casa do cliente",    bt:"Entrega concluída"}
+];
+function saidaOS(k){return SAIDAS_OS.filter(function(x){return x.k===k;})[0]||null;}
+var osSaidaSel="";
+/* a escolha é do responsável e da gestão; a instalação e a entrega na casa do cliente são
+   concluídas pelo TÉCNICO daquela saída — e o responsável continua podendo, para a OS não ficar
+   presa se o técnico não puder marcar */
+function podeSaidaOS(o){
+  if(!o)return false;
+  if(podeAtendenteOS(o))return true;
+  var t=(o.saida&&o.saida.tecnico)||"";
+  return !!t&&t===usuarioAtual;
+}
+function cabeSaidaOS(o){
+  if(!veioDeExternaOS(o))return false;
+  var s="";try{s=sitDaOS(o);}catch(e){return false;}
+  return s==="prontaEnt"||s==="recDevol";
+}
+function avisoSaidaOS(h){var el=$("os_saidaAlerta");if(el)el.innerHTML=h?'<div class="note crit">'+h+"</div>":"";}
+function renderSaidaOS(){
+  var o=editandoOS,sec=$("os_secSaida");if(!sec)return;
+  var cabe=cabeSaidaOS(o);
+  sec.hidden=!cabe;
+  if(!cabe){osSaidaSel="";return;}
+  var sd=o.saida||null,recusa=sitDaOS(o)==="recDevol",pode=podeSaidaOS(o);
+  var fecha=recusa?"Encerrada recusada":"Entregue";
+  var def=sd?saidaOS(sd.tipo):null;
+  var n=$("os_saidaNota");
+  if(n)n.innerHTML=(sd&&sd.concluidaEm)
+    ? '<div class="note ok"><b>'+esc(def?def.feito:"Saída concluída")+"</b> em "+esc(dataBR(sd.concluidaEm))+
+      (sd.concluidaHora?" às "+esc(sd.concluidaHora):"")+" por "+esc(sd.concluidaPor||"")+
+      ". A custódia do aparelho foi encerrada.</div>"
+    : (sd
+      ? '<div class="note warn"><b>Saída escolhida: '+esc(def?def.n:sd.tipo)+".</b> "+
+        (sd.tecnico?"Com "+esc(sd.tecnico)+(sd.data?" em "+esc(dataCurta(sd.data)):"")+
+          (sd.hora?" às "+esc(sd.hora):"")+". ":"")+
+        "A OS fica <b>"+fecha+"</b> quando esta saída for concluída.</div>"
+      : '<div class="note '+(recusa?"crit":"warn")+'"><b>'+
+        (recusa?"O cliente recusou o orçamento.":"O aparelho está pronto.")+
+        "</b> Escolha como ele volta para o cliente — a OS só fecha depois que a saída for concluída.</div>");
+  var w=$("os_saidaEsc");if(!w)return;
+  if(!pode){
+    w.innerHTML='<div class="note">Esta escolha é de <b>'+esc(donoAtendOS(o))+
+      "</b>, que responde por esta OS, e da gestão."+
+      ((sd&&sd.tecnico)?" A saída é concluída por <b>"+esc(sd.tecnico)+"</b>.":"")+"</div>";
+    return;
+  }
+  if(sd&&sd.concluidaEm){w.innerHTML="";return;}
+  var escolhido=saidaOS(osSaidaSel||(sd&&sd.tipo)||"");
+  var h='<div class="chips" id="os_sdTipos">'+SAIDAS_OS.map(function(x){
+    return '<button type="button" data-sd="'+x.k+'" aria-pressed="'+
+      ((escolhido&&escolhido.k===x.k)?"true":"false")+'">'+esc(x.n)+"</button>";}).join("")+"</div>";
+  if(escolhido&&escolhido.tec)
+    h+='<div class="grid g3" style="margin-top:12px">'+
+      '<div class="fld"><label for="os_sdTec">Técnico que vai '+
+        (escolhido.k==="instalar"?"instalar":"entregar")+'</label><select id="os_sdTec"></select></div>'+
+      '<div class="fld"><label for="os_sdData">Dia</label><input id="os_sdData" type="date"></div>'+
+      '<div class="fld"><label for="os_sdHora">Hora</label><input id="os_sdHora" type="time"></div></div>';
+  h+='<div class="actions" style="justify-content:flex-start;margin-top:12px">'+
+    '<button class="btn" type="button" id="osSaidaGravar">'+(sd?"Trocar esta saída":"Confirmar esta saída")+"</button>"+
+    ((sd&&def)?'<button class="btn ghost" type="button" id="osSaidaFim">'+esc(def.bt)+"</button>":"")+"</div>";
+  w.innerHTML=h;
+  Array.prototype.forEach.call(w.querySelectorAll("[data-sd]"),function(b){
+    b.onclick=function(){osSaidaSel=b.getAttribute("data-sd");avisoSaidaOS("");renderSaidaOS();};
+  });
+  var st=$("os_sdTec");
+  if(st){
+    st.innerHTML='<option value="">— escolha o técnico —</option>'+
+      tecnicosOS((sd&&sd.tecnico)||"").map(function(x){return "<option>"+esc(x)+"</option>";}).join("");
+    st.value=(sd&&sd.tecnico)||"";
+  }
+  var sdt=$("os_sdData");
+  if(sdt&&!sdt.value){
+    if(sd&&sd.data)sdt.value=sd.data;
+    else{var d=new Date();d.setDate(d.getDate()+1);sdt.value=iso(d);}
+  }
+  var sdh=$("os_sdHora");
+  if(sdh&&!sdh.value)sdh.value=(sd&&sd.hora)||"09:00";
+  var bg=$("osSaidaGravar");if(bg)bg.onclick=gravarSaidaOS;
+  var bf=$("osSaidaFim");if(bf)bf.onclick=concluirSaidaOS;
+}
+function gravarSaidaOS(){return gravacaoSegura("gravarSaidaOS",{},gravarSaidaOS__corpo,this,arguments);}
+async function gravarSaidaOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  if(!cabeSaidaOS(o)){toast("Esta OS não está esperando a saída do aparelho.");return;}
+  /* a tranca de verdade: a escolha é do responsável e da gestão */
+  if(!podeAtendenteOS(o)){
+    toast("Só "+donoAtendOS(o)+", que responde por esta OS, e a gestão escolhem a saída do aparelho.");
+    return;
+  }
+  var def=saidaOS(osSaidaSel||((o.saida&&o.saida.tipo)||""));
+  if(!def)return avisoSaidaOS("<b>Escolha como o aparelho volta para o cliente.</b>");
+  var tec="",data="",hora="";
+  if(def.tec){
+    tec=(($("os_sdTec")||{}).value||"").trim();
+    data=(($("os_sdData")||{}).value||"").trim();
+    hora=(($("os_sdHora")||{}).value||"").trim();
+    if(!tec)return avisoSaidaOS("<b>Escolha o técnico que vai à casa do cliente.</b>");
+    if(tecnicosOS().indexOf(tec)<0)
+      return avisoSaidaOS("<b>"+esc(tec)+" não está na equipe desta empresa com acesso à tela de OS.</b>");
+    if(!data)return avisoSaidaOS("<b>Escolha o dia da visita.</b>");
+  }
+  avisoSaidaOS("");
+  var antes=o.saida?JSON.parse(JSON.stringify(o.saida)):null,nH=(o.historico||[]).length;
+  o.saida={tipo:def.k,quem:usuarioAtual,quando:hojeISO(),horaEscolha:agoraHM(),
+    tecnico:tec,data:data,hora:hora};
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:(antes?"Saída do aparelho trocada para: ":"Saída do aparelho: ")+def.n+
+      (tec?" · "+tec+(data?" em "+dataBR(data):"")+(hora?" às "+hora:""):"")});
+  try{await gravaConf("ordens",o);}
+  catch(e){
+    if(antes)o.saida=antes;else delete o.saida;
+    if((o.historico||[]).length>nH)o.historico.length=nH;
+    return avisarRecusaBanco("os_saidaAlerta",e,"A saída NÃO foi gravada — tente de novo.");
+  }
+  /* instalação ou entrega: o técnico recebe a visita na agenda dele, como toda atividade da OS */
+  var aviso="";
+  try{
+    if(def.tec){
+      var a=await criarAtivOS(o,tec,data,hora||horaDaqui(10),
+        (def.k==="instalar"?"Instalar":"Entregar")+" o aparelho da OS "+o.numero+" na casa do cliente · "+
+        (o.equipamento||"")+(o.serie?" · série "+o.serie:"")+
+        "\nQuando terminar, conclua a saída na OS — é o que encerra a custódia do aparelho.","saida");
+      aviso=" A visita entrou na agenda de "+tec+" em "+dataCurta(a.data)+(a.inicio?" às "+a.inicio:"")+".";
+    }
+  }catch(eA){console.warn("atividade da saída",eA);}
+  osSaidaSel="";
+  abrirOS(o);renderOS();render();
+  avisoVerde("OS "+o.numero+": saída escolhida — "+def.n+"."+aviso);
+}
+function concluirSaidaOS(){return gravacaoSegura("concluirSaidaOS",{},concluirSaidaOS__corpo,this,arguments);}
+async function concluirSaidaOS__corpo(){
+  var o=editandoOS;if(!o)return;
+  var sd=o.saida||null;
+  if(!sd||sd.concluidaEm){toast("Esta OS não tem saída pendente.");return;}
+  if(!cabeSaidaOS(o)){toast("Esta OS não está esperando a saída do aparelho.");return;}
+  if(!podeSaidaOS(o)){
+    toast("Quem conclui esta saída é "+(sd.tecnico||donoAtendOS(o))+", ou a gestão.");
+    return;
+  }
+  var def=saidaOS(sd.tipo);
+  if(!def){toast("A saída gravada nesta OS não é uma das três conhecidas.");return;}
+  var recusa=sitDaOS(o)==="recDevol",quem="";
+  if(def.k==="retira"){
+    var r=prompt("Quem está retirando o aparelho da OS "+o.numero+"?");
+    if(r===null)return;
+    quem=r.trim();
+  }
+  /* a custódia se encerra primeiro: é o registro físico de que o aparelho saiu da empresa */
+  var k=null;try{k=custodiaDaOS(o.id);}catch(e){}
+  if(k&&k.localAtual!=="devolvido"){
+    try{await sairCustodia(k,usuarioAtual);}
+    catch(eC){return avisarRecusaBanco("os_saidaAlerta",eC,"A saída NÃO foi registrada — tente de novo.");}
+  }
+  var antesSd=JSON.parse(JSON.stringify(sd)),antesE=o.entrega,antesR=o.retiradoPor;
+  sd.concluidaEm=hojeISO();sd.concluidaHora=agoraHM();sd.concluidaPor=usuarioAtual;
+  if(quem)sd.retiradoPor=quem;
+  o.entrega=hojeISO();
+  o.retiradoPor=(quem||def.feito)+(recusa?" · aparelho devolvido sem conserto":"")+
+    (sd.tecnico?" · "+sd.tecnico:"");
+  var undo=aplicarSitOS(o,recusa?"encRecusada":"entregue",
+    def.feito+(quem?" · "+quem:"")+(sd.tecnico?" · por "+sd.tecnico:""));
+  /* o aparelho do cliente sai do estoque do técnico que o trouxe (v151) */
+  try{await baixarEquipClienteOS(o);}catch(eq){console.warn("equipamento do cliente",eq);}
+  try{await gravaConf("ordens",o);}
+  catch(eGr){
+    undo();o.saida=antesSd;o.entrega=antesE;o.retiradoPor=antesR;
+    return avisarRecusaBanco("os_saidaAlerta",eGr,"A saída NÃO foi registrada — tente de novo.");
+  }
+  /* a visita da instalação ou da entrega se encerra junto */
+  try{
+    var a=o.atividadeSaidaId?atendPorId(o.atividadeSaidaId):null;
+    if(a&&a.status!=="finalizado")await concluirAtivPorAcao(a,def.feito+" · OS "+o.numero);
+  }catch(e){console.warn("atividade da saída",e);}
+  abrirOS(o);renderOS();render();
+  avisoVerde("OS "+o.numero+" "+(recusa?"encerrada recusada":"entregue")+": "+def.feito+
+    ". A custódia do aparelho foi encerrada.");
 }
 /* ---------- A RESPOSTA DO CLIENTE: recusa e devolução (etapa do atendente) ---------- */
 async function recusarOrcamentoOS(){
@@ -67689,7 +68128,11 @@ async function finalizarInstalacao__corpo(p,obs){
   var osFimTxt="";
   if(p.osId){
     var osP=ordens.filter(function(x){return x.id===p.osId;})[0];
-    if(osP&&["entregue","cancelada"].indexOf(osP.status)<0){
+    /* v659: a OS que veio do atendimento externo fecha pela SAÍDA do aparelho, não por aqui */
+    var saidaMandaI=false;
+    try{saidaMandaI=veioDeExternaOS(osP)&&!(osP.saida&&osP.saida.concluidaEm);}catch(eSi2){saidaMandaI=false;}
+    if(saidaMandaI)osFimTxt=" A OS "+osP.numero+" fecha quando a saída do aparelho for concluída.";
+    else if(osP&&["entregue","cancelada"].indexOf(osP.status)<0){
       osP.status="entregue";osP.concluidaEm=osP.concluidaEm||hojeISO();osP.concluidaPor=osP.concluidaPor||usuarioAtual;
       osP.entrega=hojeISO();osP.retiradoPor="Instalado no cliente por "+(respInstalacao(p)||usuarioAtual);osP.aguardaInstalacao=false;
       osP.historico=osP.historico||[];
