@@ -24046,6 +24046,11 @@ async function salvarPedidoAgora(){
     try{avisarRetiradas();}catch(e){}
     try{avisarPosseVeiculo();}catch(e){}},1800);
   try{ped.planosInformados=resumoPlanosInformados(ped);}catch(ePi){console.warn("planos informados",ePi);}
+  /* v658: a trava do depreciado (o da tela já é a soma das formas; isto é só a segurança) */
+  if(!conferirDepAntesDeGravar(ped)){
+    $("v_alerta").innerHTML='<div class="note crit"><b>'+esc(AVISO_DEP_FORMAS)+'.</b> O pedido NÃO foi gravado.</div>';
+    irEtapa(6);return null;
+  }
   pedidos.push(ped);
   /* A VENDA NÃO PODE SUMIR EM SILÊNCIO (relato dele, 22/09: "finalizei, vi o pedido, fechei o PDF,
      e quando reabri os pedidos não estava mais lá"). Até aqui a gravação engolia o erro: a venda
@@ -57115,6 +57120,11 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   try{var novosPi=resumoPlanosInformados(p);if(novosPi.length)p.planosInformados=(p.planosInformados||[]).filter(function(x){
     return !novosPi.some(function(y){return y.equipId===x.equipId;});}).concat(novosPi);}catch(ePi){}
   var falhou="";
+  /* v658: a trava do depreciado (o da tela já é a soma das formas; isto é só a segurança) */
+  if(!conferirDepAntesDeGravar(p)){
+    $("v_alerta").innerHTML='<div class="note crit"><b>'+esc(AVISO_DEP_FORMAS)+'.</b> A alteração NÃO foi gravada.</div>';
+    return null;
+  }
   if(db){try{await col("pedidos").doc(p.id).set(p);}catch(eG){falhou=(eG&&eG.message)||String(eG);}}
   if(!falhou){try{await gravarPlanosInformados(p);}catch(ePg){console.warn("planos informados",ePg);}}
   if(falhou){
@@ -66214,6 +66224,50 @@ function revisarAutorizacaoDesconto(p,r,solDesc,d0,itensNovos){
   }
   if(solDesc){p.solicitacaoDesconto=solDesc;p.descontoRecusado=null;}
 }
+/* ===== DEPRECIADO DO PEDIDO = DEPRECIADO DAS FORMAS (07/12/2026, v658) =====
+   Cada forma do pedido feito pelas etapas guarda `baseDep`: o valor dela sem a taxa da forma, a
+   mesma conta da etapa do pagamento (parcela ÷ coeficiente, arredondamento normal). `depDaForma` é
+   essa conta sobre o valor ATUAL da forma — vale para a forma incluída depois (na instalação ou na
+   ficha) e para a que mudou de valor. A taxa de cada forma não mudou. */
+function depDaForma(f){
+  var v=+(f&&f.valor)||0,n=Math.max(1,+(f&&f.parc)||1),coef=coefDe(f&&f.tipo,n)||1;
+  return Math.round(((v/n)/coef)*100)/100;
+}
+function temBaseDep(f){return !!f&&f.baseDep!=null&&f.baseDep!=="";}
+function pedidoComBaseDep(fs){return (fs||[]).some(temBaseDep);}
+function somaDepFormas(fs){
+  return centavos((fs||[]).reduce(function(a,f){return a+(temBaseDep(f)?(+f.baseDep||0):depDaForma(f));},0));
+}
+/* o valor da forma mudou (ficha do pedido, instalação): o baseDep acompanha. `todas` refaz todas as
+   formas; sem ele só preenche a que não tem. Só no pedido que está sendo salvo. */
+function sincBaseDepFormas(fs,todas){
+  if(!pedidoComBaseDep(fs))return;
+  (fs||[]).forEach(function(f){if(f&&(todas||!temBaseDep(f)))f.baseDep=depDaForma(f);});
+}
+/* TRAVA NA GRAVAÇÃO: pedido com formas com baseDep e depreciado diferente da soma em mais de R$ 1,00
+   não é gravado. Primeiro refaz a conta pelo recálculo; se ainda não bater, avisa e não grava.
+   Só o pedido que está sendo salvo — nunca percorre nem regrava outros. */
+var DEP_RECALC=(typeof WeakSet!=="undefined")?new WeakSet():null;
+function marcarDepRecalc(p){try{if(DEP_RECALC&&p)DEP_RECALC.add(p);}catch(e){}}
+function depNaoBate(p){
+  if(!p||!pedidoComBaseDep(p.formas))return null;
+  var s=somaDepFormas(p.formas),d=+p.depreciado||0;
+  return Math.abs(d-s)>1?{dep:d,formas:s}:null;
+}
+var AVISO_DEP_FORMAS="O valor depreciado do pedido não bate com as formas de pagamento — chame o administrador";
+function conferirDepAntesDeGravar(p){
+  var x=depNaoBate(p);if(!x)return true;
+  var r=null;
+  try{r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);}catch(eR){r=null;}
+  if(r&&Math.abs((+r.dep||0)-x.formas)<=1){
+    console.warn("depreciado refeito pelas formas antes de gravar",p.numero,x.dep,"→",r.dep);
+    p.depreciado=r.dep;return true;
+  }
+  console.error(AVISO_DEP_FORMAS,{pedido:p.numero,id:p.id,depreciado:x.dep,somaDasFormas:x.formas,recalculo:r?r.dep:null});
+  try{toast(AVISO_DEP_FORMAS+". O pedido "+(p.numero||"")+" NÃO foi gravado.");}catch(eT){}
+  return false;
+}
+window.__depFormasMF={depDaForma:depDaForma,somaDepFormas:somaDepFormas,depNaoBate:depNaoBate};
 function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora){
   /* Desconto Especial: repartido entre os itens antes de decidir a tabela e a comissão — a mesma
      conta da tela (`fatorDescontoComissao`). Sem ele, o desconto derrubava só o depreciado. */
@@ -66231,8 +66285,13 @@ function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora){
   });
   /* mesma repartição da tela: pelo VALOR VENDIDO de cada item (regra dele, 20/09) */
   var somaVend=itens.reduce(function(a,i){if(itemCobertoSemCobranca(i))return a;return a+((+i.valor||0)*(i.qtd||1));},0);
-  /* pedido do modelo novo: o depreciado é a soma das bases repartidas (v208) */
-  if(formas.some(function(f){return f.base!=null&&(+f.base||0)>0;}))
+  /* v658 (07/12/2026): pedido feito pelas etapas desde a v235 guarda em cada forma o `baseDep` (o que
+     a empresa recebe, já sem a taxa). Nele o `f.base` é o valor COBRADO (`f.valor=centavos(f.base)`),
+     então somar `f.base` dava o depreciado CHEIO — era o defeito da instalação, da autorização de
+     desconto e da venda reaberta. O depreciado é a soma do depreciado de cada forma (`somaDepFormas`). */
+  if(pedidoComBaseDep(formas))dep=somaDepFormas(formas);
+  /* pedido do modelo v206–v234 (sem baseDep): o depreciado é a soma das bases repartidas (v208) */
+  else if(formas.some(function(f){return f.base!=null&&(+f.base||0)>0;}))
     dep=centavos(formas.reduce(function(a,f){return a+(+f.base||0);},0));
   var pesosP=itens.map(function(i){
     if(itemCobertoSemCobranca(i))return 0;
@@ -66647,6 +66706,7 @@ function recomporFormasPedido(rasc,p){
     var somaF=centavos(rasc.formas.reduce(function(a,f){return a+(+f.valor||0);},0));
     var difC=centavos(cobr-somaF);
     if(difC!==0&&Math.abs(difC)<=0.05)alvo.valor=centavos((+alvo.valor||0)+difC);
+    sincBaseDepFormas(rasc.formas,true);   /* v658: os valores foram refeitos, o depreciado de cada forma também */
     return;
   }
   /* pedido do modelo antigo: a diferença vai para a maior forma, pelo valor cobrado */
@@ -66655,6 +66715,7 @@ function recomporFormasPedido(rasc,p){
   rasc.formas.forEach(function(f){if((+f.valor||0)>(+maior.valor||0))maior=f;});
   var outras=rasc.formas.reduce(function(a,f){return a+((f===maior)?0:(+f.valor||0));},0);
   maior.valor=centavos(Math.max(0,tot-outras));
+  sincBaseDepFormas(rasc.formas,true);
 }
 /* v535: o que ficou com o instalador antigo (requisição já aceita) e ainda não foi transferido ao novo */
 function transfPendentesDoPedido(p){
@@ -66716,6 +66777,7 @@ function ligarPedDet(){
       fm.valor=numMF(el.value);
       /* o valor digitado é o que o cliente paga nesta forma: a fatia da venda sai dele (v206) */
       if(fm.base!=null)fm.base=centavos(fm.valor/(acrescimoForma(fm)||1));
+      if(temBaseDep(fm))fm.baseDep=depDaForma(fm);   /* v658: o depreciado da forma acompanha o valor */
       renderPedDet();};});
   Array.prototype.forEach.call($("pd_formas").querySelectorAll("[data-pft],[data-pfp]"),function(el){
     el.onchange=function(){
@@ -66799,6 +66861,7 @@ function ligarPedDet(){
     pedRasc=null;
     gravarPedido(p);toast("Alterações descartadas — venda reencerrada.");renderPedDet();render();});
   on("pd_salvar",async function(){
+    sincBaseDepFormas(pedRasc.formas,false);   /* v658: forma incluída na ficha ganha o depreciado dela */
     var r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);
     if(!pedRasc.itens.length){toast("A venda precisa de ao menos um item.");return;}
     /* v606: venda com sinal — o que falta é o saldo da encomenda, não um erro */
@@ -66843,7 +66906,7 @@ function ligarPedDet(){
       }else if(trF>0){p.troca.viaItem=false;p.troca.qtd=1;p.troca.valor=trF;}
       else p.troca=null;
     }
-    p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;
+    p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;marcarDepRecalc(p);
     if(assGuardada){p.assinaturaImg=assGuardada;p.assinado=true;}
     /* v514: sem imagem da assinatura não há assinatura (o "assinado" antigo ia true sempre) */
     else p.assinado=false;
@@ -66924,7 +66987,14 @@ function ligarPedDet(){
     if(gerados.length)ir("fatur");});
   $("pd_voltar").onclick=function(){pedAberto=null;$("pedDet").hidden=true;$("pedLista").hidden=false;};
 }
-async function gravarPedido(p){if(db){try{await col("pedidos").doc(p.id).set(p);}catch(e){console.warn(e);}}}
+async function gravarPedido(p){
+  /* v658: o pedido cujo depreciado acabou de ser refeito (instalação, autorização de desconto, venda
+     reaberta) passa pela trava. Pedido gravado antes, salvo por outro motivo (aprovação, etapa), só
+     fica registrado no console: não é corrigido nem barrado aqui. */
+  if(DEP_RECALC&&p&&DEP_RECALC.has(p)){DEP_RECALC.delete(p);if(!conferirDepAntesDeGravar(p))return false;}
+  else{try{var xd=depNaoBate(p);if(xd)console.warn("pedido com depreciado diferente das formas (gravado antes; não corrigido aqui)",p.numero,xd);}catch(eD){}}
+  if(db){try{await col("pedidos").doc(p.id).set(p);}catch(e){console.warn(e);}}
+}
 
 /* ================= APROVAÇÃO FINANCEIRA =================
    O financeiro não aprova "a venda": confirma que os valores e comprovantes chegaram.
@@ -67233,7 +67303,7 @@ async function autorizarDesconto(p,fator){
   p.descontoAutorizado={por:usuarioAtual,quando:hojeISO()+" "+agoraHM(),tabela:tab,fator:+fator,depAbaixo:Math.round(r.depAbaixo*100)/100,
     descItens:descontoTotalItens(p.itens||[])};
   p.descontoRecusado=null;
-  p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;
+  p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;marcarDepRecalc(p);
   p.status=etapaVenda(p);
   registrarEvento(p,"Desconto autorizado · "+tab+" na comissão");
   await gravarPedido(p);
@@ -67271,6 +67341,8 @@ var instAberta=null,instPag={tipo:""},instModo="";
 /* produto incluído na instalação faz parte da venda (regra do Wagner, 12/09): total,
    depreciação, base de comissão e pontos são recalculados */
 function atualizarTotaisPedido(p){
+  sincBaseDepFormas(p.formas||[],false);   /* v658: a forma incluída na instalação ganha o depreciado dela */
+  marcarDepRecalc(p);
   var r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);
   p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;
   if(p.descontoAutorizado)p.descontoAutorizado.depAbaixo=Math.round((r.depAbaixo||0)*100)/100;
