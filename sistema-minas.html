@@ -4239,6 +4239,8 @@ img{max-width:100%}
         <div id="os_cancelNota"></div>
         <!-- v661: a OS fechada cujo pedido ainda pode ser corrigido (ou que já foi aprovado) -->
         <div id="os_pedCorrNota"></div>
+        <!-- v666: o aparelho desta OS está sem número de série no cadastro -->
+        <div id="os_apSerieNota"></div>
         <!-- os cartões de etapa; montarCartoesOS() move as seções abaixo para dentro deles -->
         <div id="os_cartoes"></div>
         <div class="os-etapas" id="os_etapas" hidden></div>
@@ -9263,9 +9265,41 @@ img{max-width:100%}
     <div class="sub" id="sdSer_sub"></div>
     <div id="sdSer_aviso"></div>
     <div id="sdSer_lista"></div>
+    <!-- v666: as séries da OUTRA empresa paradas neste estoque, só para ver -->
+    <div id="sdSer_outra"></div>
     <div class="actions">
+      <button class="btn" type="button" id="sdSer_conf" hidden>Conferir séries</button>
+      <button class="btn" type="button" id="sdSer_add" hidden>Adicionar séries que faltam</button>
       <button class="btn ghost" type="button" id="sdSer_prod" hidden>Abrir o cadastro do produto</button>
       <button class="btn mut" type="button" id="sdSer_fechar">Fechar</button>
+    </div>
+  </div>
+</div>
+<!-- v666: CONFERIR AS SÉRIES de um produto num estoque (séries a mais do que as unidades).
+     Vêm marcadas as do inventário mais recente daquele estoque; quem confere ajusta e confirma. -->
+<div class="modal" id="serConfModal" hidden>
+  <div class="box">
+    <h3>Conferir as séries do estoque</h3>
+    <div class="sub" id="csf_sub"></div>
+    <div id="csf_aviso"></div>
+    <div id="csf_lista"></div>
+    <div id="csf_resumo"></div>
+    <div class="actions">
+      <button class="btn" type="button" id="csf_ok">Confirmar a conferência</button>
+      <button class="btn mut" type="button" id="csf_fechar">Cancelar</button>
+    </div>
+  </div>
+</div>
+<!-- v666: ADICIONAR AS SÉRIES QUE FALTAM num estoque (unidades sem série cadastrada) -->
+<div class="modal" id="serAddModal" hidden>
+  <div class="box">
+    <h3>Adicionar as séries que faltam</h3>
+    <div class="sub" id="aser_sub"></div>
+    <div id="aser_aviso"></div>
+    <div id="aser_linhas"></div>
+    <div class="actions">
+      <button class="btn" type="button" id="aser_ok">Cadastrar as séries</button>
+      <button class="btn mut" type="button" id="aser_fechar">Cancelar</button>
     </div>
   </div>
 </div>
@@ -31217,7 +31251,32 @@ async function ligarSerieAoAparelho(e){
   if(!e||!e.serie||!seriesLidas)return false;
   var n=normSerie(e.serie);
   var d=seriesCad.filter(function(x){return x.loja===e.loja&&x.serieNorm===n;})[0];
-  if(!d||d.equipId===e.id||d.situacao==="estoque")return false;
+  if(!d)return false;
+  /* ===== v666 (item C da demanda dele): A SÉRIE BAIXADA QUE APARECEU NO APARELHO DO CLIENTE =====
+     A conferência baixou a série como "saiu sem série identificada" porque não achou venda nem
+     aparelho. Depois o técnico leu a etiqueta no aparelho do cliente: as duas se LIGAM, a série
+     deixa de estar baixada e passa a estar no cliente, e fica no histórico DAS DUAS. */
+  if(serieBaixadaSemId(d)){
+    var ondeEstava=d.baixadaDe||d.local||"";
+    d.situacao="cliente";d.local="cliente:"+(e.clienteId||"");
+    d.clienteId=e.clienteId||"";d.cliente=e.cliente||"";
+    d.equipId=e.id;
+    d.baixaMotivoAntes=d.baixaMotivo;delete d.baixaMotivo;
+    d.baixaLigadaEm=new Date().toISOString();d.baixaLigadaPor=usuarioAtual;
+    d.em=new Date().toISOString();d.por=usuarioAtual;
+    d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+      texto:"Estava baixada ("+MOTIVO_SEM_ID+") e apareceu no aparelho de "+
+        (e.cliente||"um cliente")+": as duas foram ligadas"+
+        (ondeEstava?(" · tinha saído de "+nomeLocal(ondeEstava)):"")}]);
+    await gravaConf("series",d);
+    e.historico=(e.historico||[]).concat([{data:hojeISO(),hora:agoraHM(),tecnico:usuarioAtual,cobranca:"",
+      texto:"Série "+(d.serie||"")+" ligada a este aparelho: ela estava baixada no estoque como \""+
+        MOTIVO_SEM_ID+"\""}]);
+    try{await gravaConf("equipamentos",e);}catch(eG){console.warn("histórico do aparelho ligado",eG);}
+    try{esquecerReservaSerie();}catch(eR){}
+    return true;
+  }
+  if(d.equipId===e.id||d.situacao==="estoque")return false;
   d.equipId=e.id;d.em=new Date().toISOString();d.por=usuarioAtual;
   await grava("series",d);
   return true;
@@ -32739,7 +32798,41 @@ async function registrarSeriesInv(inv){
       feitos.push({d:d,antes:antes});
     }
   }catch(e){await desfazerSeriesInv(feitos);throw e;}
-  return {n:lista.length,feitos:feitos};
+  /* ===== v666 · ITEM D: AS SÉRIES QUE O INVENTÁRIO NÃO ACHOU =====
+     O inventário é a contagem física. A série que está no cadastro deste estoque e NÃO foi contada
+     não some e não é baixada sozinha: ela fica marcada e vai para a lista "Séries não encontradas
+     no inventário", em Pendências de Série, onde o almoxarifado decide uma por uma. Só entram os
+     produtos em que ALGUÉM contou série — se ninguém contou nenhuma, o inventário não olhou as
+     séries daquele produto e não há o que dizer. */
+  var naoAch=0;
+  try{
+    var pend=[];
+    Object.keys(inv.itens||{}).forEach(function(k){
+      var it=inv.itens[k];
+      if(!it||!it.pid)return;
+      var contadas=[];
+      try{contadas=seriesFinaisInv(it).map(normSerie);}catch(eF){contadas=[];}
+      if(!contadas.length)return;
+      seriesDoLocal(it.pid,inv.local).forEach(function(d){
+        var nn=normSerie(d.serie||d.serieNorm);
+        if(contadas.indexOf(nn)>=0)return;
+        if(d.naoAchada&&d.naoAchada.inventarioId===inv.id)return;
+        pend.push(d);
+      });
+    });
+    for(var q=0;q<pend.length;q++){
+      var dd=pend[q],ant=JSON.parse(JSON.stringify(dd));
+      dd.naoAchada={inventarioId:inv.id,inventarioNumero:inv.numero,local:inv.local,
+        em:new Date().toISOString(),por:usuarioAtual};
+      dd.historico=(dd.historico||[]).concat([{quando:hoje,por:usuarioAtual,
+        texto:"Não encontrada no inventário nº "+inv.numero+" ("+nomeEstoqueInv(inv.local)+
+          ") · continua no cadastro, para o almoxarifado decidir"}]);
+      await gravaConf("series",dd);
+      feitos.push({d:dd,antes:ant});
+      naoAch++;
+    }
+  }catch(eNa){await desfazerSeriesInv(feitos);throw eNa;}
+  return {n:lista.length,feitos:feitos,naoAchadas:naoAch};
 }
 async function desfazerSeriesInv(feitos){
   for(var j=0;j<feitos.length;j++){var f=feitos[j];
@@ -32867,6 +32960,153 @@ async function porSerieNoLocal(pid,nome,s,loc,texto,soMover){
   await gravaConf("series",d);
   if(!ja)seriesCad.push(d);
   return d;
+}
+/* ====================================================================
+   CONFERÊNCIA DE SÉRIES (09/12, v666 — demanda dele)
+   --------------------------------------------------------------------
+   A tela Saldo mostra "5 séries para 3 unidades — 2 a mais — conferir". O inventário é a contagem
+   física e é o que vale, mas até aqui não havia como acertar o CADASTRO das séries: a tela só
+   mostrava. Agora acerta — na tela, um caso por vez, por uma pessoa, com histórico, NUNCA sozinha
+   e NUNCA apagando nada (isto substitui a anotação da pendência 29, por decisão dele).
+   O que vale, por escrito, porque é dinheiro e é aparelho de cliente:
+   · SALDO E QUANTIDADE NÃO MUDAM. Nenhum movimento de estoque é lançado aqui: o que muda é a
+     situação do documento da série;
+   · venda AGUARDANDO APROVAÇÃO nunca tem a série baixada — a conferência mostra e não deixa;
+   · antes de baixar, o sistema PROCURA: pedido aprovado ou aparelho de cliente (vira vendida),
+     série parecida de um dígito (só SUGERE, quem confere decide) e, não achando nada, a série
+     fica "Baixada: saiu sem série identificada" — que é um estado, não um apagamento;
+   · série da OUTRA empresa parada neste estoque aparece em seção separada, só para ver: não se
+     baixa, não se confere e não conta como "a mais" desta empresa (o acerto é do Oráculo);
+   · série que veio por empréstimo é série comum do estoque onde está; ao baixar, o histórico
+     anota "veio pelo empréstimo nº X", e a dívida (quantidade a devolver) NÃO é tocada;
+   · a série "123456" dos purificadores antigos sem série de fábrica pode repetir.
+   ==================================================================== */
+/* séries que podem repetir: purificador antigo que não tem série de fábrica */
+var SERIES_REPETEM=["123456"];
+function serieRepetivel(s){return SERIES_REPETEM.indexOf(normSerie(s))>=0;}
+var MOTIVO_SEM_ID="saiu sem série identificada";
+function serieBaixadaSemId(d){
+  return !!(d&&d.situacao==="baixada"&&String(d.baixaMotivo||"")===MOTIVO_SEM_ID);
+}
+function rotuloSituacaoSerie(d){
+  if(!d)return "";
+  if(d.situacao==="baixada")return "Baixada: "+(d.baixaMotivo||"sem motivo anotado");
+  if(d.situacao==="cliente")return "No cliente "+(d.cliente||"sem nome")+
+    (d.pedidoNumero?" · pedido "+d.pedidoNumero:"");
+  return "Em estoque em "+nomeLocal(d.local||"");
+}
+/* o empréstimo que trouxe esta série (pela lista de séries do próprio empréstimo, não pelo
+   histórico, que mudou de nome com o tempo). A dívida dele não é tocada por nada daqui. */
+function emprestimoDaSerie(d){
+  var n=normSerie(d&&(d.serie||d.serieNorm));
+  if(!n)return null;
+  var achado=null;
+  (emprestimos||[]).forEach(function(e){
+    if(achado||!e)return;
+    (e.itens||[]).forEach(function(it){
+      if(achado||!it)return;
+      if((it.series||[]).some(function(s){return normSerie(s)===n;}))achado=e;
+    });
+  });
+  return achado;
+}
+function textoEmprestimoSerie(d){
+  var e=emprestimoDaSerie(d);
+  return e?(" · veio pelo empréstimo nº "+e.numero):"";
+}
+/* a série de venda parecida com esta (um dígito de diferença): SÓ SUGERE */
+function serieParecidaDeVenda(n){
+  n=normSerie(n);
+  if(!n)return null;
+  var m=reservasDeSerie(),k=Object.keys(m),i;
+  for(i=0;i<k.length;i++)
+    if(pertoDaSerie(n,k[i]))return {serie:k[i],pedido:m[k[i]].pedido,onde:"venda"};
+  for(i=0;i<equipamentos.length;i++){
+    var e=equipamentos[i];
+    if(!e||!e.serie||e.ativo===false)continue;
+    if(e.loja&&e.loja!==lojaAtual)continue;
+    if(pertoDaSerie(n,normSerie(e.serie)))
+      return {serie:String(e.serie).trim(),equip:e,cliente:e.cliente||"",onde:"aparelho"};
+  }
+  return null;
+}
+/* O QUE FAZER COM A SÉRIE QUE SOBRA — a busca antes de qualquer baixa, na ordem dele */
+function destinoSerieSobra(d){
+  var n=normSerie(d&&(d.serie||d.serieNorm));
+  if(!n)return {k:"semid"};
+  var r=null;try{r=reservasDeSerie()[n]||null;}catch(e){r=null;}
+  var eq=null;try{eq=ivsAparelhoDaSerie(n);}catch(e2){eq=null;}
+  if(r){
+    var ap=false;try{ap=pedidoAprovado(r.pedido);}catch(e3){ap=false;}
+    if(!ap)return {k:"aguardando",pedido:r.pedido,
+      texto:"em venda aguardando aprovação, pedido "+(r.pedido.numero||"sem número")};
+    return {k:"vendida",pedido:r.pedido,equip:eq,
+      texto:"vendida no pedido "+(r.pedido.numero||"sem número")+
+        (r.pedido.cliente?" · "+r.pedido.cliente:"")};
+  }
+  if(eq)return {k:"vendida",equip:eq,pedido:null,
+    texto:"está no aparelho de "+(eq.cliente||"um cliente")};
+  var pa=serieParecidaDeVenda(n);
+  if(pa)return {k:"parecida",parecida:pa,
+    texto:"parecida com "+pa.serie+(pa.onde==="venda"
+      ?(" · pedido "+((pa.pedido&&pa.pedido.numero)||"sem número"))
+      :(" · aparelho de "+(pa.cliente||"um cliente")))};
+  return {k:"semid",texto:"nenhuma venda e nenhum aparelho com esta série"};
+}
+/* marca a série como VENDIDA para aquele cliente (nada é apagado) */
+async function marcarSerieVendida(d,ped,eq,origem){
+  if(!d)return false;
+  var cliId=(ped&&ped.clienteId)||(eq&&eq.clienteId)||"";
+  var cliNome=(ped&&ped.cliente)||(eq&&eq.cliente)||"";
+  d.situacao="cliente";d.local="cliente:"+cliId;
+  d.clienteId=cliId;d.cliente=cliNome;
+  if(eq&&eq.id)d.equipId=eq.id;
+  if(ped){d.pedidoId=ped.id;d.pedidoNumero=ped.numero||"";}
+  if(d.reservada)delete d.reservada;
+  d.em=new Date().toISOString();d.por=usuarioAtual;
+  d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:(origem||"Conferência de séries")+": marcada como vendida para "+(cliNome||"o cliente")+
+      (ped?(" · pedido "+(ped.numero||"")):"")+(eq?" · aparelho do cadastro":"")+
+      textoEmprestimoSerie(d)}]);
+  await gravaConf("series",d);
+  return true;
+}
+/* BAIXA a série que não foi achada em lugar nenhum: é um ESTADO, não um apagamento */
+async function baixarSerieSemId(d,origem){
+  if(!d)return false;
+  d.situacao="baixada";d.baixaMotivo=MOTIVO_SEM_ID;
+  d.baixadaEm=new Date().toISOString();d.baixadaPor=usuarioAtual;
+  d.baixadaDe=d.local||"";
+  if(d.reservada)delete d.reservada;
+  if(d.naoAchada)delete d.naoAchada;
+  d.em=new Date().toISOString();d.por=usuarioAtual;
+  d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:(origem||"Conferência de séries")+": baixada — "+MOTIVO_SEM_ID+
+      " (estava em "+nomeLocal(d.baixadaDe)+")"+textoEmprestimoSerie(d)}]);
+  await gravaConf("series",d);
+  return true;
+}
+/* as séries da OUTRA empresa paradas neste estoque: só para ver */
+function seriesOutraEmpresaNoLocal(pid,loc){
+  var o=outraLojaDe(lojaAtual);
+  return seriesDaLojaEmp(o).filter(function(d){
+    return d&&d.produtoId===pid&&d.situacao==="estoque"&&d.local===loc;});
+}
+/* esta série já existe na outra empresa? (só sim ou não e o estoque — nunca dado de cliente) */
+function serieNaOutraEmpresa(s){
+  var n=normSerie(s);
+  if(!n||serieRepetivel(n))return "";
+  var o=outraLojaDe(lojaAtual);
+  var d=seriesDaLojaEmp(o).filter(function(x){return x&&normSerie(x.serie||x.serieNorm)===n;})[0];
+  if(!d)return "";
+  return "já existe na outra empresa"+(d.situacao==="estoque"?(" (estoque "+nomeLocal(d.local||"")+")"):"");
+}
+/* quem informa a série do APARELHO DO CLIENTE: o técnico daquela OS, além de quem já podia */
+function podeSerieAparelho(o){
+  if(podeInformarSeries())return true;
+  if(!o)return false;
+  var eu=usuarioAtual;
+  return !!((o.tecnico&&o.tecnico===eu)||(o.tecnicoCampo&&o.tecnicoCampo===eu));
 }
 /* a devolução leva as séries de volta: as que estão no estoque de origem, as livres primeiro */
 async function devolverSeriesDoLocal(pid,qtd,de,para,texto){
@@ -33602,6 +33842,26 @@ function pendSerieQtd(){
       em:"",dias:0,dif:x.dif,ref:{pid:x.pid,local:x.local}};
   });
 }
+/* ---------- (e) v666: a série que o inventário não achou ----------
+   Vem da marca `naoAchada` escrita no fechamento do inventário. Nada é baixado sozinho: o
+   almoxarifado decide cada uma — procurar nas vendas, baixar ou passar para outro estoque. */
+function pendSerieNaoAchada(){
+  var out=[];
+  (seriesCad||[]).forEach(function(d){
+    if(!serieDaLoja(d)||!d.naoAchada||d.situacao!=="estoque")return;
+    var pr=prodPorId(d.produtoId)||{},q=String(d.naoAchada.em||"").slice(0,10);
+    out.push({tipo:"naoachada",chave:"naoachada:"+d.id,
+      produto:codNomeItem({pid:d.produtoId,cod:pr.cod,nome:pr.nome}),pid:d.produtoId,
+      serie:d.serie||"",serieId:d.id,
+      onde:"não encontrada no inventário nº "+(d.naoAchada.inventarioNumero||"")+" · "+
+        nomeEstoqueInv(d.local||""),
+      quem:d.naoAchada.por||"",local:d.local||"",
+      texto:"Esta série está no cadastro deste estoque e não foi contada no inventário. O que fazer com ela?",
+      em:q,dias:diasDesde(q),dif:0,
+      ref:{serie:d.serie||"",pid:d.produtoId,local:d.local||""}});
+  });
+  return out;
+}
 /* ---------- a lista inteira, já sem o que foi conferido ---------- */
 function pendenciasDeSerie(){
   var L=[];
@@ -33610,6 +33870,7 @@ function pendenciasDeSerie(){
   try{L=L.concat(pendSerieParada());}catch(e){console.warn("pendência de série parada",e);}
   try{L=L.concat(pendSerieQtd());}catch(e){console.warn("pendência de quantidade",e);}
   try{L=L.concat(pendSerieAInformar());}catch(e){console.warn("pendência de série a informar",e);}
+  try{L=L.concat(pendSerieNaoAchada());}catch(e){console.warn("pendência de série não achada",e);}
   return L.filter(function(x){
     if(x.tipo==="qtd"||x.tipo==="parada")return !pendSerieEscondida(x.chave,x.dif);
     return true;
@@ -37250,10 +37511,20 @@ function abrirSeriesDoSaldo(pid,loc){
   $("sdSerModal").hidden=false;
   if(!seriesLidas&&db){
     $("sdSer_lista").innerHTML='<div class="sub">Lendo as séries…</div>';
-    carregarSeries().then(function(){try{pintarSeriesDoSaldo();}catch(e){}}).catch(function(){});
+    carregarSeries().then(function(){try{pintarSeriesDoSaldo();lerOutraParaSeries();}catch(e){}}).catch(function(){});
     return;
   }
   pintarSeriesDoSaldo();
+  lerOutraParaSeries();
+}
+/* v666: as séries da outra empresa, lidas só quando esta janela abre (e guardadas 2 minutos pelo
+   próprio carregarEstoqueOutra). Sem acesso à outra empresa, a seção simplesmente não aparece. */
+function lerOutraParaSeries(){
+  try{
+    carregarEstoqueOutra(outraLojaDe(lojaAtual)).then(function(){
+      try{pintarSeriesDoSaldo();}catch(e){}
+    }).catch(function(){});
+  }catch(e2){}
 }
 function pintarSeriesDoSaldo(){
   var x=sdSerAberto;
@@ -37278,8 +37549,317 @@ function pintarSeriesDoSaldo(){
           "</code>"+(oc?" · "+esc(oc):"")+"</span>";
       }).join("")+"</div>")
     :'<div class="empty"><div class="big">Nenhuma série cadastrada</div>Peça ao almoxarifado para cadastrar em Informar séries do estoque.</div>';
+  /* v666: as séries da OUTRA empresa paradas neste estoque — SÓ PARA VER. Não se baixa, não se
+     confere e não entra na conta de "a mais" desta empresa (decisão dele: o acerto é do Oráculo). */
+  var out=[];try{out=seriesOutraEmpresaNoLocal(x.pid,x.loc);}catch(eOe){out=[];}
+  $("sdSer_outra").innerHTML=out.length
+    ?('<div class="note warn" style="margin-top:10px"><b>Séries da outra empresa neste estoque ('+out.length+")</b>"+
+      "<br>São documentos da "+esc(nomeLojaId(outraLojaDe(lojaAtual)))+" parados aqui. Elas <b>não</b> contam na conta acima, "+
+      "não se baixam e não se conferem por esta tela."+
+      '<div class="ser-chips" style="margin-top:6px">'+out.map(function(d){
+        return '<span class="pill p-mut"><code>'+esc(d.serie||"")+"</code></span>";}).join("")+"</div></div>")
+    :"";
+  /* v666: os dois caminhos que acertam o cadastro, só para quem mexe em série */
+  var podeS=false;try{podeS=podeInformarSeries();}catch(eP){podeS=false;}
+  var falta=0;try{falta=faltamSeriesNoLocal(x.pid,x.loc);}catch(eF){falta=0;}
+  if($("sdSer_conf")){
+    $("sdSer_conf").hidden=!(podeS&&dif<0);
+    $("sdSer_conf").onclick=function(){abrirConferenciaSeries(x.pid,x.loc);};
+  }
+  if($("sdSer_add")){
+    $("sdSer_add").hidden=!(podeS&&falta>0);
+    $("sdSer_add").textContent="Adicionar séries que faltam ("+falta+")";
+    $("sdSer_add").onclick=function(){abrirAdicionarSeries(x.pid,x.loc);};
+  }
 }
 window.__seriesSaldoMF=function(pid,loc){return abrirSeriesDoSaldo(pid,loc);};
+/* ===== v666 · ITEM A: CONFERIR AS SÉRIES (séries a mais do que as unidades) =====
+   Vêm marcadas as séries do inventário FECHADO mais recente daquele estoque — a contagem física é
+   o que vale. Quem confere ajusta e confirma, e não dá para confirmar mais marcadas do que
+   unidades. Para cada série NÃO marcada o sistema procura ANTES de baixar. */
+var CSF=null;
+/* as séries do inventário fechado mais recente daquele estoque e produto */
+function seriesUltimoInvLocal(pid,loc){
+  var achado=null;
+  (inventarios||[]).forEach(function(inv){
+    if(!inv||inv.loja!==lojaAtual||inv.status!=="fechado"||inv.local!==loc)return;
+    var it=(inv.itens||{})[pid];
+    if(!it)return;
+    if(!achado||String(inv.fechadoEm||"")>String(achado.fechadoEm||""))achado=inv;
+  });
+  if(!achado)return {inv:null,series:[]};
+  var l=[];try{l=seriesFinaisInv((achado.itens||{})[pid]||{});}catch(e){l=[];}
+  return {inv:achado,series:l.map(normSerie)};
+}
+async function abrirConferenciaSeries(pid,loc){
+  if(!podeInformarSeries()){
+    toast("Só o almoxarifado, o Gerente e o Administrador conferem séries.");return false;}
+  try{await carregarSeries();}
+  catch(e){toast("Não deu para ler as séries no banco. Confira a internet e tente de novo.");return false;}
+  var pr=prodPorId(pid)||{},sal=0;
+  try{sal=+saldoEm(pid,loc)||0;}catch(eS){sal=0;}
+  var ult=seriesUltimoInvLocal(pid,loc);
+  var lista=seriesDoLocal(pid,loc).map(function(d){
+    var n=normSerie(d.serie||d.serieNorm);
+    return {d:d,n:n,marcada:ult.series.indexOf(n)>=0,destino:destinoSerieSobra(d),escolha:"deixar"};
+  });
+  /* nenhum inventário daquele produto: ninguém vem marcado, e a tela diz isso */
+  CSF={pid:pid,loc:loc,saldo:sal,prod:pr,inv:ult.inv,itens:lista};
+  $("serConfModal").hidden=false;
+  pintarConferenciaSeries();
+  return true;
+}
+function pintarConferenciaSeries(){
+  var x=CSF;if(!x||!$("serConfModal")||$("serConfModal").hidden)return;
+  var marc=x.itens.filter(function(i){return i.marcada;}).length;
+  $("csf_sub").textContent=(x.prod.cod?x.prod.cod+" · ":"")+(x.prod.nome||"")+" · "+
+    nomeEstoqueInv(x.loc)+" · saldo "+x.saldo+(x.saldo===1?" unidade":" unidades");
+  $("csf_aviso").innerHTML=x.inv
+    ?('<div class="note"><b>Vieram marcadas as séries contadas no inventário nº '+
+      esc(String(x.inv.numero))+"</b>, de "+esc(dataBR(String(x.inv.fechadoEm||"").slice(0,10)))+
+      " — a contagem física é o que vale. Confira a etiqueta de cada caixa antes de confirmar.</div>")
+    :'<div class="note warn"><b>Este estoque não tem inventário fechado deste produto.</b> Nenhuma série veio marcada: marque as que estão na prateleira.</div>';
+  var h='<table class="tb"><thead><tr><th>Está na prateleira</th><th>Série</th>'+
+    "<th>O que o sistema achou</th><th>O que vai acontecer</th></tr></thead><tbody>";
+  x.itens.forEach(function(i,ix){
+    var de=i.destino,aco="",cor="";
+    if(i.marcada){aco="fica em estoque";cor="p-ok";}
+    else if(de.k==="aguardando"){aco="NÃO baixa — venda aguardando aprovação";cor="p-warn";}
+    else if(de.k==="vendida"){aco="marcar como vendida";cor="p-acc";}
+    else if(de.k==="parecida"){
+      aco='<select data-csfe="'+ix+'" aria-label="O que fazer com esta série">'+
+        '<option value="deixar"'+(i.escolha==="deixar"?" selected":"")+">deixar como está — vou conferir a etiqueta</option>"+
+        '<option value="baixar"'+(i.escolha==="baixar"?" selected":"")+">baixar: "+esc(MOTIVO_SEM_ID)+"</option></select>";
+      cor="p-warn";
+    }
+    else aco="baixar: "+MOTIVO_SEM_ID;
+    h+="<tr><td><input type=\"checkbox\" data-csfm=\""+ix+'" '+(i.marcada?"checked":"")+
+      ' aria-label="A série '+esc(i.d.serie||"")+' está na prateleira"></td>'+
+      "<td><code>"+esc(i.d.serie||"")+"</code>"+
+      (emprestimoDaSerie(i.d)?' <span class="pill p-mut">empréstimo nº '+esc(String(emprestimoDaSerie(i.d).numero))+"</span>":"")+"</td>"+
+      '<td class="t-sub">'+esc(de.texto||"")+"</td>"+
+      '<td><span class="pill '+(cor||"p-mut")+'">'+(de.k==="parecida"&&!i.marcada?aco:esc(aco))+"</span></td></tr>";
+  });
+  $("csf_lista").innerHTML=h+"</tbody></table>";
+  var baixar=x.itens.filter(function(i){return !i.marcada&&(i.destino.k==="semid"||(i.destino.k==="parecida"&&i.escolha==="baixar"));}).length;
+  var vend=x.itens.filter(function(i){return !i.marcada&&i.destino.k==="vendida";}).length;
+  var seg=x.itens.filter(function(i){return !i.marcada&&(i.destino.k==="aguardando"||(i.destino.k==="parecida"&&i.escolha==="deixar"));}).length;
+  var passa=marc<=x.saldo;
+  $("csf_resumo").innerHTML='<div class="note '+(passa?"":"crit")+'"><b>'+marc+" marcada(s) para "+
+    x.saldo+(x.saldo===1?" unidade":" unidades")+".</b>"+
+    (passa?"":" Não dá para confirmar mais séries na prateleira do que unidades no saldo: desmarque "+(marc-x.saldo)+".")+
+    "<br>Ao confirmar: "+vend+" marcada(s) como vendida, "+baixar+" baixada(s) e "+seg+" sem mexer."+
+    " O saldo e a quantidade não mudam, e nada é apagado.</div>";
+  $("csf_ok").disabled=!passa;
+  Array.prototype.forEach.call($("csf_lista").querySelectorAll("[data-csfm]"),function(c){
+    c.onchange=function(){x.itens[+c.getAttribute("data-csfm")].marcada=c.checked;pintarConferenciaSeries();};});
+  Array.prototype.forEach.call($("csf_lista").querySelectorAll("[data-csfe]"),function(s){
+    s.onchange=function(){x.itens[+s.getAttribute("data-csfe")].escolha=s.value;pintarConferenciaSeries();};});
+}
+function confirmarConferenciaSeries(){return travaSalvar("confirmarConferenciaSeries",confirmarConferenciaSeries__corpo,this,arguments);}
+async function confirmarConferenciaSeries__corpo(){
+  var x=CSF;
+  if(!x)return false;
+  if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador conferem séries.");return false;}
+  var marc=x.itens.filter(function(i){return i.marcada;}).length;
+  if(marc>x.saldo){
+    $("csf_aviso").innerHTML='<div class="note crit">Há mais séries marcadas do que unidades no saldo. Desmacar '+(marc-x.saldo)+" antes de confirmar.</div>";
+    return false;}
+  var fazer=x.itens.filter(function(i){
+    if(i.marcada)return false;
+    if(i.destino.k==="vendida")return true;
+    if(i.destino.k==="semid")return true;
+    return i.destino.k==="parecida"&&i.escolha==="baixar";
+  });
+  if(!fazer.length){
+    $("csf_aviso").innerHTML='<div class="note">Nada a mudar: todas as séries ficam como estão.</div>';
+    return false;}
+  var feitas=0,erro="";
+  for(var k=0;k<fazer.length;k++){
+    var i=fazer[k];
+    try{
+      if(i.destino.k==="vendida")await marcarSerieVendida(i.d,i.destino.pedido,i.destino.equip,"Conferência de séries");
+      else await baixarSerieSemId(i.d,"Conferência de séries");
+      feitas++;
+    }catch(e){erro=(e&&e.message)||String(e);break;}
+  }
+  if(erro){
+    $("csf_aviso").innerHTML='<div class="note crit"><b>'+feitas+" série(s) gravada(s) e a seguinte NÃO: </b>"+
+      esc(erro)+" Nada mais foi mexido — confira a lista e tente de novo.</div>";
+    pintarConferenciaSeries();
+    try{esquecerReservaSerie();}catch(e2){}
+    return false;}
+  $("serConfModal").hidden=true;CSF=null;
+  try{esquecerReservaSerie();}catch(e3){}
+  toast(feitas+" série(s) conferida(s). O saldo não mudou.");
+  try{pintarSeriesDoSaldo();renderEstSaldo();}catch(eR){}
+  try{renderPendSerie();}catch(eP){}
+  return true;
+}
+/* ===== v666 · ITEM B: ADICIONAR AS SÉRIES QUE FALTAM =====
+   Recusa série que já exista em qualquer estoque, venda ou cliente, das DUAS empresas, e recusa
+   passar do número de unidades. Da outra empresa sai só "já existe na outra empresa". */
+var ASER=null;
+async function abrirAdicionarSeries(pid,loc){
+  if(!podeInformarSeries()){
+    toast("Só o almoxarifado, o Gerente e o Administrador cadastram séries.");return false;}
+  try{await carregarSeries();}
+  catch(e){toast("Não deu para ler as séries no banco. Confira a internet e tente de novo.");return false;}
+  var falta=0;try{falta=faltamSeriesNoLocal(pid,loc);}catch(eF){falta=0;}
+  if(falta<=0){toast("Este estoque não está com unidade sem série.");return false;}
+  var pr=prodPorId(pid)||{};
+  ASER={pid:pid,loc:loc,falta:falta,prod:pr,linhas:[],outraErro:""};
+  for(var i=0;i<falta;i++)ASER.linhas.push("");
+  $("serAddModal").hidden=false;
+  $("aser_sub").textContent=(pr.cod?pr.cod+" · ":"")+(pr.nome||"")+" · "+nomeEstoqueInv(loc)+
+    " · "+falta+(falta===1?" unidade sem série":" unidades sem série");
+  $("aser_aviso").innerHTML='<div class="sub">Conferindo a outra empresa…</div>';
+  pintarAdicionarSeries();
+  /* a conferência das duas empresas: sem ela, NÃO deixa cadastrar */
+  var r=null;
+  try{r=await carregarEstoqueOutra(outraLojaDe(lojaAtual));}catch(eO){r=null;}
+  if(ASER)ASER.outraErro=(r&&r.erro)?r.erro:(r?"":"não deu para ler a outra empresa");
+  pintarAdicionarSeries();
+  return true;
+}
+function pintarAdicionarSeries(){
+  var x=ASER;if(!x||!$("serAddModal")||$("serAddModal").hidden)return;
+  $("aser_linhas").innerHTML=x.linhas.map(function(s,i){
+    return '<div class="iv-sl"><span class="iv-sn">'+(i+1)+'</span>'+
+      '<input data-aser="'+i+'" autocomplete="off" placeholder="digite ou leia a etiqueta" value="'+esc(s)+'">'+
+      '<button class="btn ghost sm" type="button" data-aserl="'+i+'">ler</button></div>';
+  }).join("");
+  Array.prototype.forEach.call($("aser_linhas").querySelectorAll("[data-aser]"),function(c){
+    c.addEventListener("input",function(){x.linhas[+c.getAttribute("data-aser")]=c.value;});});
+  Array.prototype.forEach.call($("aser_linhas").querySelectorAll("[data-aserl]"),function(b){
+    b.onclick=function(){var c=$("aser_linhas").querySelector('[data-aser="'+b.getAttribute("data-aserl")+'"]');
+      if(window.__lerCodigoMF)window.__lerCodigoMF(c);};});
+  $("aser_ok").disabled=!!x.outraErro;
+  if(x.outraErro)
+    $("aser_aviso").innerHTML='<div class="note crit"><b>Não deu para conferir as séries da outra empresa:</b> '+
+      esc(x.outraErro)+" Sem essa conferência eu não cadastro, para não repetir série. Tente de novo em instantes.</div>";
+  else if(!$("aser_aviso").querySelector(".crit"))
+    $("aser_aviso").innerHTML='<div class="note">São '+x.falta+" unidade(s) sem série. A série que já existir em qualquer estoque, venda ou cliente — das duas empresas — é recusada.</div>";
+}
+/* o que impede esta série de entrar ("" = pode entrar) */
+function recusaSerieNova(s,pid,loc,jaDigitadas){
+  var v=String(s||"").trim(),n=normSerie(v);
+  if(!n)return "está em branco";
+  if(!serieRepetivel(n)&&(jaDigitadas||[]).filter(function(o){return normSerie(o)===n;}).length>1)
+    return "foi digitada duas vezes aqui";
+  if(serieRepetivel(n))return "";
+  var onde="";
+  try{onde=ondeEstaSerie(v,null,"",null);}catch(e){onde="";}
+  if(onde)return onde;
+  var outra=serieNaOutraEmpresa(v);
+  if(outra)return outra;
+  var outro=seriesCad.filter(function(d){
+    return serieDaLoja(d)&&normSerie(d.serie||d.serieNorm)===n&&d.produtoId!==pid;})[0];
+  if(outro)return "é a série de outro produto ("+(outro.produto||"")+")";
+  return "";
+}
+function gravarSeriesQueFaltam(){return travaSalvar("gravarSeriesQueFaltam",gravarSeriesQueFaltam__corpo,this,arguments);}
+async function gravarSeriesQueFaltam__corpo(){
+  var x=ASER;
+  if(!x)return false;
+  if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador cadastram séries.");return false;}
+  if(x.outraErro){
+    $("aser_aviso").innerHTML='<div class="note crit">Sem a conferência da outra empresa eu não cadastro. Tente de novo.</div>';
+    return false;}
+  var cheias=x.linhas.filter(function(s){return String(s||"").trim();});
+  if(!cheias.length){
+    $("aser_aviso").innerHTML='<div class="note crit">Digite ao menos uma série.</div>';return false;}
+  /* o número de unidades NÃO se passa: a lista já nasce do tamanho da falta, e aqui confere de novo */
+  var falta=0;try{falta=faltamSeriesNoLocal(x.pid,x.loc);}catch(eF){falta=0;}
+  if(cheias.length>falta){
+    $("aser_aviso").innerHTML='<div class="note crit"><b>São '+falta+" unidade(s) sem série e você digitou "+
+      cheias.length+".</b> Nada foi cadastrado.</div>";return false;}
+  var ruins=[];
+  cheias.forEach(function(s){
+    var r=recusaSerieNova(s,x.pid,x.loc,cheias);
+    if(r)ruins.push({s:s,r:r});
+  });
+  if(ruins.length){
+    $("aser_aviso").innerHTML='<div class="note crit"><b>Nada foi cadastrado.</b><br>'+
+      ruins.map(function(b){return "<code>"+esc(b.s)+"</code>: "+esc(b.r);}).join("<br>")+"</div>";
+    return false;}
+  var feitas=0,erro="";
+  for(var i=0;i<cheias.length;i++){
+    try{
+      await porSerieNoLocal(x.pid,x.prod.nome||"",cheias[i],x.loc,
+        "Cadastrada na conferência do Saldo em "+nomeLocal(x.loc),false);
+      feitas++;
+    }catch(e){erro=(e&&e.message)||String(e);break;}
+  }
+  if(erro){
+    $("aser_aviso").innerHTML='<div class="note crit"><b>'+feitas+" série(s) cadastrada(s) e a seguinte NÃO: </b>"+esc(erro)+"</div>";
+    return false;}
+  $("serAddModal").hidden=true;ASER=null;
+  try{esquecerReservaSerie();}catch(e2){}
+  toast(feitas+" série(s) cadastrada(s). O saldo não mudou.");
+  try{pintarSeriesDoSaldo();renderEstSaldo();}catch(eR){}
+  try{renderPendSerie();}catch(eP){}
+  return true;
+}
+/* ===== v666 · ITEM D: os três caminhos da série que o inventário não achou ===== */
+function resolverSerieNaoAchada(){return travaSalvar("resolverSerieNaoAchada",resolverSerieNaoAchada__corpo,this,arguments);}
+async function resolverSerieNaoAchada__corpo(d){
+  if(!d)return false;
+  var de=destinoSerieSobra(d);
+  if(de.k==="aguardando"){
+    toast("Esta série está "+de.texto+". Nada foi mexido: venda aguardando aprovação não tem série baixada.");
+    return false;}
+  if(de.k==="parecida"){
+    toast("Não achei esta série, mas achei uma parecida: "+de.texto+". Confira a etiqueta — eu só sugiro.");
+    return false;}
+  if(de.k==="semid"){
+    toast("Não achei esta série em venda nenhuma nem em aparelho de cliente. Para tirá-la do estoque, use Baixar a série.");
+    return false;}
+  await marcarSerieVendida(d,de.pedido,de.equip,"Série não encontrada no inventário");
+  if(d.naoAchada){delete d.naoAchada;await gravaConf("series",d);}
+  try{esquecerReservaSerie();}catch(e){}
+  toast("Série marcada como vendida: "+de.texto+".");
+  try{renderPendSerie();pintarSeriesDoSaldo();renderEstSaldo();}catch(eR){}
+  return true;
+}
+function acharSerieNaoAchada(){return travaSalvar("acharSerieNaoAchada",acharSerieNaoAchada__corpo,this,arguments);}
+async function acharSerieNaoAchada__corpo(d){
+  if(!d)return false;
+  if(!confirm("Confirmar que a série "+(d.serie||"")+" está mesmo na prateleira de "+
+    nomeLocal(d.local||"")+"? Ela sai da lista e continua em estoque."))return false;
+  delete d.naoAchada;
+  d.em=new Date().toISOString();d.por=usuarioAtual;
+  d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:"Conferida depois do inventário: a série está na prateleira de "+nomeLocal(d.local||"")}]);
+  await gravaConf("series",d);
+  toast("Série conferida: continua em estoque.");
+  try{renderPendSerie();pintarSeriesDoSaldo();}catch(eR){}
+  return true;
+}
+function baixarSerieNaoAchada(){return travaSalvar("baixarSerieNaoAchada",baixarSerieNaoAchada__corpo,this,arguments);}
+async function baixarSerieNaoAchada__corpo(d){
+  if(!d)return false;
+  var de=destinoSerieSobra(d);
+  if(de.k==="aguardando"){
+    toast("Esta série está "+de.texto+". Venda aguardando aprovação não tem série baixada.");
+    return false;}
+  if(!confirm("Baixar a série "+(d.serie||"")+" como \""+MOTIVO_SEM_ID+
+    "\"? Ela sai do estoque no cadastro, nada é apagado e o saldo não muda."))return false;
+  await baixarSerieSemId(d,"Série não encontrada no inventário");
+  try{esquecerReservaSerie();}catch(e){}
+  toast("Série baixada: "+MOTIVO_SEM_ID+".");
+  try{renderPendSerie();pintarSeriesDoSaldo();renderEstSaldo();}catch(eR){}
+  return true;
+}
+window.__serieNaoAchadaMF={lista:function(){return pendSerieNaoAchada();},
+  procurar:function(d){return resolverSerieNaoAchada__corpo(d);},
+  achei:function(d){return acharSerieNaoAchada__corpo(d);},
+  baixar:function(d){return baixarSerieSemId(d,"Série não encontrada no inventário");}};
+window.__conferirSeriesMF={abrir:function(pid,loc){return abrirConferenciaSeries(pid,loc);},
+  estado:function(){return CSF;},confirmar:function(){return confirmarConferenciaSeries__corpo();},
+  addAbrir:function(pid,loc){return abrirAdicionarSeries(pid,loc);},addEstado:function(){return ASER;},
+  addGravar:function(){return gravarSeriesQueFaltam__corpo();},recusa:recusaSerieNova,
+  destino:function(d){return destinoSerieSobra(d);}};
 /* ---------- resolver a pendência (v644) ----------
    Uma pergunta por janela, motivo obrigatório onde ele pediu, e tudo com quem fez e quando.
    Quem CADASTRA ou MOVE série é quem já podia hoje (podeInformarSeries). O "Conferido" segue o
@@ -37323,6 +37903,15 @@ function acaoPendSerie(a,x){
   if(a==="mover"){
     if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador mexem nas séries.");return;}
     abrirPendSerieJanela("mover",x);return;
+  }
+  /* ===== v666: os três caminhos da série que o inventário não achou ===== */
+  if(a==="procurar"||a==="achei"||a==="baixarsemid"){
+    if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador mexem nas séries.");return;}
+    var dN=(seriesCad||[]).filter(function(y){return y.id===x.serieId;})[0];
+    if(!dN){toast("Esta série não está mais na lista. Abra a tela de novo.");return;}
+    if(a==="procurar"){resolverSerieNaoAchada(dN,x);return;}
+    if(a==="achei"){acharSerieNaoAchada(dN);return;}
+    baixarSerieNaoAchada(dN);return;
   }
   /* v648: informar a série que faltou, pela mesma caixa — e levá-la ao aparelho do cliente */
   if(a==="informar"){
@@ -37472,7 +38061,8 @@ window.__pendSerieAcaoMF=function(a,ch){
 window.__pendSerieOkMF=function(){return confirmarPendSerie__corpo();};
 /* ---------- a tela das pendências de série (v644) ---------- */
 var SP_CATS=[["tudo","Todas"],["venda","Venda"],["etiqueta","Etiqueta"],
-  ["parada","Série parada"],["qtd","Quantidade não bate"],["ainformar","Série a informar"]];
+  ["parada","Série parada"],["qtd","Quantidade não bate"],["ainformar","Série a informar"],
+  ["naoachada","Não achada no inventário"]];
 function ligarPendSerie(){
   var b=$("spBusca");
   if(b&&!b.__ligado){
@@ -37544,6 +38134,7 @@ function renderPendSerie(){
 }
 var SP_NOMES={venda:"Venda com série de outro estoque",etiqueta:"Etiqueta fora do cadastro",
   parada:"Série parada depois da venda",qtd:"Quantidade não bate",
+  naoachada:"Série não encontrada no inventário",
   ainformar:"Venda aprovada com série a informar"};
 function cartaoPendSerie(x){
   var grave=(x.tipo==="qtd"||x.tipo==="parada"||(x.dias||0)>=7);
@@ -37555,6 +38146,12 @@ function cartaoPendSerie(x){
   if(x.serie&&(x.equipId||x.clienteId))b.push(["cliente","Pôr no aparelho do cliente"]);
   /* v648: a série que ainda não existe não se "confere" — ela se informa */
   if(x.tipo==="ainformar")b.push(["informar","Informar a série"]);
+  /* v666: a série que o inventário não achou tem os três caminhos dele */
+  else if(x.tipo==="naoachada"){
+    b.push(["procurar","Procurar nas vendas"]);
+    b.push(["achei","Achei: está no estoque"]);
+    b.push(["baixarsemid","Baixar a série"]);
+  }
   else b.push(["conferido","Conferido — estava certo"]);
   if(x.pedidoId)b.push(["pedido","Abrir o pedido"]);
   if(x.tipo==="qtd")b.push(["inv","Ir ao Inventário"]);
@@ -59802,6 +60399,8 @@ function renderManutCli(c,rotAba){
         '">Alterar endereço deste aparelho</button>'+
         /* v642 (ponto 6 dele): a série do aparelho se informa e se corrige AQUI — é nesta ficha
            que ele arruma o aparelho antigo que nunca teve série anotada. */
+        /* v666: o aparelho sem série diz isso com todas as letras, na ficha do cliente */
+        (e.serie?"":' <span class="pill p-warn">Sem número de série cadastrado</span>')+
         ' <button class="btn ghost sm" type="button" data-mcser="'+esc(e.id)+'">'+
         (e.serie?"Corrigir a série":"Informar a série")+'</button></div>'+
         "</div></td>"+
@@ -64738,6 +65337,7 @@ function ajustarEtapasOS(){
   try{renderAvalLojaOS();}catch(e){console.warn("avaliação da loja",e);}
   try{renderCancelOS();}catch(e){console.warn("cancelamento pedido",e);}
   try{renderCorrPedOS();}catch(e){console.warn("corrigir o pedido da OS",e);}
+  try{renderSerieAparelhoOS();}catch(e){console.warn("série do aparelho da OS",e);}
   try{renderTecLojaOS();}catch(e){console.warn("técnico da loja",e);}
   try{renderSaidaOS();}catch(e){console.warn("saída do aparelho",e);}
   try{renderExecucaoOS();}catch(e){console.warn("execução",e);}
@@ -65931,6 +66531,40 @@ function renderCorrPedOS(){
         : "Só quem participa desta venda ou a gestão pode corrigi-lo.")+
       "<br>Pagamento lançado: "+esc(resumoFormasPed(p))+" · total "+BRL(p.total)+"</div>";
 }
+/* ===== v666 · ITEM C: O APARELHO DO CLIENTE SEM NÚMERO DE SÉRIE =====
+   O purificador vendido sem série (instalação de outra pessoa, instalação agendada, aparelho
+   antigo que nunca teve a etiqueta anotada) mostra o aviso aqui na OS e na ficha do cliente, com
+   o caminho para o técnico ler a etiqueta e informar. Quem informa: o técnico DESTA OS, além do
+   almoxarifado, do Gerente e do Administrador. */
+function aparelhoSemSerieOS(o){
+  if(!o||!o.equipId)return null;
+  var e=null;try{e=equipPorId(o.equipId);}catch(er){e=null;}
+  if(!e||String(e.serie||"").trim())return null;
+  if(e.loja&&e.loja!==lojaAtual)return null;
+  return e;
+}
+function renderSerieAparelhoOS(){
+  var w=$("os_apSerieNota");if(!w)return;
+  var o=editandoOS,e=aparelhoSemSerieOS(o);
+  if(!e){w.innerHTML="";return;}
+  var pode=false;try{pode=podeSerieAparelho(o);}catch(er){pode=false;}
+  w.innerHTML='<div class="note warn"><b>Sem número de série cadastrado.</b> '+
+    "O aparelho desta OS ("+esc(e.produto||e.equipamento||"")+") está sem a série no cadastro do cliente. "+
+    (pode
+      ? 'Leia a etiqueta do aparelho e informe aqui. <div class="actions" style="margin-top:6px">'+
+        '<button class="btn sm" type="button" id="osApSerie">Informar a série do aparelho</button></div>'
+      : "Quem informa é o técnico desta OS, o almoxarifado, o Gerente ou o Administrador.")+
+    "</div>";
+  if($("osApSerie"))$("osApSerie").onclick=function(){
+    if(!podeSerieAparelho(editandoOS)){
+      toast("Quem informa a série é o técnico desta OS, o almoxarifado, o Gerente ou o Administrador.");return;}
+    abrirSerieAparelho(e,function(){
+      try{renderSerieAparelhoOS();}catch(er){}
+      try{renderOS();}catch(er2){}
+    });
+  };
+}
+window.__serieApOSMF=function(){return renderSerieAparelhoOS();};
 function abrirCorrecaoPedidoOS(){
   var o=editandoOS;if(!o)return;
   var r=corrigirPedidoOS(o);
@@ -84941,6 +85575,11 @@ function ligar(){
     if(!pr||!ehAdministrador())return;
     $("sdSerModal").hidden=true;sdSerAberto=null;
     ir("produtos");abrirProduto(pr);};
+  /* ---- v666: conferir as séries e adicionar as que faltam ---- */
+  if(bSer=$("csf_fechar"))bSer.onclick=function(){$("serConfModal").hidden=true;CSF=null;};
+  if(bSer=$("csf_ok"))bSer.onclick=function(){confirmarConferenciaSeries();};
+  if(bSer=$("aser_fechar"))bSer.onclick=function(){$("serAddModal").hidden=true;ASER=null;};
+  if(bSer=$("aser_ok"))bSer.onclick=function(){gravarSeriesQueFaltam();};
   if(bSer=$("eqs_fechar"))bSer.onclick=function(){$("eqSerModal").hidden=true;eqSerAberto=null;};
   if(bSer=$("eqs_ok"))bSer.onclick=function(){salvarSerieAparelho();};
   if(bSer=$("eqs_ler"))bSer.onclick=function(){
