@@ -57164,6 +57164,73 @@ function abrirAtivServicoOS(o){
 function qtdItemOS(i){return (i&&i.naoUsado)?0:((i&&i.qtd)||1);}
 function itemNaoUsadoOS(i){return !!(i&&i.naoUsado);}
 function totalItensOS(o){return ((o&&o.itensOS)||[]).reduce(function(a,i){return a+(+i.valor||0)*qtdItemOS(i);},0);}
+/* UMA FONTE SÓ PARA TODO PAPEL DA OS (09/12, v664). O "Orçamento do serviço" impresso — o mesmo
+   PDF que vai ao cliente pelo WhatsApp — montava a tabela lendo `o.pecas` e `o.mao`, o lugar
+   ANTIGO. A migração (migrarPecasOS, chamada em abrirOS) passa tudo isso para `itensOS` e zera
+   pecas/mao/taxa, e a OS nova já nasce só com itensOS: resultado, o papel saía "Sem peças" e
+   "R$ 0,00" em QUALQUER OS, enquanto o total, que vem do totalOS, saía certo.
+   Daqui para a frente todo papel e todo resumo leem por aqui: os itens da OS, e só se eles não
+   existirem (OS antiga ainda não aberta desde a migração) o lugar antigo, com a mão de obra e os
+   outros custos virando linha de serviço — a mesma ordem da itensFichaOS. Nada é gravado: isto é
+   leitura. As marcas de cada item (coberto pelo plano, cobrado na abertura, vem com, não usei)
+   vêm junto, para o papel mostrar o que a tela mostra. */
+function itensPapelOS(o){
+  if(!o)return [];
+  if((o.itensOS||[]).length)return (o.itensOS||[]).slice();
+  var l=(o.pecas||[]).slice();
+  if(+o.mao>0)l.push({pid:"",nome:"Mão de obra",qtd:1,valor:+o.mao,servico:true});
+  if(+o.taxa>0)l.push({pid:"",nome:"Outros custos",qtd:1,valor:+o.taxa,servico:true});
+  return l;
+}
+function somaItensPapelOS(o){
+  return itensPapelOS(o).reduce(function(a,i){return a+(+i.valor||0)*qtdItemOS(i);},0);
+}
+/* serviço no papel: o item convertido pela migração, o Serviço de Orçamento da abertura ou o
+   produto de grupo de serviço (achado no ensaio: sem o produto no cadastro, o Serviço de
+   Orçamento caía no subtotal das peças) */
+function servicoPapelOS(i){
+  if(i&&(i.servico||i.orcamentoOS))return true;
+  try{return ehServico(i);}catch(e){return false;}
+}
+/* O APARELHO NUNCA SAI COMO "Equipamento" (09/12, v664). A OS grava a palavra genérica
+   "Equipamento" no campo quando não há produto escolhido nem marca digitada — e o papel mostrava
+   só ela. O que está gravado não se toca: na hora de montar o papel, vale o que a OS tem de
+   verdade (marca e modelo), depois o aparelho ligado pelo equipId, e só se não houver nada
+   "Não informado". Mesma coisa para o número de série. */
+function textoGenericoEquipOS(t){
+  var s=String(t||"").trim();
+  return !s||/^equipamento$/i.test(s);
+}
+function equipamentoDaOS(o){
+  if(!o)return "Não informado";
+  if(!textoGenericoEquipOS(o.equipamento))return String(o.equipamento).trim();
+  function junta(a,b){
+    var p=[String(a||"").trim(),String(b||"").trim()].filter(function(x){return !!x;});
+    if(p.length===2&&p[0].toLowerCase().indexOf(p[1].toLowerCase())>=0)p.pop();
+    return p.join(" ");
+  }
+  var mm=junta(o.marca,o.modelo);
+  if(mm&&!textoGenericoEquipOS(mm))return mm;
+  var e=null;try{e=o.equipId?equipPorId(o.equipId):null;}catch(eq){e=null;}
+  if(e){
+    var n=junta(e.produto||e.equipamento,e.modelo)||junta(e.marca,e.modelo);
+    if(n&&!textoGenericoEquipOS(n))return n;
+  }
+  return "Não informado";
+}
+function serieDaOS(o){
+  if(!o)return "";
+  var s=String(o.serie||"").trim();
+  if(s)return s;
+  var e=null;try{e=o.equipId?equipPorId(o.equipId):null;}catch(eq){e=null;}
+  return (e&&String(e.serie||"").trim())||"";
+}
+/* o papel foi remontado: o PDF guardado do comprovante E o do orçamento da OS saem da memória,
+   senão o próximo envio manda o papel velho (as duas chaves, "os:" e "osorc:") */
+function esquecerPdfsOS(o){
+  if(!o)return;
+  try{esquecerPdf("os:"+o.id);esquecerPdf("osorc:"+o.id);}catch(e){}
+}
 function resumoItensOS(lista){
   return (lista||[]).map(function(i){
     if(itemNaoUsadoOS(i))return i.nome+": não usei";
@@ -57498,12 +57565,13 @@ function resumoProcessoOS(o,fase){
   var origem=o.origemAtiv?atendPorId(o.origemAtiv):null;
   var primeiro=origem||atendsDe(o.clienteId).filter(function(a){return a.natureza==="atendimento"&&(a.data||"")<=(o.abertura||"9999");})
     .sort(function(x,y){return String(y.data||"").localeCompare(String(x.data||""));})[0];
-  var at=ativTecDaOS(o),ped=pedidoDaOS(o),lista=ped?ped.itens:(o.itensOS||[]),fs=ped?ped.formas:(o.formasOS||[]);
+  /* v664: sem pedido, os itens vêm do mesmo leitor do papel (itensPapelOS) */
+  var at=ativTecDaOS(o),ped=pedidoDaOS(o),lista=ped?ped.itens:itensPapelOS(o),fs=ped?ped.formas:(o.formasOS||[]);
   var l=[];
   l.push("OS "+o.numero+" · "+localOSN(o.local)+" · aberta em "+dataCurta(o.abertura||"")+(o.hora?" às "+o.hora:"")+" por "+(o.atendente||o.criadoPor||"—"));
   if(primeiro)l.push("Primeiro atendimento: "+dataCurta(primeiro.data||"")+" · "+(primeiro.colaborador||"—")+" · "+(primeiro.tipo||"")+(primeiro.obs?" — "+primeiro.obs:""));
   l.push("Cliente: "+(o.cliente||"")+" · "+(o.tel||c.tel||""));
-  l.push("Produto: "+(o.equipamento||"—")+(o.serie?" · série "+o.serie:"")+(o.marca?" · "+o.marca:""));
+  l.push("Produto: "+equipamentoDaOS(o)+(serieDaOS(o)?" · série "+serieDaOS(o):"")+(o.marca?" · "+o.marca:""));
   l.push("Alegação do cliente: "+(o.defeito||"—"));
   if(o.local!=="externo")
     if(o.local!=="externo")
@@ -57526,7 +57594,7 @@ function resumoProcessoOS(o,fase){
 /* o que o técnico achou, para o atendente ler antes de ligar para o cliente (regra do Wagner, 21/09) */
 function htmlDiagnosticoOS(o){
   if(!o||!o.diagnosticoEm)return "";
-  var l=(o.itensOS||[]),tot=l.reduce(function(a,i){return a+(+i.valor||0)*qtdItemOS(i);},0);
+  var l=itensPapelOS(o),tot=somaItensPapelOS(o);   /* v664: a mesma conta do papel */
   return '<div class="note ok" style="margin-bottom:10px"><b>Diagnóstico do técnico</b> ('+
     esc(o.diagnosticoPor||o.tecnico||"—")+" · "+esc(dataBR(o.diagnosticoEm))+")"+
     "<br><b>Problema encontrado:</b> "+esc(o.laudo||"—")+
@@ -62506,7 +62574,8 @@ function htmlTermoRecebimento(o){
       /* OS, recebido em e recebido por já saem na caixa do cabeçalho */
       "<p><b>Cliente:</b> "+esc(o.cliente||"")+(c.doc?" &nbsp; <b>CPF/CNPJ:</b> "+esc(c.doc):"")+
       (c.tel?" &nbsp; <b>Telefone:</b> "+esc(c.tel):"")+"</p>"+
-      "<p><b>Equipamento:</b> "+esc(o.equipamento||"")+(o.serie?" &nbsp; <b>Série:</b> "+esc(o.serie):"")+
+      /* v664: nunca a palavra genérica "Equipamento" — vale marca e modelo ou o aparelho ligado */
+      "<p><b>Equipamento:</b> "+esc(equipamentoDaOS(o))+(serieDaOS(o)?" &nbsp; <b>Série:</b> "+esc(serieDaOS(o)):"")+
       (o.marca?" &nbsp; <b>Marca:</b> "+esc(o.marca):"")+(o.modelo?" &nbsp; <b>Modelo:</b> "+esc(o.modelo):"")+"</p>"+
       "<p><b>Acessórios recebidos:</b> "+esc(o.acessorios||"nenhum acessório recebido")+"</p>"+
       "<p><b>Avarias visíveis na entrada:</b> "+esc(o.avarias||"sem avarias informadas")+
@@ -62529,7 +62598,7 @@ function abrirTermoRecebimento(o){
   if(!o)return;
   $("os_folha").innerHTML=htmlTermoRecebimento(o);
   if($("os_impTitulo"))$("os_impTitulo").textContent="Termo de recebimento · OS "+o.numero;
-  esquecerPdf("os:"+o.id);
+  esquecerPdfsOS(o);                     /* v664: o orçamento guardado também sai da memória */
   var zi=$("osImpZap");if(zi){zi.disabled=false;if(zi.__rotulo)zi.textContent=zi.__rotulo;}
   $("osForm").hidden=true;$("osImpressao").hidden=false;aplicarImpressaoOS();
 }
@@ -65970,15 +66039,28 @@ async function devolverAparelhoOS__corpo(){
 }
 function orcamentoOS(){
   var o=editandoOS;if(!o)return;
-  esquecerPdf("os:"+o.id);
+  esquecerPdfsOS(o);                     /* v664 */
   var zi=$("osImpZap");if(zi){zi.disabled=false;if(zi.__rotulo)zi.textContent=zi.__rotulo;}
   function lin(r,v){return '<div class="lin"><b>'+r+"</b><span>"+esc(v||"—")+"</span></div>";}
   var validade=somaDias(o.orcamentoEm||hojeISO(),7);
   var td='style="padding:5px 6px;border-bottom:1px solid #D9DEE5"',tdn='style="padding:5px 6px;border-bottom:1px solid #D9DEE5;text-align:right"';
-  var pecas=(o.pecas||[]).map(function(i){
-    return "<tr><td "+td+">"+esc(i.nome)+(i.planoCobre?" (coberto pelo plano "+esc(i.planoCobre.garantia)+")":"")+"</td><td "+tdn+">"+(i.qtd||1)+"</td>"+
-      "<td "+tdn+">"+BRL(i.valor)+"</td><td "+tdn+">"+BRL((+i.valor||0)*(i.qtd||1))+"</td></tr>";}).join("");
-  var totPecas=(o.pecas||[]).reduce(function(a,i){return a+(+i.valor||0)*(i.qtd||1);},0);
+  /* v664: a tabela sai da MESMA fonte da ficha e do quadro da tela (itensPapelOS) */
+  var listaOrc=itensPapelOS(o),totPecas=0,totServ=0;
+  var pecas=listaOrc.map(function(i){
+    var q=qtdItemOS(i),sub=(+i.valor||0)*q,marcas="";
+    if(servicoPapelOS(i))totServ+=sub;else totPecas+=sub;
+    if(i.planoCobre)marcas+=" (coberto pelo plano "+esc(i.planoCobre.garantia)+")";
+    if(i.orcamentoOS)marcas+=" (cobrado na abertura)";
+    if(i.vemCom)marcas+=" (vem com "+esc(i.vemComNome||"o produto principal")+")";
+    if(itemNaoUsadoOS(i))marcas+=" (não usei na execução)";
+    return "<tr><td "+td+">"+esc(i.nome)+marcas+"</td><td "+tdn+">"+q+"</td>"+
+      "<td "+tdn+">"+BRL(i.valor)+"</td><td "+tdn+">"+BRL(sub)+"</td></tr>";}).join("");
+  /* o Total do orçamento continua vindo do totalOS. Se a soma da tabela não bater com ele, o
+     papel NÃO esconde nada: mostra o totalOS e deixa o aviso no console, só com o número da OS */
+  var totTabOrc=centavos(totPecas+totServ-(+o.desconto||0)),totOrcOS=totalOS(o);
+  if(Math.abs(totTabOrc-totOrcOS)>=0.01)
+    console.warn("orçamento impresso da OS "+o.numero+": a soma da tabela ("+totTabOrc+
+      ") não bate com o total da OS ("+totOrcOS+")");
   $("os_folha").innerHTML=
     '<div class="peca">'+
       '<div class="os-cab">'+cabecalhoEmpresaDoc()+"</div>"+
@@ -65986,7 +66068,8 @@ function orcamentoOS(){
         "<div><h2>Orçamento do serviço</h2><div style=\"font-size:11.5px;color:#5A6875\">Válido até "+esc(dataCurta(validade))+"</div></div>"+
         '<div style="text-align:right"><div class="osnum">OS '+o.numero+"</div>"+
         '<div style="font-size:11.5px;color:#5A6875">'+esc(EMPRESA.razao||nomeLoja())+"</div></div></div>"+
-      lin("Cliente",o.cliente)+lin("Telefone",o.tel)+lin("Equipamento",o.equipamento)+lin("Número de série",o.serie)+
+      lin("Cliente",o.cliente)+lin("Telefone",o.tel)+
+      lin("Equipamento",equipamentoDaOS(o))+lin("Número de série",serieDaOS(o))+
       lin("Alegação do cliente",o.defeito)+
       /* v660: a OS que veio do externo mostra o laudo do campo e a avaliação da loja, sem tirar
          nenhum dos dois */
@@ -65998,9 +66081,9 @@ function orcamentoOS(){
       '<table style="width:100%;border-collapse:collapse;margin:14px 0 6px;font-size:12.5px">'+
         '<thead><tr><th '+td+'>Peça ou produto</th><th '+tdn+'>Qtd</th><th '+tdn+'>Unitário</th><th '+tdn+">Subtotal</th></tr></thead><tbody>"+
         (pecas||'<tr><td colspan="4" '+td+">Sem peças</td></tr>")+"</tbody></table>"+
-      lin("Peças e produtos",BRL(totPecas))+lin("Mão de obra",BRL(o.mao))+
-      ((+o.taxa||0)?lin("Outros custos",BRL(o.taxa)):"")+((+o.desconto||0)?lin("Desconto","− "+BRL(o.desconto)):"")+
-      '<div class="lin" style="font-size:15px"><b>Total do orçamento</b><span><b>'+BRL(totalOS(o))+"</b></span></div>"+
+      lin("Peças e produtos",BRL(totPecas))+(totServ?lin("Mão de obra e serviços",BRL(totServ)):"")+
+      ((+o.desconto||0)?lin("Desconto","− "+BRL(o.desconto)):"")+
+      '<div class="lin" style="font-size:15px"><b>Total do orçamento</b><span><b>'+BRL(totOrcOS)+"</b></span></div>"+
       '<div class="aviso"><b>Aprovação.</b> O serviço começa depois da aprovação do cliente. Valores válidos até '+esc(dataCurta(validade))+
         "; peças sujeitas à disponibilidade de estoque.</div>"+
       '<div class="assin"><div>Aprovação do cliente</div><div>Assinatura da empresa</div></div>'+
@@ -66057,7 +66140,7 @@ window.addEventListener("resize",function(){
 function fichaOS(){
   var o=editandoOS;if(!o)return;
   if($("os_impTitulo"))$("os_impTitulo").textContent="Ficha e canhoto";
-  esquecerPdf("os:"+o.id);
+  esquecerPdfsOS(o);                     /* v664 */
   var zi=$("osImpZap");if(zi){zi.disabled=false;if(zi.__rotulo)zi.textContent=zi.__rotulo;}
   var lim=somaDias(o.abertura||hojeISO(),DIAS_DESCARTE);
   /* FICHA + COMPROVANTE NUMA FOLHA A4 (09/11, pedido dele): a ficha na metade de cima, o comprovante
@@ -66068,7 +66151,7 @@ function fichaOS(){
     var txt=String(v||"—");
     return '<div class="lin'+(larga?" larga":"")+'"><b>'+r+"</b><span"+(varia?' data-var="1" data-full="'+esc(txt)+'"':"")+">"+esc(txt)+"</span></div>";}
   var comum=lin("Abertura",dataCurta(o.abertura||"")+(o.hora?" às "+o.hora:""))+lin("Atendente",o.atendente||o.criadoPor)+
-    lin("Cliente",o.cliente,true,true)+lin("Telefone",o.tel)+lin("Número de série",o.serie)+
+    lin("Cliente",o.cliente,true,true)+lin("Telefone",o.tel)+lin("Número de série",serieDaOS(o))+
     /* v618: no atendimento externo vale o endereço da OS — o que foi informado nela, o do
        aparelho ou o do cadastro, nesta ordem */
     lin("Onde o técnico atende",localOSN(o.local)+
@@ -66076,7 +66159,7 @@ function fichaOS(){
         catch(e){return (o.endereco||"")+(o.cidade?" · "+o.cidade:"");}})():""),true,true)+
     ((o.local==="externo"&&temEndOS(o))?lin("Endereço informado nesta OS","sim · o cadastro do cliente não mudou"):"")+
     ((o.local==="externo"&&(enderecoDaOS(o).ref||""))?lin("Referência",enderecoDaOS(o).ref,true,true):"")+
-    lin("Produto",o.equipamento,true,true)+(o.marca?lin("Marca / modelo",o.marca,false,true):"")+
+    lin("Produto",equipamentoDaOS(o),true,true)+(o.marca?lin("Marca / modelo",o.marca,false,true):"")+
     (o.diagnosticoEm?lin("Tipo de serviço",osTipoN(o.tipo)):"")+(o.prazo?lin("Prazo",dataCurta(o.prazo)):"")+
     lin("Alegação do cliente",o.defeito,true,true)+
     /* atendimento externo não tem entrada de produto: a ficha não imprime essas linhas (20/09) */
@@ -69163,11 +69246,9 @@ function osDoPedido(p){
 function itensFichaOS(o,p){
   function conv(l){return (l||[]).map(function(i){return {nome:i.nome,qtd:+i.qtd||1,valor:+i.valor||0};});}
   if(p&&(p.itens||[]).length)return conv(p.itens);
-  if((o.itensOS||[]).length)return conv(o.itensOS);
-  var l=conv(o.pecas);
-  if(+o.mao>0)l.push({nome:"Mão de obra",qtd:1,valor:+o.mao});
-  if(+o.taxa>0)l.push({nome:"Outros custos",qtd:1,valor:+o.taxa});
-  return l;
+  /* v664: sem pedido, os itens vêm do MESMO leitor de todo papel da OS (itensPapelOS) —
+     itensOS e, só se não houver, o lugar antigo com a mão de obra e os outros custos */
+  return conv(itensPapelOS(o));
 }
 function htmlFichaOS(o,p){
   var c=cliPorId((o.clienteId||(p?p.clienteId:"")))||{};
@@ -69281,7 +69362,7 @@ function abrirDocFichaOS(o,p){
   $("docv_folhas").innerHTML=htmlFichaOS(o,p);
   var larg=(window.innerWidth||1123)-26;
   $("docv_folhas").style.zoom=larg<1123?String(Math.max(.3,larg/1123)):"";
-  esquecerPdf("os:"+o.id);
+  esquecerPdfsOS(o);                     /* v664 */
   docVendaAberta=p||null;docOSAberta=o;
   var zd=$("docv_zap");zd.hidden=false;zd.disabled=false;zd.textContent="Enviar a OS para o cliente via WhatsApp";
   $("docv_assinar").hidden=true;
@@ -72750,14 +72831,18 @@ function enviarOrcamentoOSWhatsApp(o,botao){
 }
 function cfgOrcOSWhatsApp(o){
   var c=cliPorId(o.clienteId)||{};
-  var tot=(o.itensOS||[]).reduce(function(a,i){return a+(+i.valor||0)*qtdItemOS(i);},0)-(+o.desconto||0);
+  /* v664: o valor da mensagem sai da MESMA conta do papel que vai anexado (itensPapelOS),
+     e não só do itensOS — o envio em si não muda nada */
+  var tot=centavos(somaItensPapelOS(o)-(+o.desconto||0));
+  /* na conversa com o cliente, "o seu purificador X"; não havendo nada, a palavra comum */
+  var prodZap=equipamentoDaOS(o);if(prodZap==="Não informado")prodZap="equipamento";
   return {chave:"osorc:"+o.id,manualRef:{k:"osorc",id:o.id},
     gerar:async function(){
       return await pdfDoElemento($("os_folha"),nomeArquivoPdf("Orcamento-OS",o.numero,o.cliente),{mode:["css"]});
     },
     tel:o.tel||c.tel,cliente:o.cliente,titulo:"Orçamento da OS "+o.numero,oQue:"do orçamento da OS "+o.numero,
-    msg:textoZap("orcos",varsBaseZap({nome:o.cliente||""},{produto:o.equipamento||"equipamento",numero:o.numero,valor:BRL(Math.max(0,tot))})),
-    msg2:textoZap("orcos",varsBaseZap({nome:o.cliente||""},{produto:o.equipamento||"equipamento",numero:o.numero,valor:BRL(Math.max(0,tot))}),2),
+    msg:textoZap("orcos",varsBaseZap({nome:o.cliente||""},{produto:prodZap,numero:o.numero,valor:BRL(Math.max(0,tot))})),
+    msg2:textoZap("orcos",varsBaseZap({nome:o.cliente||""},{produto:prodZap,numero:o.numero,valor:BRL(Math.max(0,tot))}),2),
     zap:{tipo:"os_pdf",clienteId:o.clienteId||"",clienteNome:o.cliente||"",refId:o.id,refNumero:o.numero},
     registrar:async function(como){await marcarOrcamentoEnviadoOS(o,como,Math.max(0,tot));}};
 }
