@@ -6554,12 +6554,16 @@ img{max-width:100%}
         </div>
         <div class="sect">
           <p class="sect-t">Pagamento da nota</p>
+          <!-- 09/12 (pedido dele): a caixa "Lançar no financeiro (conta a pagar)" e o motivo, quando desmarcada -->
+          <div id="df_semfin"></div>
+          <div id="df_pgW">
           <div id="df_rot1"></div>
           <div class="grid g2">
             <div class="fld"><label for="df_forma">Forma de pagamento <span class="req">*</span></label><select id="df_forma"></select></div>
             <div class="fld"><label>Situação <span class="req">*</span></label><div class="chips" id="df_sit"></div></div>
           </div>
           <div id="df_pg" style="margin-top:14px"></div>
+          </div>
         </div>
         <div id="df_alerta"></div>
         <div class="actions"><button class="btn" type="button" id="df_ok">Concluir entrada</button></div>
@@ -6577,7 +6581,7 @@ img{max-width:100%}
           <select id="nfFiltro" aria-label="Situação da nota">
             <option value="todas">Todas</option><option value="conferir">Para conferir</option><option value="lancar">Aguardando o financeiro</option>
             <option value="aguardando">Aguardando conferência</option><option value="falta">Falta receber</option><option value="divergencia">Divergência</option>
-            <option value="fechada">Fechadas</option></select>
+            <option value="fechada">Fechadas</option><option value="semfin">Sem financeiro</option></select>
           <span class="count" id="nfCount"></span><span class="sp"></span>
           <button class="btn ghost" type="button" id="nfLigacoesBt">Ligacoes fornecedor &rarr; produto</button>
           <button class="btn ghost" type="button" id="nfConsumo">Nota de uso e consumo</button>
@@ -41361,7 +41365,9 @@ function abrirFornec(f){
       b.innerHTML+="<tr><td><b>"+esc(n.numero)+"</b></td><td>"+esc(dataBR(n.emissao))+"</td>"+
         '<td class="num">'+BRL(n.total)+"</td><td>"+
         (abertas?'<span class="pill p-warn">'+abertas+" parcela"+(abertas===1?"":"s")+" em aberto</span>":
-        '<span class="pill p-ok">quitada</span>')+"</td></tr>";
+        /* 09/12: nota sem financeiro não é "quitada": não tem conta a pagar */
+        (notaSemFinNF(n)?'<span class="pill p-mut">sem financeiro: '+esc(textoSemFinNF(n))+"</span>":
+        '<span class="pill p-ok">quitada</span>'))+"</td></tr>";
     });
   }
 }
@@ -46099,6 +46105,7 @@ function renderConferencia(){
 function extrasConfNF(n){
   $("cf_hist").innerHTML=htmlHistNotaNF(n);
   $("cf_parc").innerHTML=veValoresNF()?htmlParcelasNF(n):"";if(veValoresNF())ligarParcelasNF(n);
+  if($("np_ativarFin"))$("np_ativarFin").onclick=function(){abrirAtivarFinNF(n);};
   if(!ehFluxoNovoNF(n)){
     var acG=acoesNotaNF(n).filter(function(a){return ["lancar","editar","excluir","estornar","reabrir"].indexOf(a.k)>=0;}).map(function(a){
       return '<button class="btn '+(a.perigo?"nf-perigo-l":(a.forte?"":"ghost"))+'" type="button" data-cfac="'+a.k+'">'+esc(a.t)+"</button>";}).join("");
@@ -46475,9 +46482,9 @@ function htmlCorpoParteNF(pp,P){
 function renderDarEntrada(){
   var n=notaFin;if(!n||!dfPg)return;
   var fo=fornecPor(n.fornecedorId),tot=arred(+n.total||0);
-  var lanc=nfModoFin==="lancar";
-  $("dfTitulo").textContent=(lanc?"Lançar · ":"Dar entrada · ")+(n.semNota?"Sem nota":"NF "+n.numero);
-  $("df_ok").textContent=lanc?"Salvar lançamento":"Concluir entrada";
+  var lanc=nfModoFin==="lancar",ativ=nfModoFin==="ativarfin";
+  $("dfTitulo").textContent=(lanc?"Lançar · ":(ativ?"Lançar no financeiro · ":"Dar entrada · "))+(n.semNota?"Sem nota":"NF "+n.numero);
+  $("df_ok").textContent=lanc?"Salvar lançamento":(ativ?"Criar a conta a pagar":"Concluir entrada");
   $("df_cab").innerHTML="<b>"+esc((fo&&fo.nome)||(n.semNota?"Sem fornecedor":"—"))+"</b> · emissão "+esc(dataBR(n.emissao))+
     " · total da nota <b>"+BRL(tot)+"</b>"+
     (n.conferidoPor?" · conferida por "+esc(n.conferidoPor)+(n.conferidoEm?" em "+esc(dataBR(n.conferidoEm)):""):(n.semConferencia?" · sem item de estoque (não precisou de conferência)":""))+
@@ -46515,6 +46522,11 @@ function renderDarEntrada(){
             :'<select data-dfcc="'+k+'">'+opcoesCentroNF(it.__centro)+"</select>")+"</div>"+
       "</div></div>";
   }).join("");
+  /* 09/12: "Lançar no financeiro" depois — os itens ficam como foram lançados, só para ver */
+  if(ativ){Array.prototype.forEach.call($("df_itens").querySelectorAll("select,input,button"),function(x){x.disabled=true;});
+    $("df_aviso").innerHTML+='<div class="note warn"><b>Esta nota está sem financeiro</b> ('+esc(textoSemFinNF(n))+
+      (n.semFinPor?" · "+esc(n.semFinPor)+(n.semFinEm?" em "+esc(carimboBR(n.semFinEm)):""):"")+
+      ").<br>Ao salvar, nasce a conta a pagar desta nota — uma vez só. O estoque, a conferência e a situação da nota não mudam.</div>";}
   renderCentrosNF();
   /* pagamento (v599: a Forma 1 nos campos fixos da tela, as outras no bloco de baixo) */
   if(dfPgs.length<2&&dfPgs[0])dfPgs[0].valor=tot;
@@ -46539,6 +46551,10 @@ function renderDarEntrada(){
     esc(textoPagamentoNF(partesPagamentoNF(n),null))+"). Para mudar, o Financeiro estorna o pagamento antes em Contas a Pagar.</div>"+'<div id='+'"df_soma"></div>';}
   $("df_pg").innerHTML=h;
   $("df_forma").disabled=travaPg;Array.prototype.forEach.call($("df_sit").querySelectorAll("button"),function(b){if(travaPg)b.disabled=true;});
+  /* 09/12: a caixa "Lançar no financeiro"; desmarcada, o bloco do pagamento some */
+  if($("df_semfin"))$("df_semfin").innerHTML=htmlSemFinNF(n);
+  if($("df_pgW"))$("df_pgW").hidden=semFinNaTelaNF();
+  ligarSemFinNF();
   ligarDarEntrada();
   resumoDarEntrada();
 }
@@ -46683,7 +46699,13 @@ function resumoDarEntrada(){
   if($("df_soma"))$("df_soma").innerHTML=h?'<div class="note">'+h+"</div>":"";
   var pr=problemasDarEntrada();
   $("df_alerta").innerHTML=pr.length?'<div class="note warn"><b>Para concluir falta:</b><br>• '+pr.map(esc).join("<br>• ")+"</div>":
-    (nfModoFin==="lancar"
+    (semFinNaTelaNF()
+      ?'<div class="note ok"><b>Tudo certo.</b> Ao salvar: <b>nenhuma conta a pagar</b> é criada (motivo: '+
+        esc(dfSemFin.motivo==="outro"?"Outro: "+String(dfSemFin.texto||"").trim():rotuloMotivoSemFinNF(dfSemFin.motivo))+
+        "). Os itens de estoque vão para a conferência do almoxarifado.</div>"
+    :nfModoFin==="ativarfin"
+      ?'<div class="note ok"><b>Tudo certo.</b> Ao salvar: as parcelas vão para Contas a Pagar (ou as saídas de caixa, se já pago). O estoque e a situação da nota não mudam.</div>'
+    :nfModoFin==="lancar"
       ?'<div class="note ok"><b>Tudo certo.</b> Ao salvar: as parcelas vão para Contas a Pagar (ou as saídas de caixa, se já pago). '+(n.itens.some(function(i){return i.__dest==="revenda"||i.__dest==="consumo";})?"Os itens de estoque vão para a conferência do almoxarifado.":"Só despesa: a nota fecha aqui, sem conferência.")+"</div>"
       :'<div class="note ok"><b>Tudo certo.</b> Ao concluir: o estoque sobe pelo conferido, o custo atualiza e nascem as contas.</div>');
   travarBotao($("df_ok"),pr.length,"df_alerta");
@@ -46697,6 +46719,13 @@ function problemasDarEntrada(){
     else if(it.__dest!=="despesa"&&!it.pid)p.push(it.nome+": item sem cadastro só pode ser Só despesa");
     else if(it.__dest!=="revenda"&&!it.__centro)p.push("o centro de custo de "+it.nome);
   });
+  /* 09/12: sem financeiro — não há pagamento a conferir, só o motivo (e o total da nota) */
+  if(semFinNaTelaNF()){
+    var cnS=contaNota(n);
+    if(cnS.divergente)p.push("acertar a divergência do total: a nota diz "+BRL(cnS.informado)+" e a soma dá "+BRL(cnS.total));
+    if(!dfSemFin.motivo)p.push("o motivo de a nota não ir para o financeiro");
+    else if(dfSemFin.motivo==="outro"&&!String(dfSemFin.texto||"").trim())p.push("escrever qual é o motivo (Outro)");
+    return p;}
   if(nfModoFin==="lancar"&&dfTravado){
     var spg=arred(partesPagamentoNF(n).reduce(function(a,x){
       return a+arred((x.parcelas||[]).reduce(function(b,y){return b+(+y.valor||0);},0));},0));
@@ -46994,6 +47023,8 @@ function acoesNotaNF(n){
   /* entrou estoque (achado ou não): nunca Excluir direto — primeiro Estornar entrada */
   var semRastro=estoqueSemRastroNF(n),entrou=ativos||semRastro;
   if(g&&s==="lancar")a.push({k:"lancar",t:"Lançar",forte:true});
+  /* 09/12: nota lançada sem financeiro — o Financeiro (ou o Administrador) cria a conta a pagar depois */
+  if(g&&notaSemFinNF(n)&&s!=="lancar"&&s!=="cancelada")a.push({k:"ativarfin",t:"Lançar no financeiro"});
   if(g&&!entrou&&(s==="lancar"||s==="conferida"||(s==="aguardando"&&ehFluxoNovoNF(n))))a.push({k:"editar",t:"Editar"});
   if(g&&!entrou&&s!=="cancelada"&&s!=="parcial")a.push({k:"excluir",t:"Excluir",perigo:true});
   if(c&&temParaConferirNF(n))a.push({k:"conferir",t:"Conferir",forte:!g});
@@ -47008,6 +47039,7 @@ function fazerAcaoNotaNF(k,n){
   fecharMenuNotaNF();
   if(k==="abrir"||k==="conferir")return abrirConferencia(n);
   if(k==="lancar")return abrirLancarNota(n);
+  if(k==="ativarfin")return abrirAtivarFinNF(n);
   if(k==="editar")return abrirEdicaoNota(n);
   if(k==="excluir")return pedirCancelarNota(n);
   if(k==="entrada")return abrirDarEntrada(n);
@@ -47038,7 +47070,7 @@ function fecharMenuNotaNF(){var m=document.getElementById("nfMenu");if(m)m.remov
 
 /* ---------- a lista de notas ---------- */
 var FILTROS_NF=[["todas","Todas"],["conferir","Para conferir"],["lancar","Aguardando o financeiro"],["aguardando","Aguardando conferência"],
-  ["falta","Falta receber"],["divergencia","Divergência"],["fechada","Fechadas"],["cancelada","Canceladas"]];
+  ["falta","Falta receber"],["divergencia","Divergência"],["fechada","Fechadas"],["cancelada","Canceladas"],["semfin","Sem financeiro"]];
 function passaFiltroNF(n,f){
   var s=situacaoNF(n);
   if(f==="todas")return true;
@@ -47046,6 +47078,7 @@ function passaFiltroNF(n,f){
   if(f==="lancar")return s==="lancar"||s==="conferida";
   if(f==="falta")return temFaltaNF(n);
   if(f==="divergencia")return temDivNF(n);
+  if(f==="semfin")return notaSemFinNF(n);   /* 09/12: só as notas sem conta a pagar */
   if(f==="parcial")return s==="parcial";
   return s===f;
 }
@@ -47064,6 +47097,7 @@ function pillsNotaNF(n){
   else h='<span class="pill p-mut">cancelada</span>'+(n.motivoCancel?'<div class="t-sub">'+esc(n.motivoCancel)+"</div>":"");
   if(n.usoConsumo)h+=' <span class="pill p-mut">uso e consumo</span>';
   if(ab&&s!=="cancelada")h+=' <span class="pill p-acc">'+ab+" a pagar</span>";
+  if(notaSemFinNF(n))h+=' <span class="pill p-warn nf-semfin">Sem financeiro: '+esc(textoSemFinNF(n))+"</span>";
   return '<div class="nf-pills">'+h+"</div>";
 }
 /* ===== v609 (25/11, regra dele): A ENTRADA DE NOTAS EM ABAS =====
@@ -47435,6 +47469,123 @@ async function gravarEdicaoNota(ed,novo){
 
 /* ---------- LANÇAR: destino, centro, produto e pagamento ---------- */
 var nfModoFin="",dfTravado=false,dfPgOrig="";
+/* ===================== 09/12 (pedido dele): A NOTA COM O FINANCEIRO OPCIONAL =====================
+   Há nota sem pagamento (retorno de conserto, garantia, bonificação, remessa): entra no estoque
+   normalmente, sem conta a pagar. No Lançar, a caixa "Lançar no financeiro (conta a pagar)" vem
+   MARCADA; desmarcada, pede o motivo (Outro com texto) e a nota grava semFinanceiro:true, o motivo,
+   o texto, quem e quando — e nenhuma conta a pagar nasce. O estoque não muda em nada: segue pela
+   conferência, como sempre.
+   - Nota só de despesa (uso e consumo, ou todos os itens Só despesa): a caixa NÃO aparece, o
+     financeiro continua obrigatório (sem conta e sem estoque a nota não registraria nada).
+   - Nota que já tem conta a pagar: a caixa não desmarca ("Esta nota já tem conta a pagar. Fale com
+     o financeiro.").
+   - Depois: "Lançar no financeiro" (só Financeiro ou Administrador da empresa da nota) cria a conta
+     a pagar UMA vez só — relê a nota no banco, confere que não há conta ligada, grava a nota e as
+     parcelas juntas (tudo ou nada) e registra quem ativou e quando. Estado e estoque da nota não mudam.
+   - Nota antiga, sem o campo: com financeiro, como sempre. O "Dar entrada" antigo não tem a caixa. */
+var MOTIVOS_SEMFIN_NF=[["conserto","Retorno de conserto"],["garantia","Garantia"],["bonificacao","Bonificação"],["remessa","Remessa"],["outro","Outro"]];
+var dfSemFin={on:true,motivo:"",texto:"",aviso:""};
+function notaSemFinNF(n){return !!(n&&n.semFinanceiro===true);}
+function rotuloMotivoSemFinNF(k){var x=MOTIVOS_SEMFIN_NF.filter(function(y){return y[0]===k;})[0];return x?x[1]:"";}
+function textoSemFinNF(n){
+  if(!n)return "";
+  if(n.semFinMotivo==="outro")return "Outro"+(n.semFinTexto?": "+n.semFinTexto:"");
+  return rotuloMotivoSemFinNF(n.semFinMotivo)||"sem motivo";
+}
+/* a caixa só aparece no Lançar e só quando a nota tem item que vai para o estoque */
+function caixaSemFinCabeNF(n){
+  if(nfModoFin!=="lancar"||!n||n.usoConsumo)return false;
+  return (n.itens||[]).some(function(it){return !!it.pid&&(it.__dest==="revenda"||it.__dest==="consumo");});
+}
+function semFinNaTelaNF(){return caixaSemFinCabeNF(notaFin)&&!dfSemFin.on;}
+function iniciarSemFinNF(n){
+  var sf=notaSemFinNF(n);
+  dfSemFin={on:!sf,motivo:sf?(n.semFinMotivo||""):"",texto:sf?(n.semFinTexto||""):"",aviso:""};
+}
+function htmlSemFinNF(n){
+  if(!caixaSemFinCabeNF(n))return "";
+  var h='<label style="display:flex;gap:10px;align-items:center;font-weight:600;margin:2px 0 10px;cursor:pointer">'+
+    '<input type="checkbox" id="df_comFin" style="width:20px;height:20px"'+(dfSemFin.on?" checked":"")+"> Lançar no financeiro (conta a pagar)</label>";
+  if(dfSemFin.aviso)h+='<div class="note crit" id="df_sfAviso"><b>'+esc(dfSemFin.aviso)+"</b></div>";
+  if(!dfSemFin.on){
+    h+='<div class="note warn"><b>Esta nota não vai gerar conta a pagar.</b> Os itens entram no estoque normalmente, pela conferência do almoxarifado.</div>'+
+      '<div class="grid g2"><div class="fld"><label for="df_sfMot">Motivo <span class="req">*</span></label><select id="df_sfMot">'+
+      '<option value="">— escolha o motivo —</option>'+MOTIVOS_SEMFIN_NF.map(function(x){
+        return '<option value="'+x[0]+'"'+(x[0]===dfSemFin.motivo?" selected":"")+">"+esc(x[1])+"</option>";}).join("")+"</select></div>"+
+      (dfSemFin.motivo==="outro"?'<div class="fld"><label for="df_sfTxt">Qual é o motivo <span class="req">*</span></label>'+
+        '<input id="df_sfTxt" value="'+esc(dfSemFin.texto)+'" placeholder="Escreva o motivo"></div>':"")+"</div>";
+  }
+  return h;
+}
+function ligarSemFinNF(){
+  var cb=$("df_comFin");
+  if(cb)cb.onchange=function(){
+    if(!cb.checked&&notaFin&&titulosAtivosNF(notaFin).length){
+      cb.checked=true;dfSemFin.on=true;dfSemFin.aviso="Esta nota já tem conta a pagar. Fale com o financeiro.";renderDarEntrada();return;}
+    dfSemFin.on=cb.checked;dfSemFin.aviso="";renderDarEntrada();};
+  var sm=$("df_sfMot");if(sm)sm.onchange=function(){dfSemFin.motivo=sm.value;renderDarEntrada();};
+  var st=$("df_sfTxt");if(st)st.oninput=function(){dfSemFin.texto=st.value;resumoDarEntrada();};
+}
+/* "Lançar no financeiro" depois: o mesmo bloco de pagamento, com os itens só para ver */
+async function abrirAtivarFinNF(n){
+  if(!n)return false;
+  if(!podeGerirNota(n)){toast("Só o Financeiro ou o Administrador da empresa da nota lançam a nota no financeiro.");return false;}
+  if(!notaSemFinNF(n)){toast("Esta nota já está no financeiro.");return false;}
+  if(situacaoNF(n)==="cancelada"){toast("Esta nota foi excluída.");return false;}
+  if(situacaoNF(n)==="lancar")return abrirLancarNota(n);
+  if(titulosAtivosNF(n).length){toast("Esta nota já tem conta a pagar ligada a ela. Nada foi criado.");return false;}
+  notaFin=n;nfModoFin="ativarfin";opcoesFinanceiro();
+  try{dfCentroCompra=await centroFixo("Compra de mercadoria","Mercadorias","saida");}catch(e){dfCentroCompra="";}
+  (n.itens||[]).forEach(function(it){it.__dest=it.destino||"despesa";it.__centro=it.destino==="revenda"?"":(it.centroId||"");});
+  dfPgs=[parteNovaNF(n,formaValidaNF(n),caixaValidoNF(n.caixaId),arred(+n.total||0))];dfPg=dfPgs[0];
+  dfTravado=false;dfPgOrig="";iniciarSemFinNF(n);dfSemFin.on=true;
+  try{listaProdNF();}catch(eDl){}
+  ["nfLista","nfForm","nfConf"].forEach(function(id){$(id).hidden=true;});$("nfFin").hidden=false;
+  renderDarEntrada();
+  try{window.scrollTo(0,0);}catch(e){}
+  return true;
+}
+function salvarAtivarFinNF(){return travaSalvar("salvarAtivarFinNF",salvarAtivarFinNF__corpo,this,arguments);}
+async function salvarAtivarFinNF__corpo(){
+  var n=notaFin;if(!n||!dfPg||nfModoFin!=="ativarfin")return false;
+  if(!podeGerirNota(n)){toast("Só o Financeiro ou o Administrador da empresa da nota lançam a nota no financeiro.");return false;}
+  var pr=problemasDarEntrada();if(pr.length){resumoDarEntrada();return false;}
+  /* 1) relê a nota no banco: se outra pessoa já lançou (ou excluiu), para aqui */
+  var atual=await releNotaNF(n);
+  if(!notaSemFinNF(atual)||situacaoNF(atual)==="cancelada"||atual.loja!==lojaAtual){
+    $("df_alerta").innerHTML='<div class="note crit"><b>Esta nota já não está sem financeiro</b> (outra pessoa lançou ou ela foi excluída). Nada foi criado.</div>';return false;}
+  /* 2) nenhuma conta ligada à nota — nem aqui, nem no banco com os ids que vão nascer */
+  if(titulosAtivosNF(n).length){$("df_alerta").innerHTML='<div class="note crit"><b>Esta nota já tem conta a pagar ligada a ela.</b> Nada foi criado.</div>';return false;}
+  var quando=agoraCarimbo(),hoje=hojeISO(),pessoa=nomeFornNF(atual),nc=copiaReg(atual);
+  var centrosN=centrosDaNotaNF(nc,false);
+  var principal=centrosN.slice().sort(function(a,b){return b.valor-a.valor;})[0]||{centroId:dfCentroCompra};
+  var pg=pgDeDfNF(nc);
+  var lotes=titulosDoPagamentoNF(nc,pg,{hoje:hoje,quando:quando,pessoa:pessoa,centros:centrosN,principal:principal,suf:"-af"});
+  for(var q=0;q<lotes.length;q++){
+    var ja=null;try{if(db)ja=await db.doc("titulos/"+lotes[q].titulo.id).get();}catch(eG){}
+    if((ja&&ja.exists)||titulos.some(function(t){return t.id===lotes[q].titulo.id;})){
+      $("df_alerta").innerHTML='<div class="note crit"><b>Esta nota já tem conta a pagar ligada a ela.</b> Nada foi criado.</div>';return false;}
+  }
+  var lista=[],depois=[];
+  lotes.forEach(function(lt){
+    lista.push({colecao:"titulos",obj:lt.titulo});depois.push(function(){titulos.push(lt.titulo);});
+    lt.movs.forEach(function(mv){lista.push({colecao:"movs",obj:mv});depois.push(function(){movs.push(mv);});});
+  });
+  nc.pagamento=pg;nc.formaPg=textoFormaPgNF();nc.centros=centrosN;nc.centroId=principal.centroId;
+  nc.semFinanceiro=false;nc.finAtivadoPor=usuarioAtual;nc.finAtivadoEm=quando;nc.ultimoLancamento={por:usuarioAtual,em:quando};
+  histNotaNF(nc,"Financeiro lançado depois · a nota estava sem financeiro ("+textoSemFinNF(atual)+")",
+    [{campo:"Pagamento: "+textoPagamentoNF(pg.partes,+nc.total||0),de:null,para:null}]);
+  lista.push({colecao:"notas",obj:nc});
+  /* 3) a nota e as parcelas juntas: ou grava tudo, ou nada */
+  try{await gravaJuntosConf(lista);}
+  catch(e){avisarRecusaBanco("df_alerta",e,"Nada foi gravado: a nota continua sem financeiro e nenhuma conta a pagar foi criada.");return false;}
+  voltarReg(n,nc);depois.forEach(function(f){f();});
+  toast(docNotaNF(nc)+" lançada no financeiro · "+lotes.length+" parcela(s) em Contas a Pagar"+
+    (dfPgs.every(function(x){return x.sit==="pago";})?" (já paga)":"")+". O estoque não mudou.");
+  fecharDarEntrada();
+  try{renderPagar();renderFluxo();renderCaixasMov();}catch(eR){}
+  return true;
+}
 /* v599: o pagamento gravado. Os campos de cima são os da Forma 1 (nota antiga lê igual) e .partes
    traz todas as formas. Uma forma só: .partes tem uma parte, com o total da nota. */
 function pgDeDfNF(n){
@@ -47506,6 +47657,7 @@ async function abrirLancarNota(n,op){
   dfPg=dfPgs[0];
   dfTravado=titulosAtivosNF(n).some(tituloPagoNF);
   dfPgOrig=pg?JSON.stringify(pgDeDfNF(n)):"";
+  iniciarSemFinNF(n);   /* 09/12: a caixa vem marcada; nota já sem financeiro volta desmarcada, com o motivo */
   try{listaProdNF();}catch(eDl){}
   ["nfLista","nfForm","nfConf"].forEach(function(id){$(id).hidden=true;});$("nfFin").hidden=false;
   renderDarEntrada();
@@ -47589,7 +47741,11 @@ async function salvarLancamentoNota__corpo(){
   var principal=centrosN.slice().sort(function(a,b){return b.valor-a.valor;})[0]||{centroId:dfCentroCompra};
   var novoPg=pgDeDfNF(nc);
   var ativos=titulosAtivosNF(n),pagos=ativos.filter(tituloPagoNF);
-  var mudouPg=!ativos.length||JSON.stringify(novoPg)!==dfPgOrig||JSON.stringify(centrosN)!==JSON.stringify(n.centros||[]);
+  /* 09/12: sem financeiro — nenhuma conta nasce; nota que já tem conta não sai do financeiro por aqui */
+  var semFin=semFinNaTelaNF(),eraSemFin=notaSemFinNF(n);
+  if(semFin&&ativos.length){
+    $("df_alerta").innerHTML='<div class="note crit"><b>Esta nota já tem conta a pagar. Fale com o financeiro.</b> Nada foi gravado.</div>';return false;}
+  var mudouPg=!semFin&&(!ativos.length||JSON.stringify(novoPg)!==dfPgOrig||JSON.stringify(centrosN)!==JSON.stringify(n.centros||[]));
   if(ativos.length&&mudouPg&&pagos.length){
     $("df_alerta").innerHTML='<div class="note crit"><b>Há parcela paga desta nota.</b> Para mudar o pagamento, o total ou o centro de custo, o Financeiro estorna o pagamento antes em Contas a Pagar. Nada foi gravado.</div>';return false;}
   var ciclo=(+n.lancamentos||0)+(mudouPg?1:0),suf=ciclo>1?"-l"+ciclo:"",criados=0;
@@ -47608,7 +47764,21 @@ async function salvarLancamentoNota__corpo(){
     });
     det.push({campo:"Pagamento: "+textoPagamentoNF(novoPg.partes,+n.total||0),de:null,para:null});
   }
-  nc.centros=centrosN;nc.centroId=principal.centroId;nc.formaPg=textoFormaPgNF();nc.pagamento=novoPg;
+  nc.centros=centrosN;nc.centroId=principal.centroId;
+  if(semFin){
+    var txtSF=dfSemFin.motivo==="outro"?String(dfSemFin.texto||"").trim():"";
+    var mudouSF=!eraSemFin||n.semFinMotivo!==dfSemFin.motivo||String(n.semFinTexto||"")!==txtSF;
+    nc.formaPg="";delete nc.pagamento;
+    nc.semFinanceiro=true;nc.semFinMotivo=dfSemFin.motivo;
+    if(txtSF)nc.semFinTexto=txtSF;else delete nc.semFinTexto;
+    if(mudouSF){nc.semFinPor=usuarioAtual;nc.semFinEm=quando;
+      det.push({campo:"Financeiro",de:eraSemFin?"sem financeiro: "+textoSemFinNF(n):null,para:"sem financeiro (sem conta a pagar): "+textoSemFinNF(nc)});}
+  }else{
+    nc.formaPg=textoFormaPgNF();nc.pagamento=novoPg;
+    /* estava sem financeiro e agora a caixa foi marcada: a conta nasceu acima (não havia nenhuma) */
+    if(eraSemFin){nc.semFinanceiro=false;nc.finAtivadoPor=usuarioAtual;nc.finAtivadoEm=quando;
+      det.push({campo:"Financeiro",de:"sem financeiro: "+textoSemFinNF(n),para:"com conta a pagar"});}
+  }
   nc.fluxo2=true;
   var temEst=itensEstoqueNF(nc).length>0;
   nc.status=temEst?(rodadasAtivasNF(nc).length?statusAposConfNF(nc):"aguardando"):"fechada";
@@ -47617,13 +47787,15 @@ async function salvarLancamentoNota__corpo(){
   nc.lancadaEm=nc.lancadaEm||quando;nc.lancadaPor=nc.lancadaPor||usuarioAtual;nc.ultimoLancamento={por:usuarioAtual,em:quando};
   delete nc.reaberta;delete nc.totalAntesConta;
   if(rascunhoConfNF(n)&&!primeira){limparRascunhoConfNF(nc);nc.confirmarDeNovo=true;}
-  histNotaNF(nc,(primeira?"Lançada":"Lançamento refeito")+(temEst?" · vai para a conferência":" · só despesa: fechada sem conferência"),det);
+  histNotaNF(nc,(primeira?"Lançada":"Lançamento refeito")+(semFin?" sem financeiro ("+textoSemFinNF(nc)+")":"")+(temEst?" · vai para a conferência":" · só despesa: fechada sem conferência"),det);
   lista.push({colecao:"notas",obj:nc});
   depois.push(function(){voltarReg(n,nc);});
   try{await gravaJuntosConf(lista);}
   catch(e){avisarRecusaBanco("df_alerta",e,"Nada foi gravado: a nota, as parcelas e o caixa continuam como estavam.");return false;}
   depois.forEach(function(f){f();});
-  toast(docN+(primeira?" lançada":" lançada de novo")+(mudouPg?" · "+criados+" parcela(s) em Contas a Pagar"+
+  if(semFin)toast(docN+(primeira?" lançada":" lançada de novo")+" sem financeiro · nenhuma conta a pagar ("+textoSemFinNF(nc)+")"+
+    (temEst?". Foi para a conferência do almoxarifado.":"."));
+  else toast(docN+(primeira?" lançada":" lançada de novo")+(mudouPg?" · "+criados+" parcela(s) em Contas a Pagar"+
       (dfPgs.every(function(x){return x.sit==="pago";})?" (já paga)":(dfPgs.some(function(x){return x.sit==="pago"||x.sit==="entrada";})?" (com parcela já paga)":"")):" · pagamento mantido")+
     (temEst?". Foi para a conferência do almoxarifado.":". Só despesa: fechada."));
   fecharDarEntrada();
@@ -48167,6 +48339,11 @@ async function resolverDivNF__corpo(n){
 
 function htmlParcelasNF(n){
   var ts=titulosAtivosNF(n).sort(function(a,b){return (a.parcela||0)-(b.parcela||0);});
+  /* 09/12: nota sem financeiro — o motivo, quem e quando, e o botão para lançar depois */
+  if(!ts.length&&notaSemFinNF(n))return '<div class="sect" id="np_semfin"><p class="sect-t">Pagamento da nota</p>'+
+    '<div class="note warn"><b>Sem financeiro: '+esc(textoSemFinNF(n))+"</b> · nenhuma conta a pagar"+
+    (n.semFinPor?" · "+esc(n.semFinPor)+(n.semFinEm?" em "+esc(carimboBR(n.semFinEm)):""):"")+"</div>"+
+    (podeGerirNota(n)&&situacaoNF(n)!=="cancelada"?'<div class="actions" style="justify-content:flex-start"><button class="btn ghost" type="button" id="np_ativarFin">Lançar no financeiro</button></div>':"")+"</div>";
   if(!ts.length)return "";
   var g=podeGerirNota(n),abertas=ts.filter(function(t){return !tituloPagoNF(t);});
   return '<div class="sect"><p class="sect-t">Parcelas da nota</p>'+ts.map(function(t){
@@ -85405,7 +85582,7 @@ function ligar(){
   if($("nfLigacoesBt"))$("nfLigacoesBt").onclick=function(){
     var c=$("nfLigacoes");if(!c)return;c.hidden=!c.hidden;if(!c.hidden)renderLigacoesNF();};
   $("dfVoltar").onclick=fecharDarEntrada;
-  $("df_ok").onclick=function(){return nfModoFin==="lancar"?salvarLancamentoNota():concluirEntradaNota();};
+  $("df_ok").onclick=function(){return nfModoFin==="lancar"?salvarLancamentoNota():(nfModoFin==="ativarfin"?salvarAtivarFinNF():concluirEntradaNota());};
   $("nf_snFoto").onchange=function(){
     var fl=this.files&&this.files[0];if(!fl){nfSnFoto=null;$("nf_snPrev").innerHTML="";return;}
     lerAnexo(fl).then(function(x){nfSnFoto=x;
