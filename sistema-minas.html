@@ -70480,6 +70480,26 @@ function clientePorTelZap(tel){
 var ZAP_SIS={pode:false,conexao:null,carregadoEm:0,lista:null,uso:null,fora:[]};
 var ZAP_POR_HORA=60,ZAP_AVISO_USO=50;
 var ZAP_FORA_TXT="O WhatsApp do sistema está fora do ar no momento. Tente de novo em alguns minutos.";
+/* CONEXÃO TRAVADA (09/12): a Evolution dizia "conectado", mas o envio dava erro. A função marca a conexão
+   (situacao "desconectado", travada:true) e só volta a conectado com o "Conectar de novo" (instância nova,
+   QR novo). Aqui: a faixa com o botão "Conectar de novo" e o WhatsApp do aparelho na mesma janela. */
+var ZAP_TRAVADA_TXT="A conexão do seu WhatsApp com o sistema travou. Conecte de novo (QR Code novo).";
+var ZAP_FORA_SRV_ATE=0;   /* até quando o SERVIDOR do WhatsApp respondeu "fora do ar" (sem internet não conta) */
+function zapTravada(){return !!(ZAP_SIS.conexao&&ZAP_SIS.conexao.travada===true);}
+function marcarTravadaZap(){
+  try{
+    var c=ZAP_SIS.conexao||(ZAP_SIS.conexao={loja:lojaAtual});
+    c.situacao="desconectado";c.travada=true;c.motivo="conexão travada — conecte de novo";c.aviso_visto=false;
+    c.desconectado_em=new Date().toISOString();
+    renderBotaoZap();renderSino();
+  }catch(e){console.warn("conexão travada",e);}
+}
+/* o motivo do envio pelo aparelho, para o registro no servidor ("" = não foi falha do sistema) */
+function motivoForaZap(){
+  if(zapTravada())return "conexão travada";
+  if(!SEM_INTERNET&&navigator.onLine!==false&&Date.now()<ZAP_FORA_SRV_ATE)return "sistema fora do ar";
+  return "";
+}
 var DDDS_ZAP=" 11 12 13 14 15 16 17 18 19 21 22 24 27 28 31 32 33 34 35 37 38 41 42 43 44 45 46 47 48 49 51 53 54 55 "+
   "61 62 63 64 65 66 67 68 69 71 73 74 75 77 79 81 82 83 84 85 86 87 88 89 91 92 93 94 95 96 97 98 99 ";
 /* celular brasileiro com DDD (o mesmo teste da função do servidor): devolve 55+DDD+número ou null */
@@ -70538,7 +70558,13 @@ function anotarForaZap(motivo){
     }).catch(function(){});
   }catch(e){}
 }
+/* 09/12: o SERVIDOR respondeu fora do ar (ou a conexão travada) — vale 5 minutos para o motivo do envio
+   pelo aparelho (sem internet no aparelho não conta: aí a resposta vem com semInternet) */
+function notarForaSrvZap(r){try{if(r&&r.fora&&!r.semInternet)ZAP_FORA_SRV_ATE=Date.now()+ZAP_FORA_MS;}catch(e){}return r;}
 async function zapChamar(acao,dados){
+  return notarForaSrvZap(await zapChamarSrv(acao,dados));
+}
+async function zapChamarSrv(acao,dados){
   var corpo={acao:acao,loja:lojaAtual};Object.keys(dados||{}).forEach(function(k){corpo[k]=dados[k];});
   if(window.__zapTesteMF)return window.__zapTesteMF(acao,corpo);   /* só os testes */
   if(SEM_INTERNET)return {ok:false,semInternet:true,motivo:"Sem internet — o WhatsApp do sistema precisa de internet."};
@@ -70761,6 +70787,10 @@ function conectarParaEnviarZap(){
 }
 function conectouZap(){
   toast("WhatsApp conectado ao sistema.");
+  /* 09/12: conectou (inclusive depois da conexão travada): o servidor respondeu, a faixa de fora do ar sai
+     e a janela do WhatsApp, se estiver aberta, volta ao envio pelo sistema */
+  ZAP_FORA_ATE=0;ZAP_FORA_SRV_ATE=0;
+  try{if(zapCtx&&!zapCtx.__enviando&&$("zapModal")&&!$("zapModal").hidden)pintarBotaoZap();}catch(e){}
   desenharConexaoZap();
   if(ehAdministrador())carregarListaZap();
   if(zapEsperaConexao)fecharConexaoZap(true);
@@ -70771,14 +70801,15 @@ function desenharConexaoZap(){
     eu.innerHTML='<div class="note">O seu WhatsApp do sistema está <b>bloqueado</b> pelo Administrador. Fale com ele para liberar.</div>';
     ac.innerHTML="";$("zc_qr").innerHTML="";return;
   }
-  var con=c&&c.situacao==="conectado"&&c.loja===lojaAtual;
-  eu.innerHTML='<div class="note '+(con?"ok":"warn")+'"><b>'+esc(textoSituacaoZap(c))+"</b>"+
+  var con=c&&c.situacao==="conectado"&&c.loja===lojaAtual,trav=!con&&zapTravada();
+  eu.innerHTML='<div class="note '+(con?"ok":trav?"crit":"warn")+'"><b>'+esc(textoSituacaoZap(c))+"</b>"+
     (con?" As mensagens, o pedido com o PDF e o link de assinatura saem pelo seu WhatsApp, daqui do sistema."
+        :trav?" O WhatsApp parecia conectado, mas não enviava. Ao conectar de novo, o sistema refaz a sua conexão e mostra um QR Code novo — leia com o mesmo chip."
         :" Conecte o chip comercial que você usa com os clientes. Nunca conecte um número que já esteja em outro sistema.")+"</div>"+
     (textoUsoZap()?'<div class="note">'+esc(textoUsoZap())+"</div>":"");
   ac.innerHTML=con
     ?'<button class="btn mut" type="button" id="zc_sair">Desconectar o meu WhatsApp</button>'
-    :'<button class="btn" type="button" id="zc_conectar">Conectar (mostrar o QR Code)</button>';
+    :'<button class="btn" type="button" id="zc_conectar">'+(trav?"Conectar de novo (QR Code novo)":"Conectar (mostrar o QR Code)")+"</button>";
   if($("zc_conectar"))$("zc_conectar").onclick=function(){pedirQrZap();};
   if($("zc_sair"))$("zc_sair").onclick=async function(){
     if(!confirm("Desconectar o seu WhatsApp do sistema? Sem ele, nenhuma mensagem sai pelo sistema até conectar de novo."))return;
@@ -71010,7 +71041,11 @@ async function enviarZap(z){
       if(vai2){z.tel=vai2;continue;}
       return null;
     }
-    if(r.fora||r.semInternet){z.__fora=true;marcarForaZap();return null;}   /* 01/12: quem chamou mostra o manual */
+    if(r.fora||r.semInternet){
+      z.__fora=true;
+      /* 09/12: conexão travada (o fora do ar do servidor já ficou anotado no zapChamar, para o motivo do aparelho) */
+      if(r.travada){z.__travada=true;marcarTravadaZap();}
+      marcarForaZap();return null;}   /* 01/12: quem chamou mostra o manual */
     await avisoZap("A mensagem não foi enviada",'<div class="note crit">'+esc(r.motivo||"O envio falhou.")+"</div>");
     return null;
   }
@@ -71679,7 +71714,8 @@ async function enviarConversaZap(){
     /* 01/12: a mensagem continua na janela, agora com o botão manual (e a faixa, se for fora do ar) */
     if(zo.tel)ctx.telUsado=zo.tel;
     pintarBotaoZap();
-    toast(zo.__fora?"O WhatsApp do sistema está fora do ar — envie pelo WhatsApp do aparelho.":
+    toast(zo.__travada?"A conexão do seu WhatsApp travou — envie pelo WhatsApp do aparelho e toque em Conectar de novo.":
+      zo.__fora?"O WhatsApp do sistema está fora do ar — envie pelo WhatsApp do aparelho.":
       "Seu WhatsApp não está conectado ao sistema — envie pelo WhatsApp do aparelho.");
     return null;
   }
@@ -71731,10 +71767,14 @@ function pintarBotaoZap(){
   if($("zp_manual"))$("zp_manual").hidden=prog||modo!=="manual";
   var fo=$("zp_fora");
   if(fo){
-    var semNet=!!SEM_INTERNET||navigator.onLine===false;
-    fo.hidden=!(modo==="manual"&&zapForaAgora());
-    fo.innerHTML='<div class="note crit" style="margin-top:10px">'+esc(semNet?"Sem internet — o WhatsApp do sistema não está disponível.":ZAP_FORA_TXT)+
-      " Envie pelo WhatsApp do aparelho e, depois de enviar, toque em <b>Enviei</b>.</div>";
+    var semNet=!!SEM_INTERNET||navigator.onLine===false,trav=zapTravada()&&!semNet;
+    fo.hidden=!(modo==="manual"&&(zapForaAgora()||trav));
+    fo.innerHTML='<div class="note crit" style="margin-top:10px">'+esc(semNet?"Sem internet — o WhatsApp do sistema não está disponível.":trav?ZAP_TRAVADA_TXT:ZAP_FORA_TXT)+
+      " Envie pelo WhatsApp do aparelho e, depois de enviar, toque em <b>Enviei</b>."+
+      /* 09/12: conexão travada — o mesmo QR Code de sempre, numa instância nova (a função apaga e cria) */
+      (trav?'<div class="actions" style="justify-content:flex-start;margin-top:8px"><button class="btn" type="button" id="zp_reconectar">Conectar de novo</button></div>':"")+
+      "</div>";
+    if($("zp_reconectar"))$("zp_reconectar").onclick=function(){try{abrirConexaoZap();}catch(e){console.warn("conectar de novo",e);}};
   }
   if(modo==="manual"){
     $("zp_nota").innerHTML="Abre o WhatsApp "+(ehCelularZap()?"do celular":"deste computador")+" com a mensagem pronta. Você envia lá e, "+
@@ -71825,9 +71865,21 @@ async function escolherModoPcZap(){
 /* abre a conversa; o navegador segurou a janela: um toque a mais abre (o toque libera a janela) */
 async function abrirConversaManualZap(tel,msg,modo){
   if(abrirJanelaWhatsApp(tel,msg,modo))return true;
-  var v=await avisoZap("O navegador segurou a janela do WhatsApp",'<div class="note warn">O navegador não deixou abrir o WhatsApp sozinho. Toque abaixo para abrir.</div>',
-    [{t:"Abrir o WhatsApp",cls:"btn zap",v:"abrir"}]);
+  /* 09/12: e se nem assim abrir, "Copiar a mensagem": a pessoa cola no WhatsApp do aparelho e confirma no Enviei */
+  var bts=[{t:"Abrir o WhatsApp",cls:"btn zap",v:"abrir"}];
+  if(msg)bts.push({t:"Copiar a mensagem",cls:"btn",v:"copiar"});
+  var v=await avisoZap("O navegador segurou a janela do WhatsApp",'<div class="note warn">O navegador não deixou abrir o WhatsApp sozinho. Toque abaixo para abrir'+
+    (msg?" — ou copie a mensagem e cole na conversa pelo WhatsApp do aparelho":"")+".</div>",bts);
   if(v==="abrir"&&abrirJanelaWhatsApp(tel,msg,modo))return true;
+  if(v==="abrir"&&msg){
+    v=await avisoZap("O WhatsApp não abriu",'<div class="note warn">O navegador continua segurando a janela. Copie a mensagem e cole na conversa pelo WhatsApp do aparelho.</div>',
+      [{t:"Copiar a mensagem",cls:"btn zap",v:"copiar"}]);
+  }
+  if(v==="copiar"){
+    var cop=false;try{cop=await copiarTextoMF(msg);}catch(e){cop=false;}
+    if(cop){toast("Mensagem copiada. Abra a conversa no WhatsApp do aparelho"+(tel?" ("+tel+")":"")+", cole e envie. Depois, toque em Enviei.");return true;}
+    toast("Não deu para copiar a mensagem — nada foi registrado.");return false;
+  }
   toast("O WhatsApp não abriu — nada foi registrado. Libere as janelas (pop-up) deste site no navegador.");
   return false;
 }
@@ -71844,6 +71896,8 @@ function lerPendZap(){
 function gravarPendZap(l){try{localStorage.setItem(ZAP_PEND_CH,JSON.stringify(l));return true;}catch(e){return false;}}
 function criarPendZap(p){
   p.id=p.id||uid();p.em=Date.now();p.loja=lojaAtual;p.quem=usuarioAtual;
+  /* 09/12: aberto porque o sistema falhou (fora do ar / conexão travada): o "Enviei" também anota no servidor */
+  if(p.motivoFora===undefined){try{p.motivoFora=motivoForaZap();}catch(e){p.motivoFora="";}}
   var l=lerPendZap();l.push(p);
   if(!gravarPendZap(l))ZAP_PEND_MEM.push(p);   /* sem armazenamento: vale enquanto a página estiver aberta */
   return p;
@@ -71908,6 +71962,7 @@ async function responderPendZap(sim){
     try{ok=await registrarManualZap(p);}
     catch(e){console.warn("registro do manual",e);toast("O banco não aceitou registrar — toque em Enviei de novo: "+((e&&e.message)||e));ok=false;}
     if(!ok){p.__resp=false;$("zpe_sim").disabled=false;$("zpe_nao").disabled=false;return;}
+    registrarServidorManualZap(p);
   }else toast("Nada foi registrado.");
   tirarPendZap(p.id);
   if(zapPendAberto===p)zapPendAberto=null;
@@ -71934,6 +71989,7 @@ async function registrarManualZap(p){
     var cfg=cfgPdfManualZap(p.ref);
     if(!cfg){toast("Não achei o documento deste envio nesta empresa — nada foi registrado.");return true;}
     await cfg.registrar(COMO);
+    p.__registrou=true;
     toast((cfg.titulo||"Documento")+": envio registrado (manual, confirmado por você).");
     try{render();}catch(e){}
     return true;
@@ -71957,7 +72013,20 @@ async function registrarManualZap(p){
     }
   }
   if(!(c&&c.id)&&!p.followup&&!p.linkId)toast("Pronto. Este telefone não tem cadastro de cliente: não há atendimento para registrar.");
+  p.__registrou=true;
   return true;
+}
+/* 09/12: o envio pelo aparelho porque o sistema falhou (fora do ar / conexão travada) fica também em
+   whatsapp_envios, pelo caminho de sempre (acao "registrar", situacao "celular"), com o motivo. Só depois
+   do "Enviei"; falhar aqui não desfaz nada do que já foi registrado. */
+function registrarServidorManualZap(p){
+  try{
+    if(!p||!p.__registrou||!p.motivoFora||!p.zapTipo)return null;
+    return Promise.resolve(zapChamar("registrar",{tipo:p.zapTipo,telefone:String(p.tel||""),clienteId:p.clienteId||"",
+      clienteNome:p.nome||"",refId:p.refId||"",refNumero:p.refNumero?String(p.refNumero):"",
+      motivo:p.motivoFora+" — enviado pelo WhatsApp do aparelho (manual, confirmado pela pessoa)"}))
+      .catch(function(e){console.warn("registro do envio pelo aparelho",e);return null;});
+  }catch(e){console.warn("registro do envio pelo aparelho",e);return null;}
 }
 
 /* --- o envio manual da mensagem (a janela do WhatsApp) --- */
@@ -71977,7 +72046,7 @@ async function enviarManualConversaZap(){
   /* a pergunta é guardada ANTES de abrir: o celular pode recarregar a página na volta do WhatsApp */
   var pend=criarPendZap({tipo:"msg",nome:c.nome||ctx.nome||"",clienteId:c.id||"",tel:tel,msg:msg,assunto:assuntoZap(ctx),
     equipId:ctx.equip?ctx.equip.id:"",aniv:ctx.aniv||null,followup:ctx.followup||null,origem:ctx.origem||"",
-    linkId:ctx.link?ctx.link.id:"",pc:pc,modo:modo});
+    linkId:ctx.link?ctx.link.id:"",pc:pc,modo:modo,zapTipo:tipoZapDoCtx(ctx),refId:refZapDoCtx(ctx).refId,refNumero:refZapDoCtx(ctx).refNumero});
   var abriu=await abrirConversaManualZap(tel,msg,modo);
   ctx.__enviando=false;
   if(!abriu){tirarPendZap(pend.id);return null;}
@@ -72009,7 +72078,8 @@ async function enviarPdfManualZap(cfg,f){
   var tel=await telefoneManualZap(cfg.tel||"",c);
   if(!tel)return;
   var quem=primeiroNome(cfg.cliente)||"o cliente";
-  var base={tipo:"pdf",ref:cfg.manualRef||null,titulo:cfg.titulo||"",nome:cfg.cliente||"",clienteId:c&&c.id||"",tel:tel,msg:cfg.msg||""};
+  var base={tipo:"pdf",ref:cfg.manualRef||null,titulo:cfg.titulo||"",nome:cfg.cliente||"",clienteId:c&&c.id||"",tel:tel,msg:cfg.msg||"",
+    zapTipo:z.tipo||cfg.tipoZap||"pedido_pdf",refId:z.refId||"",refNumero:z.refNumero||""};
   function pend(extra){var o={};Object.keys(base).forEach(function(k){o[k]=base[k];});Object.keys(extra||{}).forEach(function(k){o[k]=extra[k];});return criarPendZap(o);}
   /* 1) DENTRO DO APLICATIVO DO CELULAR (2.0 em diante): o aplicativo entrega o PDF já na conversa do número */
   if(window.MFApp&&typeof window.MFApp.compartilharArquivo==="function"){
@@ -72294,10 +72364,16 @@ async function enviarPdfWhatsApp(cfg,botao){
   finally{if(botao){botao.disabled=false;botao.textContent=rotulo;}}
   if(!r&&(zo.__fora||zo.__manual)){
     if(zo.tel)cfg.tel=zo.tel;
-    var vM=await avisoZap(zo.__fora?"WhatsApp do sistema fora do ar":"Seu WhatsApp não está conectado ao sistema",
-      '<div class="note '+(zo.__fora?"crit":"warn")+'">'+(zo.__fora?esc(ZAP_FORA_TXT)+" Enquanto isso, envie pelo WhatsApp do aparelho.":
-        "Envie pelo WhatsApp do aparelho.")+"</div>",[{t:"Enviar pelo WhatsApp",cls:"btn zap",v:"manual"}]);
+    /* 09/12: conexão travada — o mesmo aviso, com o "Conectar de novo"; e a linha do PDF pelo aparelho */
+    var btsM=[{t:"Enviar pelo WhatsApp",cls:"btn zap",v:"manual"}];
+    if(zo.__travada)btsM.push({t:"Conectar de novo",cls:"btn",v:"reconectar"});
+    var vM=await avisoZap(zo.__travada?"A conexão do seu WhatsApp travou":zo.__fora?"WhatsApp do sistema fora do ar":"Seu WhatsApp não está conectado ao sistema",
+      '<div class="note '+(zo.__fora?"crit":"warn")+'">'+(zo.__travada?esc(ZAP_TRAVADA_TXT)+" Enquanto isso, envie pelo WhatsApp do aparelho.":
+        zo.__fora?esc(ZAP_FORA_TXT)+" Enquanto isso, envie pelo WhatsApp do aparelho.":
+        "Envie pelo WhatsApp do aparelho.")+"</div>"+
+      (zo.__fora?'<p class="help" data-zappdf="1">No WhatsApp do aparelho, o '+esc(cfg.titulo||"PDF")+" vai pelo compartilhar do celular; no computador o sistema baixa o PDF e abre a conversa com o texto — anexe o PDF por lá.</p>":""),btsM);
     if(vM==="manual")return enviarPdfManualZap(cfg,f);
+    if(vM==="reconectar"){try{abrirConexaoZap();}catch(e){console.warn("conectar de novo",e);}}
     return;
   }
   if(!r)return;   /* o motivo já foi mostrado */
@@ -81032,8 +81108,10 @@ function pendenciasMF(){
   try{
     var zc=ZAP_SIS.conexao;
     if(zapLiberado()&&zc&&zc.situacao!=="conectado"&&zc.aviso_visto===false)
-      põe({chave:"zapcaiu:"+(zc.desconectado_em||""),icone:"📵",titulo:"Seu WhatsApp desconectou do sistema",
-        texto:"Nenhuma mensagem sai pelo sistema até você conectar de novo. Toque para conectar (QR Code).",
+      põe({chave:"zapcaiu:"+(zc.desconectado_em||""),icone:"📵",
+        titulo:zc.travada===true?"A conexão do seu WhatsApp travou":"Seu WhatsApp desconectou do sistema",
+        texto:zc.travada===true?"Ele parecia conectado, mas não enviava. Nenhuma mensagem sai pelo sistema até você conectar de novo. Toque para conectar de novo (QR Code novo).":
+          "Nenhuma mensagem sai pelo sistema até você conectar de novo. Toque para conectar (QR Code).",
         quando:String(zc.desconectado_em||""),ir:function(){abrirConexaoZap();}});
     /* 30/11: o WhatsApp do sistema ficou fora do ar — o Administrador vê no sino */
     if(ehAdministrador()&&(ZAP_SIS.fora||[]).length){

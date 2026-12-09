@@ -28,6 +28,14 @@
 //     mensagem do número em até 7 dias (só a mais NOVA ainda sem resposta; nada do texto é guardado;
 //     número sem envio recente é ignorado). O sistema nunca marca nada como lido no celular.
 //   - Evolution fora do ar: avisa com a frase combinada e anota em whatsapp_fora (sino do Administrador).
+//   - CONEXÃO TRAVADA (09/12): a Evolution diz "open" (conectada), mas o envio dá 500. No envio, com a
+//     Evolution no ar (versão responde), é ESTA conexão que travou: fica "desconectado", motivo MOTIVO_TRAVADA,
+//     aviso no sino; o "open" da Evolution não a devolve a conectado (sincronizar). "Conectar" numa travada
+//     APAGA a instância da própria pessoa e cria de novo (QR/código novo). "Desconectar" e o "desligar" do
+//     Administrador: o logout deu erro → apaga a instância (a da própria pessoa / as da empresa dele).
+//     Nunca se apaga instância por nome vindo da tela: só a gravada na conexão de quem tem o direito, e só
+//     com o nome no formato do sistema (empresa-código da pessoa). Envios, números conferidos, períodos
+//     de desconexão e históricos nunca são apagados.
 //
 // SEGREDOS (nenhum no repositório): endereço, chave da Evolution e o segredo ficam no cofre do banco,
 //   lidos por public.whatsapp_config() (só o servidor executa).
@@ -49,6 +57,9 @@ const INTERVALO_S = 20, POR_HORA = 60, DIAS_NUMERO = 30, DIAS_RESPOSTA = 7;
 const AVISOS_VERSAO = 2;   // 1 = só conexão (06/11) · 2 = conexão + situação da mensagem + mensagem recebida (30/11)
 const EVENTOS = ["CONNECTION_UPDATE", "MESSAGES_UPDATE", "MESSAGES_UPSERT"];
 const FORA_DO_AR = "O WhatsApp do sistema está fora do ar no momento. Tente de novo em alguns minutos.";
+/* 09/12: a conexão da pessoa travou dentro da Evolution (diz conectada, mas não envia) */
+const MOTIVO_TRAVADA = "conexão travada — conecte de novo";
+const TRAVADA_TXT = "A conexão do seu WhatsApp com o sistema travou. Conecte de novo (QR Code novo).";
 const DDDS = new Set(("11 12 13 14 15 16 17 18 19 21 22 24 27 28 31 32 33 34 35 37 38 41 42 43 44 45 46 47 48 49 51 53 54 55 " +
   "61 62 63 64 65 66 67 68 69 71 73 74 75 77 79 81 82 83 84 85 86 87 88 89 91 92 93 94 95 96 97 98 99").split(" "));
 
@@ -61,6 +72,8 @@ class Recusa extends Error {
   constructor(m: string, extra: Record<string, unknown> = {}) { super(m); this.extra = extra; }
 }
 class ForaDoAr extends Error {}
+/* 09/12: o envio deu 500 com a Evolution no ar — a conexão desta pessoa travou */
+class Travada extends ForaDoAr {}
 
 /* só os dígitos, sem o 55 do país */
 function digitosBR(t: string) {
@@ -158,7 +171,17 @@ const PROVEDOR = {
     const r = await evo("GET", "/instance/connect/" + encodeURIComponent(inst) + "?number=" + encodeURIComponent(numeroChip));
     return (r.dados && (r.dados.pairingCode || r.dados.qrcode?.pairingCode)) || null;
   },
-  async sair(inst: string) { await evo("DELETE", "/instance/logout/" + encodeURIComponent(inst)); },
+  /* 09/12: logout que a Evolution recusa (4xx) também é erro — antes passava calado e a instância seguia travada */
+  async sair(inst: string) {
+    const r = await evo("DELETE", "/instance/logout/" + encodeURIComponent(inst));
+    if (!r.ok) throw new Error("A Evolution não desconectou (" + r.status + ").");
+  },
+  /* 09/12: APAGA a instância na Evolution (conexão travada ou logout com erro). Quem chama já conferiu
+     que a instância é da pessoa (instanciaDaPessoa). Não existir mais (404) conta como apagada. */
+  async apagar(inst: string) {
+    const r = await evo("DELETE", "/instance/delete/" + encodeURIComponent(inst));
+    if (!r.ok && r.status !== 404) throw new Error("A Evolution não apagou a conexão (" + r.status + ").");
+  },
   /* DIAGNÓSTICO (30/11): só LEITURA — a versão da Evolution (a página inicial dela diz) */
   async versao() {
     const r = await evo("GET", "/");
@@ -214,6 +237,29 @@ function lojaPermitida(p: any, loja: string) { return !!loja && (p.ambas === tru
 /* a conexão serve na empresa aberta? quem é "ambas" usa a mesma nas duas (30/11) */
 function conexaoValeNa(p: any, c: any, loja: string) { return !!c && (c.loja === loja || (p.ambas === true && lojaPermitida(p, loja))); }
 function nomeInstancia(loja: string, uid: string) { return loja + "-" + uid.replace(/-/g, ""); }
+/* 09/12: a instância gravada na conexão é mesmo desta pessoa? (o nome nasce empresa-código da pessoa;
+   a empresa pode ter mudado depois, por isso vale qualquer uma das duas) — proteção antes de APAGAR */
+export function instanciaDaPessoa(c: any): boolean {
+  if (!c || !c.user_id || !c.instancia) return false;
+  return ["mf", "wf"].some((l) => c.instancia === nomeInstancia(l, String(c.user_id)));
+}
+export function estaTravada(c: any): boolean { return !!c && c.motivo === MOTIVO_TRAVADA; }
+/* apaga a instância da conexão (só a da própria conexão, conferida) — devolve se apagou */
+async function apagarInstancia(c: any): Promise<boolean> {
+  if (!instanciaDaPessoa(c)) { console.error("apagar recusado: instância fora do formato"); return false; }
+  await PROVEDOR.apagar(c.instancia);
+  return true;
+}
+/* desconectar / desligar: tenta o logout; deu erro → apaga a instância (ao conectar, nasce uma limpa).
+   Devolve o que aconteceu, para o motivo do período. Falha ao apagar não impede marcar desconectado. */
+async function sairOuApagar(c: any): Promise<string> {
+  try { await PROVEDOR.sair(c.instancia); return "saiu"; }
+  catch (e1) {
+    console.error("logout com erro", String((e1 as Error).message || e1));
+    try { return (await apagarInstancia(c)) ? "apagada" : "erro"; }
+    catch (e2) { console.error("apagar com erro", String((e2 as Error).message || e2)); return "erro"; }
+  }
+}
 
 async function atualizarConexao(uid: string, campos: Record<string, unknown>) {
   await sb.from("whatsapp_conexoes").update({ ...campos, atualizado_em: new Date().toISOString() }).eq("user_id", uid);
@@ -239,6 +285,9 @@ async function anotarPeriodo(uid: string, conectado: boolean, motivo?: string | 
 }
 /* confere na Evolution e grava; caiu (estava conectado e não está mais) → aviso no sino */
 async function sincronizar(c: any) {
+  /* 09/12: conexão travada não volta a "conectado" só porque a Evolution diz "open" — só depois de
+     "Conectar de novo" (que apaga e cria a instância e limpa a marca) e da leitura do QR/código */
+  if (estaTravada(c) && c.situacao === "desconectado") { await anotarPeriodo(c.user_id, false, c.motivo); return c; }
   let e;
   try { e = await PROVEDOR.estado(c.instancia); } catch { return c; }
   const caiu = c.situacao === "conectado" && e.situacao !== "conectado";
@@ -267,7 +316,7 @@ async function minhaConexao(uid: string) {
 function publico(c: any) {
   if (!c) return null;
   return { loja: c.loja, situacao: c.situacao, numero: c.numero, conectado_em: c.conectado_em,
-    desconectado_em: c.desconectado_em, motivo: c.motivo, aviso_visto: c.aviso_visto };
+    desconectado_em: c.desconectado_em, motivo: c.motivo, aviso_visto: c.aviso_visto, travada: estaTravada(c) };
 }
 async function registrar(o: Record<string, unknown>) {
   const { data, error } = await sb.from("whatsapp_envios").insert(o).select("id").maybeSingle();
@@ -303,6 +352,11 @@ async function conferirNumero(loja: string, inst: string, numero: string) {
   const em = new Date().toISOString();
   await sb.from("whatsapp_numeros").upsert({ loja, numero, tem: r.tem, conferido_em: em });
   return { tem: r.tem, em, jid: r.jid };
+}
+
+/* 09/12: a Evolution responde? (a página inicial dela, só leitura). Qualquer resposta abaixo de 500 = no ar. */
+async function evolutionNoAr(): Promise<boolean> {
+  try { const v = await PROVEDOR.versao(); return v.status < 500; } catch { return false; }
 }
 
 /* ===================== enviar ===================== */
@@ -350,7 +404,17 @@ async function enviar(p: any, b: any) {
     return { ok: true, numero, envioId, enviadoEm: new Date().toISOString(), conferidoEm: conf.em,
       enviadasHora: uso.enviadasHora + 1, limite: POR_HORA };
   } catch (e) {
-    if (e instanceof ForaDoAr) throw e;
+    if (e instanceof ForaDoAr) {
+      /* 09/12: a conexão diz "conectado" e o envio deu 500. A Evolution em si está no ar? (só leitura) */
+      if (await evolutionNoAr()) {
+        try {
+          await atualizarConexao(p.user_id, { situacao: "desconectado", motivo: MOTIVO_TRAVADA,
+            desconectado_em: new Date().toISOString(), aviso_visto: false });
+        } catch (eM) { console.error("marcar travada", String((eM as Error).message || eM)); }
+        throw new Travada(String((e as Error).message || e) + " (conexão travada)");
+      }
+      throw e;
+    }
     await registrar({ ...base, telefone: numero, situacao: "falhou", motivo: String((e as Error).message || e) });
     throw new Recusa(String((e as Error).message || e));
   }
@@ -619,7 +683,21 @@ Deno.serve(async (req) => {
             avisos_versao: AVISOS_VERSAO });
           c = await minhaConexao(p.user_id);
         }
-        if (!(await PROVEDOR.existe(inst))) {
+        if (estaTravada(c)) {
+          /* 09/12: CONECTAR DE NOVO numa conexão travada — apaga a instância DESTA pessoa e cria limpa.
+             A marca "travada" só sai depois que a nova nasceu; se algo falhar no meio, o próximo
+             "Conectar" refaz (apagar o que já não existe conta como apagado). */
+          if (!instanciaDaPessoa(c)) throw new Recusa("Não deu para refazer a sua conexão. Chame o Administrador.");
+          await PROVEDOR.apagar(inst);
+          try { await PROVEDOR.criar(inst); }
+          catch (eC) {
+            if (eC instanceof ForaDoAr) throw eC;
+            await new Promise((r) => setTimeout(r, 2000));   /* a Evolution às vezes ainda segura o nome por um instante */
+            await PROVEDOR.criar(inst);
+          }
+          await atualizarConexao(p.user_id, { situacao: "aguardando", motivo: null, avisos_versao: AVISOS_VERSAO, aviso_visto: true });
+          c = await minhaConexao(p.user_id);
+        } else if (!(await PROVEDOR.existe(inst))) {
           await PROVEDOR.criar(inst);
           await sb.from("whatsapp_conexoes").update({ avisos_versao: AVISOS_VERSAO }).eq("user_id", p.user_id);
         } else await garantirAvisos(c);
@@ -638,9 +716,17 @@ Deno.serve(async (req) => {
       case "desconectar": {
         const c = await minhaConexao(p.user_id);
         if (c) {
-          try { await PROVEDOR.sair(c.instancia); } catch { /* segue */ }
+          /* 09/12: o logout com erro não passa mais calado — apaga a instância da própria pessoa; a travada
+             vai direto para apagar (o logout numa instância travada não resolve) */
+          let como = "erro";
+          if (estaTravada(c)) { try { como = (await apagarInstancia(c)) ? "apagada" : "erro"; } catch (eA) { console.error("apagar travada", String((eA as Error).message || eA)); } }
+          else como = await sairOuApagar(c);
+          /* não saiu nem deu para apagar: fica marcada travada (o "Conectar" apaga e cria de novo, e o "open"
+             da Evolution não a devolve a conectado); senão, desconectado por você */
+          const motivo = como === "erro" ? MOTIVO_TRAVADA
+            : "desconectado por você" + (como === "apagada" ? " (conexão apagada: o WhatsApp não desconectava)" : "");
           await atualizarConexao(p.user_id, { situacao: "desconectado", desconectado_em: new Date().toISOString(),
-            motivo: "desconectado por você", aviso_visto: true });
+            motivo, aviso_visto: true });
         }
         return resp({ ok: true });
       }
@@ -708,9 +794,15 @@ Deno.serve(async (req) => {
         for (const c of L || []) {
           const { data: dono } = await sb.from("perfis").select("loja,ambas").eq("user_id", c.user_id).maybeSingle();
           if (c.loja !== loja && !(dono && dono.ambas === true)) continue;
-          try { await PROVEDOR.sair(c.instancia); } catch { /* segue */ }
+          /* 09/12: logout com erro → apaga a instância desta conexão (da empresa dele, conferida acima e
+             pelo formato do nome); a travada vai direto para apagar */
+          let como = "erro";
+          if (estaTravada(c)) { try { como = (await apagarInstancia(c)) ? "apagada" : "erro"; } catch (eA) { console.error("apagar travada", String((eA as Error).message || eA)); } }
+          else como = await sairOuApagar(c);
           await atualizarConexao(c.user_id, { situacao: "desconectado", desconectado_em: new Date().toISOString(),
-            motivo: "desligado pelo Administrador", aviso_visto: true });
+            motivo: como === "erro" ? MOTIVO_TRAVADA
+              : "desligado pelo Administrador" + (como === "apagada" ? " (conexão apagada: o WhatsApp não desconectava)" : ""),
+            aviso_visto: true });
         }
         return resp({ ok: true });
       }
@@ -721,6 +813,7 @@ Deno.serve(async (req) => {
     if (e instanceof ForaDoAr) {
       console.error("whatsapp fora do ar", e.message);
       await anotarFora(loja, p, e.message);
+      if (e instanceof Travada) return resp({ ok: false, fora: true, travada: true, motivo: TRAVADA_TXT });
       return resp({ ok: false, fora: true, motivo: FORA_DO_AR });
     }
     console.error("whatsapp", e);
