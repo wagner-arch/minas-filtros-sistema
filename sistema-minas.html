@@ -21298,6 +21298,32 @@ function trocaNoPedido(p){return !!p&&(trocaDasFormas(p.formas)>0||qtdTrocaDosIt
 function pedidoDescontoFolha(p){return !!(p&&p.descontoFolha);}
 function pedidoNaoEhVenda(p){return pedidoSoCoberto(p)||pedidoDescontoFolha(p);}
 window.__pedidoNaoEhVendaMF=function(p){return pedidoNaoEhVenda(p);};
+/* ===== v671 (10/12, regra dele): A COBRANÇA FECHA NA FOLHA =====
+   Aprovada, a parcela nasce quitada como "Descontado na folha" (sem caixa) e o valor sai em
+   Remunerações do MÊS DA APROVAÇÃO, como a multa. De quem: o colaborador do cadastro interno
+   (o mesmo que o "Pagar diferença" usou); sem ele, o vendedor do pedido, que é o dono. */
+function tituloDescFolha(t){return !!(t&&t.descontadoFolha);}
+function donoDaCobrancaFolha(p){
+  if(!p)return "";
+  var c=p.clienteId?(clientes||[]).filter(function(x){return x.id===p.clienteId;})[0]:null;
+  return String((c&&c.colaborador)||p.vendedor||"").trim();
+}
+function compDescFolha(p){return p&&p.aprovadoEm?comp(String(p.aprovadoEm).slice(0,10)):"";}
+function cobrancaFolhaValendo(p){
+  return pedidoDescontoFolha(p)&&pedidoAprovado(p)&&!(p.status==="Cancelada"||p.cancelada);
+}
+function descontosContagemDoMes(quem,c){
+  return (pedidos||[]).filter(function(p){
+    return p.loja===lojaAtual&&cobrancaFolhaValendo(p)&&compDescFolha(p)===c&&
+      donoDaCobrancaFolha(p).toLowerCase()===String(quem||"").trim().toLowerCase();
+  }).sort(function(a,b){return String(a.aprovadoEm).localeCompare(String(b.aprovadoEm))||a.numero-b.numero;});
+}
+/* o "Fechar <mês>" de Remunerações vale como "salário pago" (decisão dele, 10/12) */
+function cobrancaComSalarioPago(p){
+  return cobrancaFolhaValendo(p)&&!!compDescFolha(p)&&mesFechado(p.loja,compDescFolha(p));
+}
+window.__descFolhaMF={dono:donoDaCobrancaFolha,doMes:descontosContagemDoMes,salarioPago:cobrancaComSalarioPago,
+  comp:compDescFolha};
 function pedidoSoCoberto(p){
   var its=(p&&p.itens)||[];
   if(!its.length)return false;
@@ -31703,9 +31729,22 @@ window.__repoFaltandoMF=function(p){return repoFaltandoDoPedido(p);};
 function cancelarPedido(){return travaSalvar("cancelarPedido",cancelarPedido__corpo,this,arguments);}
 async function cancelarPedido__corpo(p,motivo){
     motivo=String(motivo||"");
+    /* v671 (regra dele): a cobrança da contagem cujo salário daquele mês JÁ FOI PAGO (o mês está
+       fechado em Remunerações) não cancela direto — só o Administrador, com motivo, e fica
+       registrado quem, quando e o motivo */
+    if(cobrancaComSalarioPago(p)){
+      var mesSP=rotuloComp(compDescFolha(p));
+      if(!ehAdministrador()){
+        toast("O salário de "+mesSP+" já foi pago com este desconto — fale com o Administrador.");return false;}
+      if(motivo.trim().length<3){toast("Escreva o motivo do cancelamento.");return false;}
+      p.cancelSalarioPago={por:usuarioAtual,quando:agoraCarimbo(),motivo:motivo.trim(),mes:compDescFolha(p)};
+      registrarEvento(p,"Cancelado pelo Administrador depois do salário de "+mesSP+
+        " pago com este desconto: "+motivo.trim());
+    }
     /* venda de mês já fechado: o mês fechado não muda — a venda continua lá e o desconto entra
-       como acerto no mês aberto (09/11) */
-    var cFech=(p.aprovado&&!ehTeste(p))?compComissao(p):"";
+       como acerto no mês aberto (09/11). v671: a cobrança da contagem nunca contou comissão,
+       então não gera acerto nenhum. */
+    var cFech=(p.aprovado&&!ehTeste(p)&&!pedidoDescontoFolha(p))?compComissao(p):"";
     if(cFech&&cFech!==compAtual()&&mesFechado(p.loja,cFech)&&!p.cancelAjustado){
       try{
         await gerarAjustes(p,{base:valorComissaoPedido(p),pontos:+p.pontos||0},{base:0,pontos:0},"Pedido "+p.numero+" cancelado");
@@ -31731,6 +31770,16 @@ async function cancelarPedido__corpo(p,motivo){
     catch(eEs){console.warn("estorno do recebimento",eEs);}
     var abertos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status==="aberto";});
     for(var i=0;i<abertos.length;i++){abertos[i].status="cancelado";await grava("titulos",abertos[i]);}
+    /* v671: a parcela "Descontado na folha" não tem dinheiro a devolver — cancela junto, e o
+       desconto sai de Remunerações (que só conta o pedido não cancelado) */
+    var descF=titulos.filter(function(t){return t.pedidoId===p.id&&tituloDescFolha(t)&&t.status==="pago";});
+    for(var iD=0;iD<descF.length;iD++){
+      var tD=descF[iD];
+      tD.status="cancelado";tD.canceladoPor=usuarioAtual;tD.canceladoEm=agoraCarimbo();
+      tD.canceladoMotivo="pedido "+p.numero+" cancelado: "+motivo.trim();
+      await grava("titulos",tD);
+    }
+    if(descF.length)registrarEvento(p,"Desconto no salário cancelado junto com o pedido");
     /* estorno: só o que de fato saiu (líquido de estornos anteriores) volta para onde saiu.
        Venda ainda não aprovada não tinha baixa — a reserva some sozinha. */
     var devolvidas=await estornarVenda(p,motivo.trim());
@@ -42310,6 +42359,8 @@ function linhaTitulo(t,especie){
         " em "+esc((caixas.filter(function(z){return z.id===t.caixaId;})[0]||{}).nome||"conta não informada")+"</div>":"")+
       /* v577: a nota fiscal da venda aparecia aqui embaixo; v604: virou coluna própria, com o lápis */
       (t.recebidoNaAprovacao?' <span class="pill p-ok">recebido na aprovação</span>':"")+
+      /* v671: a cobrança da contagem — quitada na folha, sem caixa */
+      (tituloDescFolha(t)?' <span class="pill p-mut tit-descfolha">Descontado na folha</span>':"")+
       /* v606: o saldo da encomenda já recebido no balcão, esperando o financeiro escolher o caixa */
       (saldoNoBalcao(t)?'<div class="t-sub"><span class="pill p-warn">recebido no balcão</span> '+
         esc(t.saldoRecebidoBalcao.forma||"")+" · "+BRL(t.saldoRecebidoBalcao.valor)+" · por "+esc(t.saldoRecebidoBalcao.por||"")+
@@ -42340,7 +42391,7 @@ function linhaTitulo(t,especie){
           : '<button class="btn ghost sm" type="button" data-bx="'+t.id+'">Baixar</button> ')+
         '<button class="btn mut sm" type="button" data-tvenc="'+t.id+'">Vencimento</button> '+
         '<button class="btn mut sm" type="button" data-tcx="'+t.id+'">Cancelar</button>'
-      : (t.status==="pago"?'<button class="btn mut sm" type="button" data-est="'+t.id+'">Estornar</button>':"")))+"</td></tr>";
+      : (t.status==="pago"&&!tituloDescFolha(t)?'<button class="btn mut sm" type="button" data-est="'+t.id+'">Estornar</button>':"")))+"</td></tr>";
 }
 function ligarTitulos(b){
   Array.prototype.forEach.call(b.querySelectorAll("[data-bx]"),function(bt){
@@ -42384,6 +42435,8 @@ function estornarTituloFin(){return travaSalvar("estornarTituloFin",estornarTitu
 async function estornarTituloFin__corpo(id){
   var t=tituloPorId(id);if(!t||!travaTituloFin(t))return false;
   if(t.status!=="pago"){toast("Só título baixado se estorna.");return false;}
+  /* v671: o "Descontado na folha" não passou por caixa nenhum — não há o que estornar */
+  if(tituloDescFolha(t)){toast("Esta parcela foi descontada na folha, sem caixa: não há baixa para estornar. Para desfazer, cancele o pedido da cobrança.");return false;}
   var rest=t.parcialRestanteId?tituloPorId(t.parcialRestanteId):null;
   if(rest&&rest.status==="pago"){toast("O restante deste pagamento parcial já foi baixado. Estorne primeiro o restante.");return false;}
   if(!confirm("Estornar a baixa de "+(t.descricao||"")+"? O título volta para em aberto e o lançamento sai do caixa."))return false;
@@ -42676,7 +42729,7 @@ document.addEventListener("click",function(ev){
   if(p)resolverPendencia(p);
 });
 /* toda venda vira parcelas em contas a receber */
-async function gerarReceberDoPedido(p){
+async function gerarReceberDoPedido(p,dataDesc){
   var gerados=[],ccVenda=await centroFixo("Venda de produto","Receitas","entrada");
   /* crédito do plano não vira título: o dinheiro entrou quando o plano foi vendido.
      Ele vira o custo de entregar o direito (regra do Wagner, 16/09). */
@@ -42698,6 +42751,23 @@ async function gerarReceberDoPedido(p){
     if(f.tipo===FORMA_TROCA)return;     /* o cliente pagou com o purificador usado: não há dinheiro a receber */
     if(f.tipo===FORMA_INDIC)return;     /* v584: desconto por indicação é desconto, não dinheiro a receber */
     if(f.tipo===FORMA_ORC)return;       /* o orçamento entrou no caixa na abertura da OS */
+    /* v671 (10/12, regra dele): a cobrança da contagem não traz dinheiro nenhum — a parcela
+       nasce QUITADA como "Descontado na folha", SEM caixa e sem lançamento no caixa: fica fora
+       do fluxo de caixa e do Contas a Receber em aberto, e o desconto sai em Remunerações do
+       mês da aprovação. Só o pedido da cobrança com esta forma; nenhuma outra forma muda. */
+    if(f.tipo===FORMA_DESC_FOLHA&&pedidoDescontoFolha(p)){
+      var dq=String(dataDesc||hojeISO()).slice(0,10);
+      var ja=titulos.filter(function(x){return x.pedidoId===p.id&&x.descontadoFolha;}).length;
+      var td={id:"dfl-"+p.id+(ja?"-"+ja:""),loja:p.loja,especie:"receber",origem:"pedido",
+        pedidoId:p.id,docRef:"Pedido "+p.numero,clienteId:p.clienteId,pessoa:p.cliente,
+        descricao:"Descontado na folha · contagem nº "+(p.contagemNumero||"")+" · pedido "+p.numero,
+        formaTipo:f.tipo,centroId:ccVenda,caixaId:"",
+        emissao:p.data,vencimento:dq,valor:centavos(v),parcela:1,totalParcelas:1,
+        status:"pago",valorPago:centavos(v),pagoEm:dq,
+        descontadoFolha:true,semCaixa:true,baixadoPor:usuarioAtual,baixadoEm:agoraCarimbo(),
+        criadoEm:hojeISO()};
+      titulos.push(td);gerados.push(td);return;
+    }
     var n=f.parc||1,parcela=Math.round(v/n*100)/100;
     var cxF=caixaDaForma(f.tipo),dias=diasCreditoForma(f.tipo);
     /* ANTECIPADA: a operadora credita tudo de uma vez, já com a taxa descontada.
@@ -45805,6 +45875,8 @@ function relTitulos(esp,P){
   function dataBase(t){return base==="emissao"?t.emissao:base==="pagamento"?t.pagoEm:t.vencimento;}
   var ls=titulos.filter(function(t){
     if(t.loja!==lojaAtual||t.especie!==esp)return false;
+    /* v671 (decisão dele): o "Descontado na folha" não é dinheiro recebido — fica FORA */
+    if(tituloDescFolha(t))return false;
     var d=dataBase(t);
     if(!d||d<P.de||d>P.ate)return false;
     var s=sitTitulo(t).k;
@@ -53172,9 +53244,17 @@ function extratoRemuneracao(quem,c){
     return m.loja===lojaAtual&&m.descontoFolha&&!m.contestada&&m.condutor===quem&&
       comp(String(m.dataHora||"").slice(0,10))===c;});
   var multa=mlt.reduce(function(s,m){return s+(+m.valor||0);},0);
+  /* v671: a cobrança da diferença da contagem aprovada no mês — desconto, como a multa */
+  var dct=descontosContagemDoMes(quem,c);
+  var descCont=Math.round(dct.reduce(function(s,p){return s+(+p.total||0);},0)*100)/100;
+  var descontos=Math.round((adiant+multa+descCont)*100)/100;
   return {vendas:vendas,ajustes:aj,fat:fat,pct:pct,comissao:com,rem:rem,adiant:adiant,
-    multas:mlt,multa:multa,
-    total:Math.round((com+rem.total-adiant-multa)*100)/100};
+    multas:mlt,multa:multa,contagens:dct,descContagem:descCont,descontos:descontos,
+    total:Math.round((com+rem.total-descontos)*100)/100};
+}
+/* v671: o texto da linha de cada cobrança da contagem (tela, recibo e resumo usam o mesmo) */
+function rotuloDescContagem(p){
+  return "Desconto da contagem nº "+(p.contagemNumero||"—")+" · pedido "+p.numero;
 }
 function remLinha(rot,valor,forte,sub,cls){
   return '<div class="rem-l'+(cls?" rem-"+cls:"")+'"><span>'+esc(rot)+(sub?"<small>"+esc(sub)+"</small>":"")+"</span>"+
@@ -53197,6 +53277,7 @@ function textoRegrasRem(){
       " (depois, só com liberação do administrador). Quando o colaborador toca em Recebido, o valor é descontado do total a receber do mês.</div>"+
     '<div class="note"><b>7. Multa de trânsito.</b> A multa lançada na aba Veículos com desconto em folha entra como desconto do <b>condutor que respondia pelo veículo na data e hora da infração</b> — pela entrega aceita e assinada. Multa contestada pelo condutor não desconta enquanto a contestação estiver aberta.</div>'+
     '<div class="note"><b>8. Venda abaixo da tabela.</b> Só entra depois da autorização do Administrador, que escolhe a tabela de depreciação: o valor depreciado dos itens abaixo da tabela conta × 100%, × 70%, × 50% (campanha) ou não conta (sem comissão). Ex.: depreciado de R$ 1.500 abaixo da tabela, autorizado na tabela 70% → conta R$ 1.050.</div>'+
+    '<div class="note"><b>9. Desconto da contagem.</b> A diferença da contagem do estoque cobrada do colaborador ("Pagar diferença") entra como desconto no <b>mês em que o financeiro aprova</b> o pedido da cobrança. Não passa pelo caixa: a parcela nasce quitada como Descontado na folha. Pedido cancelado não desconta.</div>'+
     '<p class="help">Valores e regras dos benefícios em Configurações › Benefícios; adiantamento na aba Adiantamento desta tela; multas na aba Veículos.</p>';
 }
 function renderExtratoRem(){
@@ -53243,6 +53324,10 @@ function renderExtratoRem(){
           var vv=veicPor(m.veiculoId);
           return (vv?vv.placa:"veículo")+" · "+dataCurta(String(m.dataHora).slice(0,10))+" · "+(m.infracao||"");
         }).join(" · ")):"")+
+      (x.contagens||[]).map(function(p){
+        return remLinha(rotuloDescContagem(p),"− "+BRL(+p.total||0),false,
+          "diferença da contagem do estoque · aprovado em "+dataCurta(String(p.aprovadoEm).slice(0,10)),"descfolha");
+      }).join("")+
       remLinha("Total a receber",BRL(x.total),true,null,"total")+
     "</div>";
   $("fat_regras").innerHTML=textoRegrasRem();
@@ -53269,7 +53354,7 @@ function baixarArquivo(f){
 function colaboradoresDaFolha(c){
   return EQUIPE.filter(function(n){
     var u=usuarioPor(n)||{},x=extratoRemuneracao(n,c);
-    return (+u.salario||0)>0||x.vendas.length||x.ajustes.length||x.adiant>0||x.multa>0;
+    return (+u.salario||0)>0||x.vendas.length||x.ajustes.length||x.adiant>0||x.multa>0||x.descContagem>0;
   });
 }
 function cabecalhoFolha(c,titulo){
@@ -53324,15 +53409,18 @@ function htmlFolhaColab(quem,c){
         '<tr class="fp-tot"><td>Total de proventos</td><td class="n">'+BRL(totProv)+"</td></tr></tbody></table>"+
     "</div><div>"+
       "<h4>Descontos</h4>"+
-      "<table><tbody>"+((x.adiant||x.multa)
+      "<table><tbody>"+(x.descontos
           ?(x.adiant?linha(["Adiantamento salarial",x.adiant,"recebido pelo colaborador no mês"],true):"")+
            (x.multa?linha(["Multa de trânsito",x.multa,(x.multas||[]).map(function(m){
              var vv=veicPor(m.veiculoId);
-             return (vv?vv.placa:"veículo")+" · "+dataCurta(String(m.dataHora).slice(0,10));}).join(" · ")],true):"")
+             return (vv?vv.placa:"veículo")+" · "+dataCurta(String(m.dataHora).slice(0,10));}).join(" · ")],true):"")+
+           /* v671: a cobrança da diferença da contagem */
+           (x.contagens||[]).map(function(p){
+             return linha([rotuloDescContagem(p),+p.total||0,"diferença da contagem do estoque"],true);}).join("")
           :'<tr><td>Nenhum desconto lançado no sistema</td><td class="n">'+BRL(0)+"</td></tr>")+
-        '<tr class="fp-tot"><td>Total de descontos</td><td class="n">'+((x.adiant+x.multa)?"− ":"")+BRL(x.adiant+x.multa)+"</td></tr></tbody></table>"+
+        '<tr class="fp-tot"><td>Total de descontos</td><td class="n">'+(x.descontos?"− ":"")+BRL(x.descontos)+"</td></tr></tbody></table>"+
       '<div class="fp-liq"><span>Líquido a receber</span><b>'+BRL(x.total)+"</b>"+
-        "<small>"+BRL(totProv)+" de proventos − "+BRL(x.adiant+x.multa)+" de descontos</small></div>"+
+        "<small>"+BRL(totProv)+" de proventos − "+BRL(x.descontos)+" de descontos</small></div>"+
     "</div></div>"+
     '<div class="fp-obs"><b>Para a contabilidade:</b> valores gerenciais apurados pelo sistema — vendas pelo mês da aprovação financeira, '+
       "comissão pela faixa sobre o valor depreciado pela forma de pagamento e pela posição na venda (prospector 20%, vendedor 60%, instalador 20%), "+
@@ -53345,11 +53433,11 @@ function htmlFolhaResumo(nomes,c){
   var t={sal:0,com:0,va:0,as:0,de:0,ad:0,liq:0};
   var linhas=nomes.map(function(n){
     var x=extratoRemuneracao(n,c),r=x.rem;
-    t.sal+=r.salario;t.com+=x.comissao;t.va+=r.va;t.as+=r.assid.pago;t.de+=r.desemp.pago;t.ad+=x.adiant+x.multa;t.liq+=x.total;
+    t.sal+=r.salario;t.com+=x.comissao;t.va+=r.va;t.as+=r.assid.pago;t.de+=r.desemp.pago;t.ad+=x.descontos;t.liq+=x.total;
     return "<tr><td>"+esc(n)+'<span class="fp-sub">'+esc((usuarioPor(n)||{}).funcao||perfilDe(n)||"")+"</span></td>"+
       '<td class="n">'+BRL(r.salario)+'</td><td class="n">'+BRL(x.comissao)+'</td><td class="n">'+BRL(r.va)+"</td>"+
       '<td class="n">'+BRL(r.assid.pago)+'</td><td class="n">'+BRL(r.desemp.pago)+"</td>"+
-      '<td class="n">'+((x.adiant+x.multa)?"− "+BRL(x.adiant+x.multa):BRL(0))+'</td><td class="n"><b>'+BRL(x.total)+"</b></td></tr>";
+      '<td class="n">'+(x.descontos?"− "+BRL(x.descontos):BRL(0))+'</td><td class="n"><b>'+BRL(x.total)+"</b></td></tr>";
   }).join("");
   return '<div class="folha-pg">'+cabecalhoFolha(c,"RESUMO DA FOLHA")+
     "<h4>"+nomes.length+" colaborador"+(nomes.length===1?"":"es")+"</h4>"+
@@ -69235,9 +69323,18 @@ function ligarPedDet(){
   on("pd_reabrir",function(){abrirReabertura(p);});
   on("pd_nfiscal",function(){abrirNotaFiscalPedido(p);});
   on("pd_cancelar",async function(){
-    var motivo=prompt("Cancelar o pedido "+p.numero+".\n\nPor quê? (fica registrado)");
+    /* v671: salário do mês já pago com este desconto → só o Administrador, com motivo */
+    var salPg=cobrancaComSalarioPago(p);
+    if(salPg&&!ehAdministrador()){
+      toast("O salário de "+rotuloComp(compDescFolha(p))+" já foi pago com este desconto — fale com o Administrador.");return;}
+    var motivo=prompt(salPg
+      ? "O salário de "+rotuloComp(compDescFolha(p))+" já foi pago com este desconto.\n\nCancelar o pedido "+p.numero+
+        " mesmo assim? Escreva o motivo (obrigatório, fica registrado com o seu nome)."
+      : "Cancelar o pedido "+p.numero+".\n\nPor quê? (fica registrado)");
     if(motivo===null)return;
-    var pagos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status==="pago";});
+    if(salPg&&String(motivo).trim().length<3){toast("Escreva o motivo do cancelamento.");return;}
+    /* a parcela "Descontado na folha" não é dinheiro recebido: não entra no aviso do caixa */
+    var pagos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status==="pago"&&!tituloDescFolha(t);});
     if(pagos.length&&!confirm(pagos.length+" parcela(s) já foram recebidas. "+
       "Cancelar assim mesmo? Os recebimentos ficam no caixa e você precisa lançar a devolução na mão.")){return;}
     await cancelarPedido(p,motivo);
@@ -69489,8 +69586,10 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     else registrarEvento(p,"Recebimento aprovado antes da instalação: o estoque baixa quando a instalação for concluída.");
     /* 3. parcelas no Contas a Receber, com o caixa de destino (venda antiga já tinha) */
     var parcelas=titulos.filter(function(t){return t.pedidoId===p.id&&t.status!=="cancelado";});
-    if(!parcelas.length)parcelas=await gerarReceberDoPedido(p);
+    if(!parcelas.length)parcelas=await gerarReceberDoPedido(p,pagoEm||p.pagoEm);
     for(var i=0;i<parcelas.length;i++){
+      /* v671: a parcela descontada na folha NUNCA recebe caixa (nem o padrão) */
+      if(parcelas[i].descontadoFolha)continue;
       if(caixaId&&parcelas[i].status==="aberto"&&!parcelas[i].caixaId){
         parcelas[i].caixaId=caixaId;await grava("titulos",parcelas[i]);}
     }
@@ -69553,7 +69652,9 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
       " em "+(ants.map(function(t){return (caixas.filter(function(z){return z.id===t.caixaId;})[0]||{}).nome||"conta não informada";})
         .filter(function(v,i,l){return l.indexOf(v)===i;}).join(", "))):"";
     toast("Pedido "+p.numero+" aprovado · estoque de "+nomeLocal(loc)+" baixado · "+
-      parcelas.length+" parcela(s) no Contas a Receber"+txtAnt+
+      (pedidoDescontoFolha(p)
+        ? "desconto de "+BRL(p.total)+" no salário de "+(p.vendedor||"—")+" em "+rotuloComp(comp(p.aprovadoEm||hojeISO()))+" (sem caixa)"
+        : parcelas.length+" parcela(s) no Contas a Receber")+txtAnt+
       (nRec?" · "+nRec+" recebimento(s) de PIX/dinheiro já no caixa":"")+
       (rman.trocas?" · manutenção periódica baixada em "+rman.trocas+" aparelho"+(rman.trocas===1?"":"s"):"")+
       /* resultado da troca de aparelho com plano (regra do Wagner, 16/09) */
@@ -75162,6 +75263,25 @@ function pedirDataPagamento(p){
       m.hidden=false;
       $("pg_nao0").onclick=function(){m.hidden=true;fim(null);};
       $("pg_ok0").onclick=function(){m.hidden=true;fim({data:(p.pagoEm||p.data||hojeISO()),caixas:{}});};
+      return;
+    }
+    /* v671: a cobrança da diferença da contagem — não entra dinheiro: é desconto no salário */
+    if(pedidoDescontoFolha(p)){
+      var dqA=p.pagoEm||hojeISO();
+      m.innerHTML='<div class="box" style="width:min(560px,100%)"><h3>Aprovar o desconto no salário · pedido '+esc(p.numero)+"</h3>"+
+        '<div class="sub">'+esc(donoDaCobrancaFolha(p)||p.cliente||"")+" · "+BRL(p.total)+
+          (p.contagemNumero?" · contagem nº "+esc(p.contagemNumero):"")+"</div>"+
+        '<div class="note ok" style="margin-top:14px" id="pg_descFolha"><b>Desconto no salário de '+
+          esc(donoDaCobrancaFolha(p)||"—")+": "+BRL(p.total)+".</b><br>"+
+        "Não entra dinheiro no caixa: a parcela nasce quitada como <b>Descontado na folha</b>, sem caixa, "+
+        "e o desconto entra em <b>Remunerações de "+esc(rotuloComp(comp(dqA)))+"</b>. "+
+        "Ao aprovar, a peça baixa do estoque de "+esc(textoLocaisBaixa(p))+
+        ". Este pedido não conta em faturamento, meta, comissão nem no Dashboard.</div>"+
+        '<div class="actions"><button class="btn" type="button" id="pg_okDF">Aprovar</button>'+
+        '<button class="btn mut" type="button" id="pg_naoDF">Cancelar</button></div></div>';
+      m.hidden=false;
+      $("pg_naoDF").onclick=function(){m.hidden=true;fim(null);};
+      $("pg_okDF").onclick=function(){m.hidden=true;fim({data:dqA,caixas:{}});};
       return;
     }
     m.innerHTML='<div class="box" style="width:min(560px,100%)"><h3>Aprovar o recebimento · pedido '+esc(p.numero)+"</h3>"+
