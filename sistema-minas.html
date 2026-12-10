@@ -3310,6 +3310,14 @@ img{max-width:100%}
                  área de serviço… NÃO é o endereço — o endereço é sempre perguntado para quem
                  gera aparelho. Regra dele: TODOS os produtos começam como Não, e vocês vão
                  marcando Sim conforme a necessidade. -->
+            <!-- v668 (regra dele, 10/12): SEMINOVO OU USADO. Só o purificador seminovo ou usado
+                 pode usar a série repetida "123456" (o aparelho antigo que não tem série de
+                 fábrica). Sem esta marca, o sistema ainda tenta adivinhar pelo NOME, mas o nome
+                 falha (há "SEMI-NOVO" com hífen e entre parênteses no cadastro): quem manda é
+                 esta marca, posta por quem cuida do cadastro. Nenhum produto é marcado pelo
+                 código. -->
+            <div class="fld"><label for="p_seminovo">É seminovo ou usado?</label>
+              <select id="p_seminovo"><option value="auto">Automático (pelo nome)</option><option value="sim">Sim, seminovo ou usado</option><option value="nao">Não, é novo</option></select></div>
             <div class="fld"><label for="p_pedeLocal">Pede a localização do produto?</label>
               <select id="p_pedeLocal"><option value="auto">Automático</option><option value="sim">Sempre pede</option><option value="nunca">Nunca pede</option></select></div>
           </div>
@@ -9354,6 +9362,8 @@ img{max-width:100%}
     <div id="sf_alerta"></div>
     <div class="acoes">
       <button class="btn" type="button" id="sf_ok">Guardar as séries</button>
+      <!-- v668: só aparece quando NÃO há série daquele produto no estoque para escolher -->
+      <button class="btn mut" type="button" id="sf_depois" hidden>Informar a série depois</button>
       <button class="btn mut" type="button" id="sf_fechar">Fechar</button>
     </div>
   </div>
@@ -14699,11 +14709,12 @@ function abrirProduto(p){
   $("p_un").value=v.un||"UN";
   $("p_serie").value=valorIdent(v.serie);
   $("p_pedeLocal").value=valorIdent(v.pedeLocal);
+  if($("p_seminovo"))$("p_seminovo").value=valorSeminovo(v.seminovo);   /* v668 */
   notaIdentProduto();
   $("p_campativa").value=v.campativa||"nao";
   $("p_status").value=v.status||"ativo";notaStatus();
   try{notaTrocaProduto();}catch(e){}   /* troca na venda (03/10) */
-  ["p_serie","p_pedeLocal","p_manut","p_nome","p_grupo"].forEach(function(id){
+  ["p_serie","p_pedeLocal","p_seminovo","p_manut","p_nome","p_grupo"].forEach(function(id){
     var el=$(id); if(!el||el.__identLig)return; el.__identLig=1;
     el.addEventListener("change",function(){try{notaIdentProduto();}catch(e){}});
     el.addEventListener("input",function(){try{notaIdentProduto();}catch(e){}});
@@ -20366,22 +20377,25 @@ function ajustarSelecaoSerieVenda(){
   var faltam=loc?faltamSeriesNoLocal(p.id,loc):0;
   var atual=String(inp.value||"").trim();
   if(!livres.length){
-    /* v642: sem nenhuma série cadastrada naquele estoque a caixa CONTINUA — dá para digitar e
-       para ler pela câmera, e ela mesma diz que o cadastro está faltando. */
-    sel.hidden=true;inp.readOnly=false;
+    /* v668 (regra dele): sem nenhuma série daquele produto naquele estoque, NÃO se digita número
+       solto. A caixa continua para a leitura da etiqueta (que é conferida contra a lista) e a
+       tela diz o que fazer: pedir ao almoxarifado para cadastrar a série ou fazer a requisição.
+       A venda não fecha com série — segue pelo "Informar a série depois". */
+    sel.hidden=true;inp.readOnly=true;
     var bxV=null;
     if(loc&&controlaSerie(p)){try{bxV=montarCaixaSerieVenda(p,loc);}catch(eMv){bxV=null;}}
     if(bxV)inp.hidden=true;else{inp.hidden=false;escOff();}
     nota.innerHTML=faltam
       ? "<b>Há purificadores no seu estoque sem número de série.</b> Peça ao almoxarifado para cadastrar."
-      : "Nenhuma série deste produto no estoque escolhido — digite ou leia o número.";
+      : "<b>"+esc(MSG_SEM_SERIE_NO_ESTOQUE)+"</b>";
     nota.hidden=false;
     return;
   }
-  var tem=livres.some(function(d){return d.serie===atual;});
+  /* v668: a série da venda sai só da lista do estoque — a opção "(digitada)" saiu, e a "123456"
+     dos aparelhos antigos só entra na lista em produto seminovo ou usado */
+  try{livres=seriesEscolhiveisVenda(p.id,loc,pedId,"");}catch(eEs){}
   sel.innerHTML='<option value="">— escolha o aparelho —</option>'+
-    livres.map(function(d){return '<option value="'+esc(d.serie)+'">'+esc(d.serie)+"</option>";}).join("")+
-    ((atual&&!tem)?'<option value="'+esc(atual)+'">'+esc(atual)+" (digitada)</option>":"");
+    livres.map(function(d){return '<option value="'+esc(d.serie)+'">'+esc(d.serie)+"</option>";}).join("");
   sel.value=atual;
   /* v642: quem escolhe agora é a caixa — uma linha por unidade, com as séries livres para
      tocar, a digitação e a leitura pela câmera. O seletor continua montado, porque há tela e
@@ -20440,7 +20454,9 @@ function montarCaixaSerieEm(cx,p,loc,qtd,pedId,espelho){
     return cx.querySelector(".ser-box");
   }
   cx.__sig=sig;
-  var box=serBoxMontar(cx,[{pid:p.id,nome:p.nome||"",qtd:qtd}],pedId||"",loc||"",{chips:true});
+  /* v668: na venda a serie e ESCOLHIDA na lista do estoque de onde o item sai */
+  var box=serBoxMontar(cx,[{pid:p.id,nome:p.nome||"",qtd:qtd}],pedId||"",loc||"",
+    {chips:true,exigir:true,semDigitar:true});
   if(box&&!box.__esp){
     box.__esp=true;
     box.addEventListener("input",function(){espelharSerieCaixa(p.id,qtd,espelho||"");});
@@ -23120,6 +23136,24 @@ function pedeSerieProduto(p){
   if(r)return r.serie;
   return temSerieGrupo(p)||aparelhoAcompanhadoProd(p);
 }
+/* ===== v668 (regra dele, 10/12): SEMINOVO OU USADO =====
+   Só o purificador seminovo ou usado pode usar a série repetida "123456" — o aparelho antigo que
+   não tem série de fábrica. A marca do cadastro (`p.seminovo`: "sim", "nao" ou "auto") é quem
+   manda; em "auto" o sistema adivinha pelo NOME e pelo CÓDIGO, com o padrão AMPLIADO para hífen,
+   parênteses e o meio do nome — o padrão antigo (`TIPOS_VARIACAO`) só pegava no fim e deixava
+   passar "(SEMI-NOVO)", que existe no cadastro de verdade. Nenhum produto é marcado pelo código:
+   quem marca é quem cuida do cadastro. */
+var RE_SEMINOVO=/SEMI[\s\-]?NOVA?S?|USAD[AO]S?|RECUPERAD[AO]S?/i;
+function valorSeminovo(v){v=String(v||"");return (v==="sim"||v==="nao")?v:"auto";}
+function ehSeminovoOuUsado(p){
+  if(!p)return false;
+  var v=valorSeminovo(p.seminovo);
+  if(v==="sim")return true;
+  if(v==="nao")return false;
+  return RE_SEMINOVO.test(String(p.nome||""))||RE_SEMINOVO.test(String(p.cod||""));
+}
+function ehSeminovoPid(pid){return ehSeminovoOuUsado(prodPorId(pid));}
+window.__seminovoMF={ehPid:ehSeminovoPid,eh:ehSeminovoOuUsado,valor:valorSeminovo};
 function pedeLocalProduto(p){
   if(!p)return false;
   var v=String(p.pedeLocal||"");
@@ -23325,6 +23359,36 @@ function conferirSeriesPedido(lista,pedidoId){
     ". Escolha outro aparelho no item antes de fechar o pedido.";
 }
 window.__conferirSeriesPedidoMF=conferirSeriesPedido;
+/* ===== v668: A TRAVA DA SÉRIE VALE NO SALVAMENTO, NÃO SÓ NA TELA =====
+   Fechar o campo não basta: a série é lida do item na hora de gravar, e é aqui que a regra dele
+   se cumpre. Só é conferido o item INCLUÍDO ou TROCADO nesta edição (a mesma regra da cobrança
+   da série, v648), para que PEDIDO ANTIGO e série já gravada não mudem de comportamento. */
+function localDaSerieItemVenda(i){
+  var loc="";
+  try{loc=locItemCarrinho(i)||"";}catch(e){loc="";}
+  if(loc==="meu"){try{loc=estoquePadraoVenda()||"";}catch(e2){loc="";}}
+  if(!loc){try{loc=localVendaForm()||"";}catch(e3){loc="";}}
+  return loc;
+}
+function recusaSeriesDaVenda(lista,pedAntes,pedidoId){
+  var ruins=[];
+  (lista||[]).forEach(function(i){
+    if(!i||!i.pid||i.planoCobre)return;
+    try{if(ehEncomenda(i))return;}catch(eE){}
+    if(!serieObrigatoriaPid(i.pid))return;
+    if(!itemNovoOuTrocadoNaVenda(i,pedAntes))return;
+    var loc=localDaSerieItemVenda(i);
+    if(!loc)return;                      /* sem estoque de origem não há lista para conferir */
+    seriesDoItem(i).forEach(function(s){
+      var rz=recusaSerieEscolhidaVenda(s,i.pid,loc,pedidoId||"");
+      if(rz)ruins.push(String(s)+" — "+rz);
+    });
+  });
+  if(!ruins.length)return "";
+  return "A série é escolhida na lista do estoque de onde o produto sai: "+ruins.join(" · ");
+}
+window.__recusaSeriesVendaMF=function(l,pa,pid){return recusaSeriesDaVenda(l,pa,pid);};
+window.__localSerieItemMF=function(i){return localDaSerieItemVenda(i);};
 /* ===== v648 (03/12, regra dele, URGENTE): A SÉRIE MUDOU DE MOMENTO ==========================
    Desde a v642 purificador e bebedouro não entravam no pedido sem série, na hora de ADICIONAR.
    Só que ali o sistema ainda não sabe se vai ter instalação nem quem instala — isso é escolhido
@@ -23368,6 +23432,9 @@ function itemNovoOuTrocadoNaVenda(it,pedAntes){
 function itemPedeSerieNaVenda(i){
   if(!i||!i.pid||i.planoCobre)return false;
   try{if(ehEncomenda(i))return false;}catch(eE){}
+  /* v668: nao havia serie daquele produto no estoque para escolher e a pessoa deixou para
+     informar depois — a pendencia fica na tela do almoxarifado, e o salvamento nao trava */
+  if(i.serieDepois&&i.serieSemEstoque)return false;
   if(!serieObrigatoriaPid(i.pid))return false;
   return seriesDoItem(i).length<Math.max(1,+i.qtd||1);
 }
@@ -23424,6 +23491,10 @@ function colherSeriesFalta(lista,loc,pedId){
     var pega=[];
     while(pega.length<falta&&usadas[i.pid]<fila.length)pega.push(fila[usadas[i.pid]++]);
     if(!pega.length)return;
+    /* v668: a trava vale POR DENTRO — a série que não está na lista daquele estoque não entra,
+       nem forçando a tela. O serieFora continua sendo calculado, para os pedidos antigos. */
+    pega=pega.filter(function(s){return !recusaSerieEscolhidaVenda(s,i.pid,loc||"",pedId||"");});
+    if(!pega.length)return;
     i.series=seriesDoItem(i).concat(pega);
     if(!String(i.serie||"").trim())i.serie=i.series[0];
     var novoFora=serieForaDoEstoque(i.pid,i.nome||"",pega,loc||"",pedId||"");
@@ -23445,9 +23516,23 @@ function abrirSerieFalta(lista,pedId,loc,sub,aoGuardar){
   if(!linhas.length)return false;
   $("sf_sub").innerHTML="Purificador e bebedouro não ficam sem número de série. Falta a série de <b>"+
     linhas.map(function(x){return esc(x.nome)+(x.qtd>1?" ("+x.qtd+" unidades)":"");}).join("</b>, <b>")+
-    "</b>. Toque na série do estoque, digite ou leia pela câmera.";
+    /* v668: a série não se digita mais — toca-se na lista do estoque ou lê-se a etiqueta */
+    "</b>. Toque na série do estoque ou leia a etiqueta pela câmera.";
   $("sf_alerta").innerHTML="";
-  serBoxMontar(cx,linhas,pedId||"",loc||"",{chips:true});
+  /* v668: não havendo NENHUMA série daquele produto naquele estoque para escolher, a venda não
+     fecha com série — e o caminho é deixar para informar depois, que já existia. O botão só
+     aparece nesse caso: havendo série para escolher, escolhe-se. */
+  var semNada=linhas.filter(function(x){
+    return !seriesEscolhiveisVenda(x.pid,loc||"",pedId||"","").length;});
+  sfCtx.semNada=semNada.map(function(x){return x.pid;});
+  if($("sf_depois")){
+    $("sf_depois").hidden=!semNada.length;
+    if(semNada.length)
+      $("sf_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_SEM_SERIE_NO_ESTOQUE)+"</b><br>"+
+        "Sem série para escolher, a venda segue com <b>série a informar depois</b> — e, quando for informar, vale esta mesma lista.</div>";
+  }
+  /* v668: a mesma lista e a mesma trava da venda */
+  serBoxMontar(cx,linhas,pedId||"",loc||"",{chips:true,exigir:true,semDigitar:true});
   $("sfModal").hidden=false;
   return true;
 }
@@ -23480,6 +23565,36 @@ function guardarSerieFalta(){
   return true;
 }
 window.__guardarSerieFaltaMF=function(){return guardarSerieFalta();};
+/* v668: sem série daquele produto no estoque, o item segue marcado "série a informar depois" —
+   o caminho que já existia para a instalação agendada e para a instalação de outra pessoa. */
+function deixarSerieParaDepois(){
+  if(!sfCtx)return false;
+  var pids=sfCtx.semNada||[];
+  if(!pids.length){
+    $("sf_alerta").innerHTML='<div class="note crit">Há série deste produto no seu estoque: escolha na lista.</div>';
+    return false;
+  }
+  var n=0;
+  (sfCtx.lista||[]).forEach(function(i){
+    if(!i||!i.pid||pids.indexOf(i.pid)<0)return;
+    if(seriesDoItem(i).length>=Math.max(1,+i.qtd||1))return;
+    i.serieDepois=true;i.serieSemEstoque=true;
+    try{i.serieDepoisEm=agoraCarimbo();}catch(eC){i.serieDepoisEm=new Date().toISOString();}
+    i.serieDepoisPor=usuarioAtual;
+    n++;
+  });
+  if(!n){
+    $("sf_alerta").innerHTML='<div class="note crit">Nada a deixar para depois.</div>';
+    return false;
+  }
+  var ao=sfCtx.ao;
+  $("sfModal").hidden=true;sfCtx=null;
+  try{serBoxZerar();}catch(eZ){}
+  toast(n+(n===1?" item fica":" itens ficam")+" com série a informar depois: o almoxarifado vê na tela de Pendências de Série.");
+  if(ao)try{ao();}catch(eA){console.warn("depois das séries",eA);}
+  return true;
+}
+window.__serieDepoisMF=function(){return deixarSerieParaDepois();};
 async function salvarPedido(){
   if(salvandoPedidoEm&&Date.now()-salvandoPedidoEm<90000){
     toast("O pedido já está sendo gravado — aguarde um instante.");return null;}
@@ -23494,6 +23609,15 @@ async function salvarPedido(){
     return null;
   }
   try{marcarSerieAInformar(itens);}catch(eMi){}
+  /* v668: nenhuma série entra na venda sem estar na lista do estoque de onde o item sai */
+  var rSerV=recusaSeriesDaVenda(itens,pedAntes,
+    (typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"");
+  if(rSerV){
+    toast(rSerV);
+    try{esquecerReservaSerie();ajustarSelecaoSerieVenda();}catch(eRs){}
+    try{var avS=$("rv_alerta");if(avS&&$("revModal")&&!$("revModal").hidden)avS.innerHTML='<div class="note crit">'+esc(rSerV)+"</div>";}catch(eAs){}
+    return null;
+  }
   var fSer=conferirSeriesPedido(itens,(typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"");
   if(fSer){
     toast(fSer);
@@ -33192,6 +33316,70 @@ function faltaSerieParaEntregar(pid,origem,qtd,reqId){
   return Math.max(0,(+qtd||0)-livres);
 }
 var MSG_SEM_SERIE_ALMOX="Esta série não está cadastrada no almoxarifado. Peça ao almoxarifado para cadastrar (Informar séries do estoque).";
+/* ====================================================================
+   A SÉRIE DA VENDA SÓ SAI DA LISTA DO ESTOQUE DE ONDE O ITEM SAI (10/12, v668 — regra dele)
+   --------------------------------------------------------------------
+   Até aqui o vendedor podia DIGITAR qualquer número no fim da venda ou no "Informar a série
+   depois": o sistema só avisava depois (`it.serieFora` → sino do almoxarifado) e a venda passava.
+   Foi assim que entrou série de outro estoque num pedido e a série "123456" num purificador novo.
+   Agora a série é ESCOLHIDA: a caixa mostra as séries livres daquele produto naquele estoque, o
+   campo não aceita número solto e a leitura do código de barras só passa se a série estiver na
+   lista. Sem nenhuma série daquele produto no estoque, a venda NÃO fecha com série — o caminho é
+   o "Informar a série depois", que tem a mesma lista e a mesma trava.
+   O que NÃO mudou: o aviso `serieFora` e o sino do vendedor continuam, para os pedidos ANTIGOS;
+   a baixa da série na aprovação (`levarSeriesParaCliente`) é a mesma; produto "Nunca pede" fica
+   de fora; e a ENCOMENDA continua sem pedir série na venda (a peça só existe quando chega).
+   Sem internet o sistema é só consulta e não grava venda (v513, etapa 6 do plano de 06/11 ainda
+   não feita): a trava já nasce pronta para isso — a lista vem das séries que o aparelho guardou
+   daquele estoque e, não havendo nenhuma, a série fica para informar depois. Série digitada sem
+   conferência não entra em nenhum caso.
+   ==================================================================== */
+var MSG_SERIE_FORA_LISTA="Esta série não está no seu estoque. Fale com o almoxarifado.";
+var MSG_SEM_SERIE_NO_ESTOQUE="Você não tem este produto com série no seu estoque. Peça ao almoxarifado para cadastrar a série ou fazer a requisição.";
+/* as séries que podem ser escolhidas para este produto neste estoque (a "123456" dos aparelhos
+   antigos sem série de fábrica só aparece em seminovo ou usado) */
+function seriesEscolhiveisVenda(pid,loc,pedId,reqId){
+  var L=[];
+  try{L=seriesLivresDoLocal(pid,loc,pedId||"",reqId||"");}catch(e){L=[];}
+  if(ehSeminovoPid(pid))return L;
+  return L.filter(function(d){return !serieRepetivel(d.serie||d.serieNorm);});
+}
+/* "" = pode escolher; qualquer outro texto é a recusa, já pronta para mostrar */
+function recusaSerieEscolhidaVenda(s,pid,loc,pedId,reqId){
+  var v=String(s||"").trim();
+  if(!v)return "";
+  if(serieRepetivel(v)&&!ehSeminovoPid(pid))
+    return "A série "+v+" é a dos aparelhos antigos sem série de fábrica: ela só vale em purificador seminovo ou usado. Leia a etiqueta deste aparelho.";
+  var n=normSerie(v);
+  var achou=seriesEscolhiveisVenda(pid,loc,pedId,reqId).some(function(d){
+    return normSerie(d.serie||d.serieNorm)===n;});
+  return achou?"":MSG_SERIE_FORA_LISTA;
+}
+window.__serieVendaMF={escolhiveis:seriesEscolhiveisVenda,recusa:recusaSerieEscolhidaVenda};
+/* SÓ OS ROTEIROS DE TESTE: põe a série no estoque de onde a venda está tirando o item e devolve
+   ela, para o roteiro ESCOLHER uma série que realmente está na lista. Não é desvio da trava — a
+   série passa a existir no estoque, pelo mesmo formato de sempre. Em modo demonstração fica só
+   na memória. */
+window.__serieParaVendaMF=function(pid,loc,serie){
+  var l=loc||"";
+  if(!l){try{l=localVendaForm()||"";}catch(e1){l="";}}
+  if(!l){try{l=estoquePadraoVenda()||"";}catch(e2){l="";}}
+  if(!l)l=LOC_EMPRESA;
+  var s=String(serie||"").trim();
+  if(!s)s="ENSAIO-"+String(Date.now()).slice(-6);
+  var n=normSerie(s);
+  seriesLidas=true;
+  var ja=seriesCad.filter(function(d){return serieDaLoja(d)&&d.produtoId===pid&&d.serieNorm===n;})[0];
+  var doc=ja||{id:uid(),loja:lojaAtual,serieNorm:n,produtoId:pid,
+    produto:(prodPorId(pid)||{}).nome||"",criadoEm:new Date().toISOString(),historico:[]};
+  doc.serie=s;doc.situacao="estoque";doc.local=l;
+  doc.em=new Date().toISOString();doc.por=usuarioAtual;
+  if(doc.reservada)delete doc.reservada;
+  if(!ja)seriesCad.push(doc);
+  try{esquecerReservaSerie();}catch(e3){}
+  try{grava("series",doc);}catch(e4){}
+  return s;
+};
 
 /* ---------- a caixa de digitar/ler as séries (usada na aceitação e no "Informar séries") ---------- */
 var SERBOX={linhas:{}};
@@ -33205,7 +33393,9 @@ function serBoxHtml(itens,id,opc){
     for(var i=0;i<qt;i++){
       ls+='<div class="ser-l"><span class="ser-n">'+(i+1)+'</span>'+
         '<input data-ser="'+esc(k)+'" data-seri="'+i+'" autocomplete="off" spellcheck="false" '+
-        'placeholder="digite ou leia" value="'+esc(SERBOX.linhas[k][i]||"")+'"'+(opc.travado?" readonly":"")+">"+
+        /* v668: na venda não se digita série — escolhe-se na lista ou lê-se a etiqueta */
+        'placeholder="'+(opc.semDigitar?"toque na série ou leia a etiqueta":"digite ou leia")+
+        '" value="'+esc(SERBOX.linhas[k][i]||"")+'"'+((opc.travado||opc.semDigitar)?" readonly":"")+">"+
         (opc.travado?"":'<button class="btn ghost sm" type="button" data-serler="'+esc(k)+'|'+i+'">ler</button>')+
         "</div>"+
         /* v586: "Você quis dizer …?" desta linha */
@@ -33217,14 +33407,19 @@ function serBoxHtml(itens,id,opc){
        trava (só fica em vermelho): é o `chips` sem o `exigir`. */
     if((opc.exigir||opc.chips)&&opc.origem&&!opc.travado){
       var L=[];
-      try{L=seriesLivresDoLocal(k,opc.origem,opc.pedidoId||"",opc.reqId||"");}catch(e){L=[];}
+      /* v668: na venda a lista já sai filtrada (a "123456" só em seminovo ou usado) */
+      try{L=opc.semDigitar
+        ?seriesEscolhiveisVenda(k,opc.origem,opc.pedidoId||"",opc.reqId||"")
+        :seriesLivresDoLocal(k,opc.origem,opc.pedidoId||"",opc.reqId||"");}catch(e){L=[];}
       livres=L.length
         ?('<div class="ser-livres"><span class="t-sub">Séries livres em '+esc(nomeLocal(opc.origem))+
           ' — toque para preencher:</span><div class="ser-chips">'+
           L.map(function(d){return '<button type="button" class="btn ghost sm" data-serusa="'+esc(k)+
             '|'+esc(d.serie)+'">'+esc(d.serie)+"</button>";}).join("")+"</div></div>")
-        :('<div class="note crit" style="margin-top:6px"><b>Nenhuma série deste produto está cadastrada em '+
-          esc(nomeLocal(opc.origem))+'.</b> '+esc(MSG_SEM_SERIE_ALMOX)+"</div>");
+        :(opc.semDigitar
+          ?('<div class="note crit" style="margin-top:6px"><b>'+esc(MSG_SEM_SERIE_NO_ESTOQUE)+"</b></div>")
+          :('<div class="note crit" style="margin-top:6px"><b>Nenhuma série deste produto está cadastrada em '+
+            esc(nomeLocal(opc.origem))+'.</b> '+esc(MSG_SEM_SERIE_ALMOX)+"</div>"));
     }
     return '<div class="ser-p"><b>'+esc(x.nome||"")+"</b> <span class=\"t-sub\">"+qt+
       (qt===1?" número de série":" números de série")+"</span>"+ls+livres+"</div>";
@@ -33237,6 +33432,23 @@ function serBoxLigar(box){
     if(c.__ligado)return;c.__ligado=true;
     c.addEventListener("input",function(){
       var k=c.getAttribute("data-ser"),i=+c.getAttribute("data-seri");
+      /* v668: na venda o campo não aceita número solto. Só entram a série tocada na lista e a
+         lida pela etiqueta — e a lida é CONFERIDA contra a lista antes de entrar. */
+      if(box.__semDigitar){
+        var rz=recusaSerieEscolhidaVenda(c.value,k,box.__origem||"",box.__pedidoId||"",box.__reqId||"");
+        if(rz){
+          var lido=String(c.value||"").trim();
+          var ro=c.readOnly;c.readOnly=false;c.value="";c.readOnly=ro;
+          SERBOX.linhas[k]=SERBOX.linhas[k]||[];SERBOX.linhas[k][i]="";
+          /* o pintar vem ANTES: é ele que reescreve o aviso da caixa (senão apaga a recusa) */
+          serBoxPintar(box);
+          var av=box.querySelector(".ser-av");
+          if(av)av.innerHTML='<div class="note crit"><b>'+esc(rz)+"</b>"+
+            (lido?("<br>Lido: <code>"+esc(lido)+"</code>"):"")+"</div>";
+          try{toast(rz);}catch(eT){}
+          return;
+        }
+      }
       SERBOX.linhas[k]=SERBOX.linhas[k]||[];SERBOX.linhas[k][i]=c.value;
       serBoxPintar(box);
     });
@@ -33366,11 +33578,12 @@ function serBoxMontar(alvo,itens,pedidoId,origem,opc){
   opc=opc||{};
   alvo.innerHTML=itens.length?serBoxHtml(itens,alvo.id+"_bx",
     {exigir:!!opc.exigir,chips:!!opc.chips,origem:origem||"",reqId:opc.reqId||"",
-     pedidoId:pedidoId||"",travado:!!opc.travado}):"";
+     pedidoId:pedidoId||"",travado:!!opc.travado,semDigitar:!!opc.semDigitar}):"";
   var box=alvo.querySelector(".ser-box");
   if(box){
     box.__itens=itens;box.__pedidoId=pedidoId||"";box.__origem=origem||"";
     box.__exigir=!!opc.exigir;box.__reqId=opc.reqId||"";box.__chips=!!opc.chips;
+    box.__semDigitar=!!opc.semDigitar;   /* v668: venda — escolher, nunca digitar */
     serBoxLigar(box);
   }
   return box;
@@ -85685,6 +85898,9 @@ function ligar(){
   /* v648: a caixa das séries que faltam, no salvamento da venda e na conclusão da instalação */
   var bSf=$("sf_ok");
   if(bSf)bSf.onclick=function(){try{guardarSerieFalta();}catch(eSf){console.warn(eSf);}};
+  /* v668: sem série daquele produto no estoque, a venda segue com série a informar depois */
+  var bSfD=$("sf_depois");
+  if(bSfD)bSfD.onclick=function(){try{deixarSerieParaDepois();}catch(eSd){console.warn(eSd);}};
   var bSfF=$("sf_fechar");
   if(bSfF)bSfF.onclick=function(){
     $("sfModal").hidden=true;sfCtx=null;try{serBoxZerar();}catch(eZf){}};
@@ -87007,6 +87223,8 @@ function ligar(){
       p[k]=numMF($("p_"+k).value)||0;});
     p.serie=$("p_serie").value;p.campativa=$("p_campativa").value;p.status=$("p_status").value;
     p.pedeLocal=$("p_pedeLocal").value;
+    /* v668: a marca de seminovo ou usado, do jeito que a pessoa escolheu (auto, sim ou nao) */
+    if($("p_seminovo"))p.seminovo=$("p_seminovo").value;
     /* preço mínimo e local da instalação (22/10) */
     var pct=numMF($("p_pctMinimo").value)||0;
     if(pct>0&&pct<=100)p.pctMinimo=pct;else delete p.pctMinimo;
