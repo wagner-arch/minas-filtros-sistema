@@ -4258,6 +4258,8 @@ img{max-width:100%}
         <div id="os_pedCorrNota"></div>
         <!-- v666: o aparelho desta OS está sem número de série no cadastro -->
         <div id="os_apSerieNota"></div>
+        <!-- v669: a OS antiga que nasceu sem aparelho ligado -->
+        <div id="os_semApNota"></div>
         <!-- os cartões de etapa; montarCartoesOS() move as seções abaixo para dentro deles -->
         <div id="os_cartoes"></div>
         <div class="os-etapas" id="os_etapas" hidden></div>
@@ -9317,6 +9319,25 @@ img{max-width:100%}
     <div class="actions">
       <button class="btn" type="button" id="aser_ok">Cadastrar as séries</button>
       <button class="btn mut" type="button" id="aser_fechar">Cancelar</button>
+    </div>
+  </div>
+</div>
+<!-- v669: QUAL APARELHO DESTA OS. Uma janela só, usada na abertura pela atividade, na OS antiga
+     sem aparelho e no pedido da OS que ainda não sabe o aparelho. -->
+<div class="modal" id="eqOSModal" hidden>
+  <div class="box">
+    <h3>Qual aparelho desta OS</h3>
+    <div class="sub" id="eqos_sub"></div>
+    <div id="eqos_aviso"></div>
+    <div id="eqos_lista"></div>
+    <div class="grid g3" id="eqos_novo" hidden>
+      <div class="fld"><label for="eqos_marca">Marca *</label><input id="eqos_marca" placeholder="Consul, Electrolux…"></div>
+      <div class="fld"><label for="eqos_modelo">Modelo *</label><input id="eqos_modelo"></div>
+      <div class="fld"><label for="eqos_serie">Nº de série</label><input id="eqos_serie" placeholder="opcional"></div>
+    </div>
+    <div class="actions">
+      <button class="btn" type="button" id="eqos_ok">Usar este aparelho</button>
+      <button class="btn mut" type="button" id="eqos_fechar">Cancelar</button>
     </div>
   </div>
 </div>
@@ -20138,6 +20159,10 @@ function renderEndDoEquipVenda(){
   var sel=$("v_equip"),id=sel?sel.value:"";
   var e=id?equipPorId(id):null;
   if(!e||$("v_equipWrap").hidden){w.hidden=true;return;}
+  /* v669: no pedido da OS o aparelho vem TRAVADO da abertura da OS — quem lança não o escolheu,
+     e o endereço do atendimento já foi tratado na OS. Perguntar "continua instalado aqui?" item
+     por item só atrapalharia (e travava o salvamento). A pergunta continua na venda normal. */
+  if(pedOrigemOS&&sel&&sel.disabled){w.hidden=true;return;}
   var c=clienteDaVenda();
   var a=enderecoDoAparelho(e,c);
   w.hidden=false;
@@ -20193,6 +20218,19 @@ function ajustarEquipItem(){
   /* PEDIDO DA OS: o aparelho é o da OS, preenchido e TRAVADO para qualquer usuário — o conserto é
      daquele aparelho, e não se pergunta de novo o que a OS já respondeu. Por isso este caminho vem
      ANTES da regra do "Manutenção (dias)": a peça do conserto não precisa ter intervalo. */
+  /* v669 (cuidado da aba de Vendas): o APARELHO DE VERDADE vendido no pedido da OS — purificador,
+     bebedouro — vira aparelho NOVO, como numa venda normal, e não fica ligado ao da OS. Produto de
+     grupo fora da manutenção (conexão, válvula, torneira, insumo, serviço, plano) nunca é aparelho:
+     esses continuam no aparelho da OS. O plano vendido junto acompanha o aparelho novo pelo
+     `vemCom`/`planoDe`, que é o caminho de sempre da venda. */
+  var vendeApOS=false;
+  try{vendeApOS=!!p&&itemVendeAparelho({pid:p.id});}catch(eVa){vendeApOS=false;}
+  if(daOS&&daOS.firme&&vendeApOS){
+    sel.disabled=false;
+    w.hidden=true;sel.innerHTML="";
+    if(ajuda)ajuda.textContent="";
+    ajustarLocalItem();return;
+  }
   if(daOS&&daOS.firme){
     w.hidden=false;
     sel.innerHTML="";
@@ -22529,6 +22567,9 @@ function calcular(){
         (ehEncomenda(i)
           ? ' <button class="btn ghost sm" type="button" data-encmk="'+idx+'">Tirar de sob encomenda</button>'
           : "")+
+        /* v669: este item está no aparelho da OS. A troca é EXCEÇÃO — para quando a peça foi
+           mesmo usada em outro aparelho do mesmo cliente — e tem botão próprio, com aviso. */
+        (selosAparelhoOSItem(i,idx))+
         /* produto composto (v248): diz de onde a linha veio, para o vendedor saber o que pode tirar */
         (i.vemCom?' · <span class="pill p-acc">vem com '+esc(i.vemComNome||"o produto principal")+"</span>":"")+
         /* o preço deste produto mudou no cadastro depois que o item entrou (22/10) */
@@ -22702,6 +22743,12 @@ function calcular(){
     /* tirou o principal: o que veio junto com ele sai também (v248) */
     itens=itens.filter(function(x){return x!==it&&!(it.vinculo&&(x.planoDe===it.vinculo||x.vemCom===it.vinculo));});
     render();};});
+  /* v669: a exceção de trocar o aparelho SÓ deste item */
+  Array.prototype.forEach.call(tb.querySelectorAll("[data-vtrocaap]"),function(b){
+    b.onclick=function(){
+      try{trocarAparelhoDoItem(+b.getAttribute("data-vtrocaap"));}
+      catch(eT){console.warn("trocar o aparelho do item",eT);}
+    };});
   /* v597: "Cobrar este item" tira a marca da garantia e devolve o preço de tabela; "Voltar para
      a garantia" desfaz. Quem tirou ou devolveu fica no item e vai para o histórico do pedido. */
   Array.prototype.forEach.call(tb.querySelectorAll("[data-garcob]"),function(b){b.onclick=function(){
@@ -57652,6 +57699,8 @@ function abrirAcoes(a){
       $("acoesModal").hidden=true;
       if(k==="os"){
         var osAc=await criarOSDaAcao(a,c);
+        /* v669: sem o aparelho a OS não é aberta — nada foi criado e nada muda na tela */
+        if(!osAc){toast("A OS não foi aberta: o aparelho é obrigatório na abertura.");return;}
         ir("os");abrirOS(osAc);renderOS();
         if(c.id){try{preencherClienteOS(c);}catch(e){console.warn(e);}}
         toast("OS "+osAc.numero+" aberta para "+(a.cliente||"o cliente")+". Confira o produto e a alegação e, na Atividade do técnico, escolha interno ou externo, o técnico, a data e a hora.");
@@ -58335,6 +58384,23 @@ function abrirPedidoDaOS(o,modo,ativ,opc){
   if(pj){toast("A OS "+o.numero+" já tem o pedido "+pj.numero+" lançado.");return;}
   var c=cliPorId(o.clienteId);
   if(!c){toast("A OS precisa de um cliente com cadastro para lançar peças e serviços.");return;}
+  /* ===== v669 (regra dele): OS SEM APARELHO PERGUNTA UMA VEZ SÓ, ANTES DE TUDO =====
+     Nunca mais item por item: o aparelho é informado aqui, grava na OS e vale para o pedido
+     inteiro. Quem não pode informar não abre o pedido às cegas — a tela diz quem informa. */
+  if(osSemAparelho(o)){
+    if(!podeInformarAparelhoOS(o)){
+      toast("Esta OS está sem aparelho. Quem informa é quem abriu a OS, o técnico dela, o Gerente ou o Administrador.");
+      try{ir("os");abrirOS(o);}catch(eIr){}
+      return;
+    }
+    var jaPed=false;
+    abrirAparelhoDaOS(o,function(){
+      if(jaPed)return;jaPed=true;                 /* clique duplo não abre dois pedidos */
+      abrirPedidoDaOS(o,modo,ativ,opc);
+    },"Esta OS está sem aparelho, e o pedido dela precisa saber de qual aparelho é o conserto. "+
+      "Informe uma vez: vale para a OS e para todos os itens do pedido.");
+    return;
+  }
   pedOrigemAtiv=null;
   ir("venda");
   try{limparPedido();}catch(e){}
@@ -58347,6 +58413,11 @@ function abrirPedidoDaOS(o,modo,ativ,opc){
   try{if(o.tecnico&&[].slice.call($("v_iresp").options).some(function(x){return (x.value||x.textContent)===o.tecnico;}))$("v_iresp").value=o.tecnico;}catch(e){}
   /* a peça que o técnico marcou como "não usei" na execução NÃO vai para o pedido (09/10) */
   itens=JSON.parse(JSON.stringify((o.itensOS||[]).filter(function(i){return !itemNaoUsadoOS(i);})));
+  /* ===== v669 (regra dele): O APARELHO DA OS VALE PARA TODO O PEDIDO =====
+     Os itens que vêm da OS entravam SEM aparelho — eles não passam pelo `ajustarEquipItem`, que é
+     quem trava o campo na tela. Agora eles já nascem ligados ao aparelho da OS; o aparelho de
+     verdade sendo vendido e o que vem com ele (o plano) ficam de fora, como numa venda normal. */
+  try{aplicarAparelhoDaOSnosItens(o,itens);}catch(eAp){console.warn("aparelho da OS nos itens",eAp);}
   /* v597: OS de garantia — a peça e o serviço saem a R$ 0,00, cobertos pela garantia */
   try{cobrirItensPelaGarantia(itens,o);}catch(eGar){console.warn("garantia da OS",eGar);}
   if((o.formasOS||[]).length)formas=JSON.parse(JSON.stringify(o.formasOS));
@@ -63102,6 +63173,257 @@ function aparelhosDoCliente(cid){
     return e.loja===lojaAtual&&e.clienteId===cid&&e.ativo!==false&&
       (equipEhAparelho(e)||ehPurifAntigo(e));});
 }
+/* ====================================================================
+   O APARELHO DA OS VALE PARA TODO O PEDIDO DA OS (10/12, v669 — regra dele)
+   --------------------------------------------------------------------
+   Toda OS aberta pelo assistente tem o aparelho ligado; a OS aberta a partir de uma ATIVIDADE
+   (`criarOSDaAcao`) nascia SEM aparelho — gravava equipamento vazio e, ao salvar o formulário, a
+   palavra genérica "Equipamento". Sem `equipId`, o `equipDaOSPedido()` não fica "firme", o
+   caminho travado do `ajustarEquipItem` não vale e o pedido passa a perguntar o aparelho ITEM
+   POR ITEM — e, para fechar, escolhe-se qualquer cadastro.
+   Agora: nenhuma OS nova nasce sem aparelho; a OS antiga ganha o aparelho quando ALGUÉM informar
+   na tela (nada é mexido sozinho); e o pedido da OS liga TODO item ao aparelho da OS.
+   As duas exceções, pedidas pela aba de Vendas: o APARELHO DE VERDADE sendo vendido no pedido da
+   OS (purificador, bebedouro) vira aparelho NOVO, como numa venda normal, e o que vem COM ele —
+   o Plano Premium, pelo `vemCom`/`planoDe` — acompanha o aparelho novo, não o da OS. Produto de
+   grupo fora da manutenção (conexão, válvula, torneira, insumo, serviço, plano) nunca é aparelho.
+   ==================================================================== */
+function osSemAparelho(o){return !!o&&!String(o.equipId||"").trim();}
+/* quem informa o aparelho de uma OS: quem a abriu, o técnico dela, o Gerente e o Administrador */
+function podeInformarAparelhoOS(o){
+  if(!o)return false;
+  var f="";try{f=perfilDe(usuarioAtual);}catch(e){f="";}
+  if(f==="Administrador"||f==="Gerente")return true;
+  var eu=usuarioAtual;
+  return !!((o.atendente&&o.atendente===eu)||(o.criadoPor&&o.criadoPor===eu)||
+    (o.tecnico&&o.tecnico===eu)||(o.tecnicoCampo&&o.tecnicoCampo===eu));
+}
+/* este item do pedido é um APARELHO DE VERDADE sendo vendido? */
+function itemVendeAparelho(i){
+  if(!i||!i.pid)return false;
+  var p=null;try{p=prodPorId(i.pid);}catch(e){p=null;}
+  if(!p)return false;
+  try{if(ehPlano(i)||ehServico(i))return false;}catch(e2){}
+  try{if(produtoForaDaManut(p))return false;}catch(e3){}
+  try{if(ehEncomenda(i))return false;}catch(e4){}
+  return ehAparelhoDeOS(p.nome||"",p.grupo||"");
+}
+/* fica FORA do aparelho da OS: o aparelho vendido e o que vem com ele (o plano, por exemplo) */
+function itemForaDoAparelhoDaOS(lista,i){
+  if(itemVendeAparelho(i))return true;
+  var pai=(i&&(i.vemCom||i.planoDe))||"";
+  if(!pai)return false;
+  var ip=(lista||[]).filter(function(x){return x&&x.vinculo===pai;})[0];
+  return !!ip&&itemVendeAparelho(ip);
+}
+/* estampa o aparelho da OS em todos os itens que devem levá-lo. Só mexe no `equipId` do item:
+   nada de total, depreciado, status, preço, faixa, comissão ou forma (cuidado da aba de Estoque). */
+function aplicarAparelhoDaOSnosItens(o,lista){
+  if(!o||!o.equipId)return 0;
+  var n=0;
+  (lista||[]).forEach(function(i){
+    if(!i||!i.pid)return;
+    if(itemForaDoAparelhoDaOS(lista,i))return;
+    if(String(i.equipId||"")===String(o.equipId))return;
+    if(i.trocouAparelho)return;          /* exceção já escolhida à mão neste item */
+    i.equipId=o.equipId;i.equipDaOS=true;n++;
+  });
+  return n;
+}
+/* ---------- v669: o selo e a troca do aparelho de um item do pedido da OS ---------- */
+function selosAparelhoOSItem(i,idx){
+  if(!i||!pedOrigemOS||!i.equipId)return "";
+  var daOS=String(i.equipId)===String(pedOrigemOS.equipId||"");
+  var e=null;try{e=equipPorId(i.equipId);}catch(er){e=null;}
+  var nome=e?(e.produto||e.equipamento||""):"";
+  return (daOS
+      ? ' · <span class="pill p-ok">Aparelho da OS '+esc(String(pedOrigemOS.numero||""))+"</span>"
+      : ' · <span class="pill p-warn">aparelho trocado neste item'+(nome?(": "+esc(nome)):"")+"</span>")+
+    ' <button class="btn ghost sm" type="button" data-vtrocaap="'+idx+'">trocar aparelho deste item</button>';
+}
+/* a troca é exceção: não mexe em preço, faixa, comissão nem forma por conta própria. Mudando a
+   COBERTURA do plano, o preço do item muda de verdade — então avisa antes e deixa o recalcPedido
+   rodar normal depois (cuidado da aba de Vendas). */
+function coberturaDoItemNoAparelho(i,equipId){
+  var p=null;try{p=prodPorId(i.pid);}catch(e){return null;}
+  if(!p)return null;
+  try{return coberturaCliente(clienteDaVenda()&&clienteDaVenda().id,p,equipId,itens)||null;}
+  catch(e2){return null;}
+}
+function trocarAparelhoDoItem(idx){
+  var i=itens[idx];
+  if(!i||!pedOrigemOS)return false;
+  var o=pedOrigemOS;
+  var tmp={id:"",numero:o.numero,historico:[],cliente:o.cliente,clienteId:o.clienteId,
+    defeito:"aparelho deste item"};
+  return abrirAparelhoDaOS(tmp,function(e){
+    if(!e)return;
+    var antes=i.equipId||"";
+    if(String(e.id)===String(antes)){toast("É o mesmo aparelho.");return;}
+    var cobAntes=!!coberturaDoItemNoAparelho(i,antes);
+    var cobDepois=!!coberturaDoItemNoAparelho(i,e.id);
+    if(cobAntes!==cobDepois){
+      var msg=cobDepois
+        ? "Neste outro aparelho a peça É coberta pelo plano: o valor do item vai mudar."
+        : "Neste outro aparelho a peça NÃO é coberta pelo plano: o valor do item vai mudar.";
+      if(!confirm(msg+" Confirmar a troca do aparelho deste item?"))return;
+    }
+    i.equipId=e.id;i.trocouAparelho=true;i.equipDaOS=false;
+    i.aparelhoTrocadoPor=usuarioAtual;
+    try{i.aparelhoTrocadoEm=agoraCarimbo();}catch(eC){i.aparelhoTrocadoEm=new Date().toISOString();}
+    /* o preço é recalculado pelo caminho de sempre: nada aqui mexe em faixa, comissão ou forma */
+    try{calcular();}catch(eCa){}
+    try{render();}catch(eR){}
+    toast("Aparelho deste item: "+(e.produto||e.equipamento||"")+
+      ". Os outros itens continuam no aparelho da OS.");
+  },"Exceção: troque o aparelho SÓ deste item, quando a peça foi usada em outro aparelho do mesmo cliente. "+
+    "Os outros itens continuam no aparelho da OS.");
+}
+window.__trocaApItemMF=function(ix){return trocarAparelhoDoItem(ix);};
+/* SÓ OS ROTEIROS DE TESTE: dá um aparelho à OS de ensaio (cria um no cadastro do cliente dela se
+   precisar) e devolve o id. Desde a v669 o pedido da OS para e pede o aparelho quando ela não tem;
+   os roteiros que montam OS na mão usam isto para não ficar esperando a janela. */
+window.__aparelhoParaOSMF=function(osId,nome){
+  /* aceita o id OU a propria OS (ha roteiro que monta a OS so na memoria, fora de `ordens`) */
+  var o=(osId&&typeof osId==="object")?osId:(ordens||[]).filter(function(x){return x.id===osId;})[0];
+  if(!o)return "";
+  if(o.equipId)return o.equipId;
+  var e=null;
+  try{e=aparelhosDoCliente(o.clienteId||"")[0]||null;}catch(e1){e=null;}
+  if(!e){
+    e={id:"ens-ap-"+uid(),loja:lojaAtual,clienteId:o.clienteId||"",
+      produtoId:o.produtoId||"",produto:nome||o.equipamento||"PURIFICADOR DE ENSAIO",
+      equipamento:nome||o.equipamento||"PURIFICADOR DE ENSAIO",
+      serie:o.serie||"",ativo:true,plano:"Bronze",historico:[],teste:true};
+    equipamentos.push(e);
+    try{esquecerIndices();}catch(e2){}
+  }
+  o.equipId=e.id;
+  if(!String(o.equipamento||"").trim()||/^equipamento$/i.test(String(o.equipamento||"").trim()))
+    o.equipamento=e.produto||e.equipamento||"";
+  try{if((ordens||[]).some(function(x){return x===o;}))grava("ordens",o);}catch(e3){}
+  return e.id;
+};
+/* o nome __aparelhoOSMF JÁ EXISTE (o criarAparelhoDaOS, linha ~19195): este é outro gancho */
+window.__apOSPedidoMF={sem:osSemAparelho,pode:podeInformarAparelhoOS,
+  vendeAparelho:itemVendeAparelho,fora:itemForaDoAparelhoDaOS,aplicar:aplicarAparelhoDaOSnosItens};
+/* ---------- a janela "Qual aparelho desta OS" ---------- */
+var EQOS=null;
+function abrirAparelhoDaOS(o,depois,texto){
+  if(!o||!$("eqOSModal"))return false;
+  var cid=o.clienteId||"";
+  EQOS={o:o,depois:depois||null,equipId:"",novo:false};
+  $("eqos_sub").textContent="OS "+(o.numero||"")+" · "+(o.cliente||"sem cliente")+
+    (o.defeito?(" · "+String(o.defeito).slice(0,60)):"");
+  $("eqos_aviso").innerHTML=texto
+    ?('<div class="note warn">'+esc(texto)+"</div>")
+    :'<div class="note">O aparelho informado aqui vale para a OS inteira e para o pedido dela — ninguém escolhe de novo, item por item.</div>';
+  $("eqos_marca").value="";$("eqos_modelo").value="";$("eqos_serie").value="";
+  $("eqOSModal").hidden=false;
+  pintarAparelhoDaOS();
+  return true;
+}
+function pintarAparelhoDaOS(){
+  var x=EQOS;if(!x||!$("eqos_lista"))return;
+  var lista=[];try{lista=aparelhosDoCliente(x.o.clienteId||"");}catch(e){lista=[];}
+  $("eqos_lista").innerHTML='<div class="fld"><label>Qual aparelho *</label>'+
+    (lista.length?"":'<div class="ajuda">Este cliente ainda não tem aparelho no cadastro. Use "Outro equipamento".</div>')+
+    '<div class="chips">'+lista.map(function(e){
+      return '<button type="button" data-eqos="'+esc(e.id)+'" aria-pressed="'+
+        String(!x.novo&&x.equipId===e.id)+'">'+esc(nomeEquipPlano(e))+
+        (e.serie?" · "+esc(e.serie):"")+"</button>";}).join("")+
+    '<button type="button" data-eqos="novo" aria-pressed="'+String(!!x.novo)+'">Outro equipamento</button>'+
+    "</div></div>";
+  $("eqos_novo").hidden=!x.novo;
+  Array.prototype.forEach.call($("eqos_lista").querySelectorAll("[data-eqos]"),function(b){
+    b.onclick=function(){
+      var v=b.getAttribute("data-eqos");
+      if(v==="novo"){x.novo=true;x.equipId="";}
+      else{x.novo=false;x.equipId=v;}
+      pintarAparelhoDaOS();
+      if(x.novo)try{$("eqos_marca").focus();}catch(eF){}
+    };
+  });
+}
+function salvarAparelhoDaOS(){return travaSalvar("salvarAparelhoDaOS",salvarAparelhoDaOS__corpo,this,arguments);}
+async function salvarAparelhoDaOS__corpo(){
+  var x=EQOS;
+  if(!x||!x.o)return false;
+  var o=x.o,e=null;
+  if(x.novo){
+    var mc=String(($("eqos_marca")||{}).value||"").trim();
+    var md=String(($("eqos_modelo")||{}).value||"").trim();
+    if(!mc||!md){
+      $("eqos_aviso").innerHTML='<div class="note crit">Marca e modelo são obrigatórios no "Outro equipamento".</div>';
+      return false;
+    }
+    var cli=null;try{cli=cliPorId(o.clienteId)||null;}catch(eC){cli=null;}
+    if(!cli){
+      $("eqos_aviso").innerHTML='<div class="note crit">Esta OS está sem cliente no cadastro: não dá para criar o aparelho.</div>';
+      return false;
+    }
+    try{e=await criarAparelhoDaOS(cli,{marca:mc,modelo:md,serie:String(($("eqos_serie")||{}).value||"").trim()});}
+    catch(eN){e=null;}
+    if(!e){
+      $("eqos_aviso").innerHTML='<div class="note crit">Não consegui cadastrar o equipamento. Tente de novo.</div>';
+      return false;
+    }
+  }else{
+    if(!x.equipId){
+      $("eqos_aviso").innerHTML='<div class="note crit">Escolha o aparelho do cliente ou "Outro equipamento".</div>';
+      return false;
+    }
+    try{e=equipPorId(x.equipId);}catch(eP){e=null;}
+    if(!e||(e.clienteId&&o.clienteId&&e.clienteId!==o.clienteId)){
+      $("eqos_aviso").innerHTML='<div class="note crit">Este aparelho não é do cliente desta OS.</div>';
+      return false;
+    }
+  }
+  var antes=o.equipId||"";
+  o.equipId=e.id;
+  o.equipamento=e.produto||e.equipamento||o.equipamento||"";
+  if(e.marca)o.marca=e.marca;
+  if(e.modelo)o.modelo=e.modelo;
+  if(e.serie&&!String(o.serie||"").trim())o.serie=e.serie;
+  o.historico=o.historico||[];
+  o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+    texto:(antes?"Aparelho da OS trocado":"Aparelho da OS informado")+": "+
+      (e.produto||e.equipamento||"")+(e.serie?(" · série "+e.serie):"")+
+      (x.novo?" (cadastrado agora como Outro equipamento)":"")});
+  /* a OS que já existe é gravada; a que ainda está nascendo é gravada por quem a criou */
+  if(o.id&&(ordens||[]).some(function(y){return y.id===o.id;})){
+    try{await gravaConf("ordens",o);}
+    catch(eG){
+      o.equipId=antes;o.historico.pop();
+      $("eqos_aviso").innerHTML='<div class="note crit"><b>O aparelho NÃO foi gravado na OS.</b> '+
+        esc((eG&&eG.message)||String(eG))+"</div>";
+      return false;
+    }
+  }
+  $("eqOSModal").hidden=true;
+  var dp=x.depois;EQOS=null;
+  toast("Aparelho da OS: "+(e.produto||e.equipamento||""));
+  try{renderOS();}catch(eR){}
+  if(dp)try{dp(e);}catch(eD){console.warn("depois do aparelho da OS",eD);}
+  return true;
+}
+/* a OS que ainda vai nascer: pergunta o aparelho ANTES de criar e devolve o aparelho escolhido
+   (ou nulo, se a pessoa desistir — e aí nada é criado) */
+function pedirAparelhoAntesDaOS(a,c){
+  return new Promise(function(resolve){
+    var tmp={id:"",numero:"nova",historico:[],
+      cliente:(c&&c.nome)||(a&&a.cliente)||"",clienteId:(c&&c.id)||(a&&a.clienteId)||"",
+      defeito:(a&&a.obs)||""};
+    var ok=abrirAparelhoDaOS(tmp,function(e){resolve(e||null);},
+      "Esta OS vai ser aberta agora: diga qual é o aparelho do atendimento. Sem aparelho a OS não abre.");
+    if(!ok){resolve(null);return;}
+    EQOS.cancelar=function(){resolve(null);};
+  });
+}
+window.__eqOSMF={abrir:function(o,cb,t){return abrirAparelhoDaOS(o,cb,t);},
+  pedirAntes:function(a,c){return pedirAparelhoAntesDaOS(a,c);},
+  escolher:function(id){if(EQOS){EQOS.novo=(id==="novo");EQOS.equipId=(id==="novo")?"":id;pintarAparelhoDaOS();}return !!EQOS;},
+  salvar:function(){return salvarAparelhoDaOS__corpo();},estado:function(){return EQOS;}};
 function osaRenderEquip(){
   var c=OSA.cliente,box=$("osa_equipLista");
   var lista=c?aparelhosDoCliente(c.id):[];
@@ -63540,6 +63862,7 @@ function nomeLocalCustodia(l){
   return String(l);
 }
 var ordens=[],editandoOS=null,osPecas=[],osCli=null,osOrigemAtiv=null;
+var apOSForm=null;   /* v669: o aparelho escolhido para a OS que esta nascendo no formulario */
 var OS_TIPOS=[
   {k:"garantia",n:"Garantia de fábrica",cobra:false},
   {k:"orcamento",n:"Orçamento de conserto",cobra:true},
@@ -63654,6 +63977,7 @@ async function migrarPecasOS(o){
   return o;
 }
 function abrirOS(o,ctx){
+  apOSForm=null;   /* v669: o aparelho escolhido vale so para a OS que estava nascendo */
   /* cada OS começa com os cartões no estado dela: "corrigindo" e cartão aberto NÃO podem vazar de
      uma OS para a outra (achado no teste de 08/10 — a etapa ficava marcada como em correção na OS
      seguinte, e o botão de ação daquela etapa nascia sem o clique ligado). */
@@ -64018,6 +64342,20 @@ async function salvarOS__corpo(){
     return null;
   }
   if(!validarAberturaOS())return null;
+  /* v669 (regra dele): OS NOVA nao nasce sem aparelho — o mesmo passo "Qual aparelho" do
+     assistente, obrigatorio. A OS que JA existe salva normalmente, com ou sem aparelho. */
+  if(!editandoOS&&!apOSForm){
+    var cliF=osCli||cliPorId(osOrigemAtiv&&osOrigemAtiv.clienteId)||null;
+    if(!cliF||!cliF.id){
+      $("os_alerta").innerHTML='<div class="note crit"><b>Escolha o cliente antes.</b> O aparelho da OS e do cliente.</div>';
+      return null;
+    }
+    abrirAparelhoDaOS({id:"",numero:"nova",historico:[],cliente:cliF.nome||nome,
+        clienteId:cliF.id,defeito:($("os_defeito")||{}).value||""},
+      function(e){apOSForm=e||null;if(apOSForm)salvarOS();},
+      "Esta OS vai ser aberta agora: diga qual e o aparelho. Sem aparelho a OS nao abre.");
+    return null;
+  }
   if(!editandoOS)editandoOS=edicaoDoForm("osForm",ordens);
   var o=editandoOS||{id:uid(),loja:lojaAtual,
     numero:(await numeroNovo("os",ordens,3001)),
@@ -64031,7 +64369,20 @@ async function salvarOS__corpo(){
   o.endereco=$("os_end").value.trim();o.cidade=$("os_cidade").value.trim();
   o.produtoId=$("os_prod").value;
   var p=prodPorId(o.produtoId);
-  o.equipamento=p?p.nome:($("os_marca").value.trim()||"Equipamento");
+  /* v669: com aparelho ligado, o nome dele vale — a palavra generica so sobra para a OS antiga
+     que nunca teve aparelho (e que ganha um quando alguem informar na tela) */
+  o.equipamento=p?p.nome:($("os_marca").value.trim()||
+    (o.equipId?(o.equipamento||""):"Equipamento"));
+  if(novo&&apOSForm){
+    o.equipId=apOSForm.id;
+    o.equipamento=apOSForm.produto||apOSForm.equipamento||o.equipamento;
+    if(apOSForm.marca&&!$("os_marca").value.trim())o.marca=apOSForm.marca;
+    if(apOSForm.modelo)o.modelo=apOSForm.modelo;
+    o.historico=o.historico||[];
+    o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,
+      texto:"Aparelho da OS informado na abertura: "+(o.equipamento||"")+
+        (apOSForm.serie?(" · serie "+apOSForm.serie):"")});
+  }
   o.serie=$("os_serie").value.trim();o.marca=$("os_marca").value.trim();o.compra=$("os_compra").value;
   /* v597: trocar o tipo da OS depois de aberta fica no histórico, com quem trocou e quando —
      é o tipo que decide a garantia (osEhGarantia) e o "cobrar do fabricante" */
@@ -64868,14 +65219,27 @@ async function criarAtividadeTecnicoOS__corpo(){
 function criarOSDaAcao(){return travaSalvar("criarOSDaAcao",criarOSDaAcao__corpo,this,arguments);}
 async function criarOSDaAcao__corpo(a,c){
   if(!c||!c.id)c=cliPorId(a.clienteId)||{};
+  /* ===== v669 (regra dele, 10/12): NENHUMA OS NOVA NASCE SEM APARELHO =====
+     Era este o caminho que abria OS sem aparelho (35 de 35 desde 22/10) e empurrava a pergunta
+     do aparelho para o pedido, item por item. Agora ele passa pelo MESMO passo "Qual aparelho"
+     do assistente, obrigatório: escolher um aparelho do cliente ou "Outro equipamento". Sem
+     escolher, a OS não é aberta e nada é gravado. */
+  var escolhido=await pedirAparelhoAntesDaOS(a,c);
+  if(!escolhido)return null;
   var o={id:uid(),loja:lojaAtual,numero:(await numeroNovo("os",ordens,3001)),
     historico:[],criadoEm:hojeISO(),criadoPor:usuarioAtual,atendente:usuarioAtual,
     cliente:c.nome||a.cliente||"",clienteId:c.id||a.clienteId||"",tel:c.tel||a.tel||"",doc:c.doc||a.doc||"",email:c.email||"",
     endereco:[c.rua,c.num,c.comp,c.bairro].filter(Boolean).join(", "),cidade:[c.cidade||a.cidade,c.uf].filter(Boolean).join("/"),
-    produtoId:"",equipamento:"",serie:"",marca:"",compra:"",tipo:"orcamento",abertura:hojeISO(),hora:agoraHM(),local:"",fotosAvarias:[],
+    /* v669: o aparelho escolhido antes de abrir — a OS já nasce ligada a ele */
+    produtoId:escolhido.produtoId||"",equipId:escolhido.id,
+    equipamento:escolhido.produto||escolhido.equipamento||"",
+    serie:escolhido.serie||"",marca:escolhido.marca||"",modelo:escolhido.modelo||"",
+    compra:"",tipo:"orcamento",abertura:hojeISO(),hora:agoraHM(),local:"",fotosAvarias:[],
     prazo:"",tecnico:"",defeito:a.obs||"",acessorios:"",avarias:"",laudo:"",reparo:"",pecasNec:"",infoTec:"",
     pecas:[],mao:0,taxa:0,desconto:0,status:"aberta",entrega:"",retiradoPor:"",pagto:"",total:0,origemAtiv:a.id,
     teste:marcaTeste(c)||undefined};   /* OS de treinamento (v376) */
+  o.historico.push({quando:hojeISO(),hora:o.hora,por:usuarioAtual,
+    texto:"Aparelho da OS informado na abertura: "+(o.equipamento||"")+(o.serie?(" · série "+o.serie):"")});
   o.historico.push({quando:hojeISO(),por:usuarioAtual,texto:"OS aberta às "+o.hora+" a partir "+(a.natureza==="atividade"?"da atividade":"do atendimento")+
     " de "+dataCurta(a.data||"")+" · atendente "+usuarioAtual});
   try{ligarAtividadeAgendada(o,usuarioAtual);}catch(eLg){}
@@ -65571,6 +65935,7 @@ function ajustarEtapasOS(){
   try{renderCancelOS();}catch(e){console.warn("cancelamento pedido",e);}
   try{renderCorrPedOS();}catch(e){console.warn("corrigir o pedido da OS",e);}
   try{renderSerieAparelhoOS();}catch(e){console.warn("série do aparelho da OS",e);}
+  try{renderSemAparelhoOS();}catch(e){console.warn("OS sem aparelho",e);}
   try{renderTecLojaOS();}catch(e){console.warn("técnico da loja",e);}
   try{renderSaidaOS();}catch(e){console.warn("saída do aparelho",e);}
   try{renderExecucaoOS();}catch(e){console.warn("execução",e);}
@@ -66798,6 +67163,34 @@ function renderSerieAparelhoOS(){
   };
 }
 window.__serieApOSMF=function(){return renderSerieAparelhoOS();};
+/* ===== v669: A OS ANTIGA QUE NASCEU SEM APARELHO =====
+   Nada é mexido sozinho: a OS antiga só ganha aparelho quando alguém informar aqui, e fica no
+   histórico quem informou e quando. */
+function renderSemAparelhoOS(){
+  var w=$("os_semApNota");if(!w)return;
+  var o=editandoOS;
+  if(!o||!o.id||!osSemAparelho(o)){w.innerHTML="";return;}
+  var pode=false;try{pode=podeInformarAparelhoOS(o);}catch(e){pode=false;}
+  w.innerHTML='<div class="note warn"><b>Esta OS não tem aparelho.</b> '+
+    "Ela foi aberta antes de o aparelho ser obrigatório"+
+    (String(o.equipamento||"").trim()&&!/^equipamento$/i.test(String(o.equipamento).trim())
+      ?(" (está escrito só \""+esc(o.equipamento)+"\")"):"")+
+    ". Sem o aparelho, o pedido desta OS não sabe de qual purificador é o conserto."+
+    (pode
+      ? ' <div class="actions" style="margin-top:6px">'+
+        '<button class="btn sm" type="button" id="osInformarAp">Informar o aparelho</button></div>'
+      : " Quem informa é quem abriu a OS, o técnico dela, o Gerente ou o Administrador.")+
+    "</div>";
+  if($("osInformarAp"))$("osInformarAp").onclick=function(){
+    if(!podeInformarAparelhoOS(editandoOS)){
+      toast("Quem informa o aparelho é quem abriu a OS, o técnico dela, o Gerente ou o Administrador.");return;}
+    abrirAparelhoDaOS(editandoOS,function(){
+      try{renderSemAparelhoOS();}catch(er){}
+      try{abrirOS(editandoOS);}catch(er2){}
+    });
+  };
+}
+window.__semApOSMF=function(){return renderSemAparelhoOS();};
 function abrirCorrecaoPedidoOS(){
   var o=editandoOS;if(!o)return;
   var r=corrigirPedidoOS(o);
@@ -85982,6 +86375,13 @@ function ligar(){
     if(!pr||!ehAdministrador())return;
     $("sdSerModal").hidden=true;sdSerAberto=null;
     ir("produtos");abrirProduto(pr);};
+  /* ---- v669: a janela "Qual aparelho desta OS" ---- */
+  if(bSer=$("eqos_ok"))bSer.onclick=function(){salvarAparelhoDaOS();};
+  if(bSer=$("eqos_fechar"))bSer.onclick=function(){
+    var canc=EQOS&&EQOS.cancelar;
+    $("eqOSModal").hidden=true;EQOS=null;
+    if(canc)try{canc();}catch(eC){}
+  };
   /* ---- v666: conferir as séries e adicionar as que faltam ---- */
   if(bSer=$("csf_fechar"))bSer.onclick=function(){$("serConfModal").hidden=true;CSF=null;};
   if(bSer=$("csf_ok"))bSer.onclick=function(){confirmarConferenciaSeries();};
