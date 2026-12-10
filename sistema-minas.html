@@ -2155,6 +2155,7 @@ body.trava-ponto .app{grid-template-columns:minmax(0,1fr)!important}
 @media (max-width:700px){.cf-pc{display:none}.cf-cel{display:block}.cf-tot>div{flex:1 1 calc(50% - 8px)}}
 .cf-cod{font-family:ui-monospace,Menlo,Consolas,monospace;white-space:normal;word-break:break-all}
 .cf-bloco{margin:12px 0 0}
+tr.cf-nb>td{background:color-mix(in srgb,var(--crit) 8%,transparent)}
 .cf-tot{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 0}
 .cf-tot>div{border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-width:0;flex:1 1 150px}
 .cf-tot .l{font-size:11.5px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.3px}
@@ -79407,17 +79408,34 @@ function valorDifConf(it){
   if(un<=0)return {valor:0,txt:"sem preço cadastrado",obs:"",semPreco:true,sucata:false};
   return {valor:un*Math.abs(dif),txt:BRL(un*Math.abs(dif)),obs:"",semPreco:false,sucata:false};
 }
-/* as linhas da conferência, já filtradas pela busca e separadas em faltou/sobrou */
+/* 10/12 (ajuste da v670): a conferência do dono passou a ser a contagem INTEIRA.
+   Ele não decide nada — só confere e confirma —, então a tela traz TODOS os produtos
+   contados, inclusive os que bateram, numa tabela só, em ordem de código, com a decisão
+   que o almoxarifado e os administradores já registraram. Diferença, valor e os blocos
+   "Faltou"/"Sobrou" saíram daqui: quem decide e quem cobra tem a outra tela. */
+function itensContadosConf(inv){
+  var its=(inv&&inv.itens)||{};
+  return Object.keys(its).map(function(k){
+    var it=its[k]||{};
+    if(it.pid)return it;
+    var c={};for(var p2 in it)if(Object.prototype.hasOwnProperty.call(it,p2))c[p2]=it[p2];
+    c.pid=k;return c;
+  }).filter(function(it){return (it.c1||[]).length||(it.c2||[]).length;});
+}
 function linhasConfContagem(inv,q){
   var busca=String(q||"").trim().toLowerCase();
-  var todas=difsDaContagem(inv).map(function(it){
-    var f=faseDaDifInv(it);
+  var todas=itensContadosConf(inv).map(function(it){
+    var f=faseDaDifInv(it),dif=difInv(it);
     return {pid:it.pid,cod:String(it.cod||""),nome:String(it.nome||""),
-      sis:sisFaseInv(it,f),contou:totalFaseInv(it,f),dif:difInv(it),
+      sis:sisFaseInv(it,f),contou:totalFaseInv(it,f),dif:dif,bateu:(dif===0),
       val:valorDifConf(it),dec:decisaoDe(inv,it.pid)};
-  });
+  }).sort(ordCodigoConf);
   var vis=busca?todas.filter(function(x){
     return x.cod.toLowerCase().indexOf(busca)>=0||x.nome.toLowerCase().indexOf(busca)>=0;}):todas;
+  var bateram=vis.filter(function(x){return x.bateu;});
+  var naoBateram=vis.filter(function(x){return !x.bateu;});
+  /* os dois blocos da primeira versão continuam saindo daqui: a tela do dono não os usa
+     mais, mas nada foi tirado do sistema */
   var faltou=vis.filter(function(x){return x.dif<0;}).sort(ordCodigoConf);
   var sobrou=vis.filter(function(x){return x.dif>0;}).sort(ordCodigoConf);
   var itensF=faltou.reduce(function(a,x){return a+Math.abs(x.dif);},0);
@@ -79425,13 +79443,27 @@ function linhasConfContagem(inv,q){
   var valorF=faltou.reduce(function(a,x){return a+(+x.val.valor||0);},0);
   var semPreco=faltou.filter(function(x){return x.val.semPreco;}).length;
   var sucatas=faltou.filter(function(x){return x.val.sucata;}).length;
-  return {todas:todas,vis:vis,faltou:faltou,sobrou:sobrou,itensF:itensF,itensS:itensS,
+  return {todas:todas,vis:vis,bateram:bateram,naoBateram:naoBateram,
+    faltou:faltou,sobrou:sobrou,itensF:itensF,itensS:itensS,
     valorF:Math.round(valorF*100)/100,semPreco:semPreco,sucatas:sucatas,busca:busca};
 }
+/* a decisão em português, do jeito que foi registrada — nunca uma conta nossa */
 function nomeDecisaoConf(dec){
   if(!dec)return "";
-  var nm={ajustar:"ajustar",pagar:"cobrar",editar:"editar"};
+  var nm={ajustar:"ajustar para o que foi contado",pagar:"pagar a diferença",
+    editar:"contar este produto de novo"};
   return nm[dec.acao]||dec.acao||"";
+}
+/* o administrador pode ter tirado a cobrança: isso também é decisão registrada */
+function obsDecisaoConf(dec){
+  var a=dec&&dec.adm&&dec.adm.acao;
+  return a==="empresa"?"a empresa arcou com a diferença":"";
+}
+function textoDecisaoConf(x){
+  if(x.bateu)return {txt:"✔ bateu",cor:"var(--ok)",obs:""};
+  var t=nomeDecisaoConf(x.dec);
+  if(!t)return {txt:"sem decisão registrada",cor:"var(--ink-3)",obs:""};
+  return {txt:t,cor:"var(--ink)",obs:obsDecisaoConf(x.dec)};
 }
 function celProdutoConf(x){
   var dec=nomeDecisaoConf(x.dec);
@@ -79441,6 +79473,60 @@ function celProdutoConf(x){
 function btVerConf(x,local){
   return '<button class="btn ghost sm" type="button" data-ctv="'+esc(x.pid)+
     '" data-ctvloc="'+esc(local||"")+'">Ver</button>';
+}
+/* a tabela do dono do estoque: uma só, todos os produtos contados, em ordem de código.
+   Quem não bateu fica com a linha levemente vermelha (e borda vermelha no celular). */
+function tabelaConfContagem(linhas,local,vazio){
+  if(!linhas.length)return '<div class="cf-bloco" data-cftabela="1"><div class="t-sub">'+esc(vazio)+"</div></div>";
+  var trs=linhas.map(function(x){
+    var d=textoDecisaoConf(x);
+    return '<tr data-cflinha="'+esc(x.pid)+'" data-cfbateu="'+(x.bateu?"1":"0")+'"'+
+      (x.bateu?"":' class="cf-nb"')+">"+
+      '<td><code class="cf-cod" data-cfcod="1">'+esc(x.cod||"—")+"</code></td>"+
+      '<td><div class="t-main">'+esc(x.nome||"—")+"</div></td>"+
+      '<td class="num">'+x.sis+"</td>"+
+      '<td class="num">'+x.contou+"</td>"+
+      '<td data-cfdec="1"><b style="color:'+d.cor+'">'+esc(d.txt)+"</b>"+
+        (d.obs?'<div class="t-sub">'+esc(d.obs)+"</div>":"")+"</td>"+
+      '<td style="text-align:right">'+btVerConf(x,local)+"</td></tr>";
+  }).join("");
+  var cartoes=linhas.map(function(x){
+    var d=textoDecisaoConf(x);
+    return '<div class="card" data-cflinha="'+esc(x.pid)+'" data-cfbateu="'+(x.bateu?"1":"0")+
+      '" style="margin:0 0 8px;border-left:4px solid '+(x.bateu?"var(--ok)":"var(--crit)")+'">'+
+      '<div class="cf-cod" data-cfcod="1"><b>'+esc(x.cod||"sem código")+"</b></div>"+
+      '<div class="t-main" style="font-weight:600">'+esc(x.nome||"—")+"</div>"+
+      '<div class="t-sub">o sistema tinha <b>'+x.sis+"</b> · foi contado <b>"+x.contou+"</b></div>"+
+      '<div data-cfdec="1" style="margin:4px 0;color:'+d.cor+';font-weight:600">'+esc(d.txt)+"</div>"+
+      (d.obs?'<div class="t-sub">'+esc(d.obs)+"</div>":"")+
+      '<div class="actions" style="margin-top:8px">'+btVerConf(x,local)+"</div></div>";
+  }).join("");
+  return '<div class="cf-bloco" data-cftabela="1">'+
+    '<div class="cf-pc"><div class="tw"><table class="tb"><thead><tr>'+
+      "<th>Código</th><th>Produto</th><th class=\"num\">O sistema tinha</th>"+
+      "<th class=\"num\">Foi contado</th><th>Decisão</th><th></th>"+
+    "</tr></thead><tbody>"+trs+"</tbody></table></div></div>"+
+    '<div class="cf-cel">'+cartoes+"</div></div>";
+}
+/* o resumo curto do topo; com busca na tela, ele conta o que ficou à vista */
+function resumoConfContagem(L){
+  return '<div class="t-sub" data-cfresumo="1" style="margin:6px 0 0">Contados: <b>'+L.vis.length+
+    "</b> · Bateram: <b>"+L.bateram.length+"</b> · Não bateram: <b>"+L.naoBateram.length+"</b>"+
+    (L.busca?(' · a busca "'+esc(L.busca)+'" está filtrando a lista'):"")+"</div>";
+}
+/* a lista só aparece quando a contagem chegou nele: esperando a confirmação dele, já
+   confirmada (pronta para fechar) ou concluída. Antes disso — almoxarifado ou
+   administradores decidindo — o cartão mostra só a situação. */
+function listaVisivelConfContagem(st){
+  return st==="confirmar"||st==="lancar"||st==="concluida";
+}
+function situacaoSoTextoConf(st){
+  var m={contando:"o almoxarifado ainda está contando",
+    decidir:"em análise pelo almoxarifado",
+    adm:"em análise pelos administradores",
+    reagendada:"reagendada — a contagem vai ser feita de novo",
+    cancelada:"contagem cancelada"};
+  return m[st]||"em análise";
 }
 /* um bloco (Faltou ou Sobrou): tabela no computador, cartões no celular */
 function blocoConfContagem(chave, tit, cor, linhas, comValor, local, vazio){
@@ -79514,8 +79600,6 @@ function renderContagensDoColab(w,quem,localLoja,q){
   try{$("ecCount").textContent=lista.length+(lista.length===1?" contagem":" contagens");}catch(eC){}
   w.innerHTML=lista.map(function(inv){
     var st=situacaoContagem(inv),t=textoSituacaoContagem(inv);
-    var difs=difsDaContagem(inv);
-    var contados=Object.keys(inv.itens||{}).filter(function(k){return (inv.itens[k].c1||[]).length;});
     var meu=(donoDaContagem(inv)===eu);
     var passos=["contando","decidir","adm","confirmar","concluida"];
     var ondeEsta=passos.indexOf(st==="lancar"?"confirmar":st);
@@ -79526,14 +79610,13 @@ function renderContagensDoColab(w,quem,localLoja,q){
     }).join(" ");
     var valor=valorCobrancaContagem(inv);
     var L=linhasConfContagem(inv,q);
-    var conf="";
-    if(difs.length){
-      conf=totaisConfContagem(L,contados.length)+
-        blocoConfContagem("faltou","Faltou","var(--crit)",L.faltou,true,inv.local,
-          L.busca?"nada com esse código ou nome faltou nesta contagem.":"nada faltou nesta contagem.")+
-        blocoConfContagem("sobrou","Sobrou","var(--ok)",L.sobrou,false,inv.local,
-          L.busca?"nada com esse código ou nome sobrou nesta contagem.":"nada sobrou nesta contagem.");
-    }
+    var mostraLista=listaVisivelConfContagem(st);
+    var conf=mostraLista
+      ?(resumoConfContagem(L)+tabelaConfContagem(L.vis,inv.local,
+        L.busca?"nenhum produto com esse código ou nome nesta contagem."
+               :"nenhum produto foi contado nesta contagem."))
+      :('<div class="t-sub" data-cfsituacao="1" style="margin:6px 0 0">Contagem nº '+esc(inv.numero)+
+        " · "+esc(situacaoSoTextoConf(st))+"</div>");
     return '<div class="card" style="margin-bottom:12px" data-ctinvc="'+esc(inv.id)+'">'+
       '<div class="t-main" style="font-weight:600">Contagem nº '+esc(inv.numero)+" · "+
         esc(dataBR(String(inv.abertoEm||"").slice(0,10).split("/").reverse().join("-")||hojeISO()))+
@@ -79541,8 +79624,6 @@ function renderContagensDoColab(w,quem,localLoja,q){
       '<div style="margin:6px 0">'+(st==="reagendada"
         ?'<span class="pill p-mut">Reagendada'+(inv.reagendadaPara?(" para "+esc(dataBR(inv.reagendadaPara))):"")+"</span>"
         :trilha)+"</div>"+
-      '<div class="t-sub">Contado: '+contados.length+" produto(s) · "+
-        (difs.length?("<b>"+difs.length+"</b> com diferença"):"tudo bateu")+"</div>"+
       conf+
       (valor>0?'<div class="note warn" style="margin:8px 0 0">A descontar no salário: <b>'+
         BRL(valor)+"</b></div>":"")+
