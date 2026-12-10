@@ -2150,6 +2150,15 @@ body.trava-ponto .app{grid-template-columns:minmax(0,1fr)!important}
 #ogGraficos .grid.g3{gap:28px}
 #ogGraficos .barras.vlarga .bv{min-width:112px}
 @media (max-width:620px){#ogGraficos{padding:4px 14px 12px}}
+/* 10/12: a conferência da contagem — tabela no computador, um cartão por produto no celular */
+.cf-pc{display:block}.cf-cel{display:none}
+@media (max-width:700px){.cf-pc{display:none}.cf-cel{display:block}.cf-tot>div{flex:1 1 calc(50% - 8px)}}
+.cf-cod{font-family:ui-monospace,Menlo,Consolas,monospace;white-space:normal;word-break:break-all}
+.cf-bloco{margin:12px 0 0}
+.cf-tot{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 0}
+.cf-tot>div{border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-width:0;flex:1 1 150px}
+.cf-tot .l{font-size:11.5px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.3px}
+.cf-tot .v{font-size:14.5px}
 /* v468: quadro dos grupos principais no Dashboard */
 .kpi-grupos{grid-column:span 2}
 .dg-lista{display:grid;grid-template-columns:1fr 1fr;gap:4px 18px;margin-top:8px}
@@ -9350,6 +9359,17 @@ img{max-width:100%}
     <div id="ctd_alerta"></div>
     <div class="acoes">
       <button class="btn mut" type="button" id="ctd_fechar">Fechar</button>
+    </div>
+  </div>
+</div>
+<!-- 10/12: o "Ver" da conferência da contagem — as entradas e saídas do produto no estoque dele -->
+<div class="modal" id="ctvModal" hidden>
+  <div class="box">
+    <h3 id="ctv_titulo">Entradas e saídas</h3>
+    <div class="sub" id="ctv_sub"></div>
+    <div id="ctv_corpo"></div>
+    <div class="acoes">
+      <button class="btn mut" type="button" id="ctv_fechar">Fechar</button>
     </div>
   </div>
 </div>
@@ -38675,7 +38695,7 @@ function renderEstColab(){
           });
           return;
         }
-        renderContagensDoColab(wCt,quem,ehLoja?loc:"");return;
+        renderContagensDoColab(wCt,quem,ehLoja?loc:"",q);return;
       }
     }
     var bdg=$("ecCtBadge");
@@ -78958,9 +78978,135 @@ function renderContagemHoje(w){
   w.innerHTML=h;
   ligarBotoesContagem(w);
 }
+/* ---------- A CONFERÊNCIA DA CONTAGEM PARA O DONO DO ESTOQUE (10/12, pedido dele) ----------
+   Antes, o dono do estoque recebia uma lista corrida ("PRODUTO: sobrou 1 · ajustar"), sem
+   código, sem o que o sistema esperava, sem separar o que faltou do que sobrou e sem ordem:
+   não dava para conferir na prateleira. Agora é uma TABELA (Código · Produto · Sistema tinha ·
+   Contou · Diferença · Valor da diferença), em dois blocos — Faltou primeiro, Sobrou depois —
+   cada bloco em ordem de CÓDIGO, com os totais em cima, busca por código ou nome e um "Ver"
+   por linha com as últimas entradas e saídas daquele produto NO ESTOQUE DELE.
+   É SÓ VISUALIZAÇÃO: nenhum número da contagem muda, nada vai para o banco por aqui e nenhuma
+   permissão muda. O Ajustar, o Editar, o Pagar diferença, a decisão do almoxarifado e a
+   aprovação do Administrador seguem onde sempre estiveram (abrirDecisoesContagem e
+   linhaDifContagem, que esta versão não toca), e a confirmação do dono continua a mesma.
+   O VALOR segue as regras da outra tela, com as decisões dele de 10/12:
+     · é o PREÇO MÍNIMO (valorCobrancaProduto): o piso da faixa de 70% e, sem ele, a Tabela 100%;
+     · produto sem preço cadastrado sai com letras, "sem preço cadastrado", NUNCA como R$ 0,00;
+     · sucata sai R$ 0,00 com a frase "sucata não tem preço de venda", como na outra tela;
+     · o que SOBROU não tem coluna de valor: não há cobrança sobre o que sobrou;
+     · o valor aparece para o dono do estoque sem depender da permissão de ver custo — é preço
+       de venda, não custo, e é dele que se cobra. */
+function faseDaDifInv(it){return (it&&it.recontar&&(it.c2||[]).length)?"c2":"c1";}
+/* ordem de código; quem não tem código vai para o FIM do bloco, em ordem de nome */
+function ordCodigoConf(a,b){
+  var ca=String(a.cod||"").trim(),cb=String(b.cod||"").trim();
+  if(!ca&&!cb)return ordAZ(a.nome||"",b.nome||"");
+  if(!ca)return 1;
+  if(!cb)return -1;
+  try{return ca.localeCompare(cb,"pt-BR",{numeric:true});}catch(e){return ca<cb?-1:(ca>cb?1:0);}
+}
+function valorDifConf(it){
+  var p=prodPorId(it.pid)||{},dif=difInv(it);
+  var suc=false;try{suc=ehProdutoSucata(p);}catch(eS){suc=false;}
+  if(dif>=0)return {valor:0,txt:"",obs:"",semPreco:false,sucata:suc};
+  if(suc)return {valor:0,txt:BRL(0),obs:"sucata não tem preço de venda",semPreco:false,sucata:true};
+  var un=+valorCobrancaProduto(p)||0;
+  if(un<=0)return {valor:0,txt:"sem preço cadastrado",obs:"",semPreco:true,sucata:false};
+  return {valor:un*Math.abs(dif),txt:BRL(un*Math.abs(dif)),obs:"",semPreco:false,sucata:false};
+}
+/* as linhas da conferência, já filtradas pela busca e separadas em faltou/sobrou */
+function linhasConfContagem(inv,q){
+  var busca=String(q||"").trim().toLowerCase();
+  var todas=difsDaContagem(inv).map(function(it){
+    var f=faseDaDifInv(it);
+    return {pid:it.pid,cod:String(it.cod||""),nome:String(it.nome||""),
+      sis:sisFaseInv(it,f),contou:totalFaseInv(it,f),dif:difInv(it),
+      val:valorDifConf(it),dec:decisaoDe(inv,it.pid)};
+  });
+  var vis=busca?todas.filter(function(x){
+    return x.cod.toLowerCase().indexOf(busca)>=0||x.nome.toLowerCase().indexOf(busca)>=0;}):todas;
+  var faltou=vis.filter(function(x){return x.dif<0;}).sort(ordCodigoConf);
+  var sobrou=vis.filter(function(x){return x.dif>0;}).sort(ordCodigoConf);
+  var itensF=faltou.reduce(function(a,x){return a+Math.abs(x.dif);},0);
+  var itensS=sobrou.reduce(function(a,x){return a+Math.abs(x.dif);},0);
+  var valorF=faltou.reduce(function(a,x){return a+(+x.val.valor||0);},0);
+  var semPreco=faltou.filter(function(x){return x.val.semPreco;}).length;
+  var sucatas=faltou.filter(function(x){return x.val.sucata;}).length;
+  return {todas:todas,vis:vis,faltou:faltou,sobrou:sobrou,itensF:itensF,itensS:itensS,
+    valorF:Math.round(valorF*100)/100,semPreco:semPreco,sucatas:sucatas,busca:busca};
+}
+function nomeDecisaoConf(dec){
+  if(!dec)return "";
+  var nm={ajustar:"ajustar",pagar:"cobrar",editar:"editar"};
+  return nm[dec.acao]||dec.acao||"";
+}
+function celProdutoConf(x){
+  var dec=nomeDecisaoConf(x.dec);
+  return '<div class="t-main">'+esc(x.nome||"—")+"</div>"+
+    (dec?'<div class="t-sub">decisão: '+esc(dec)+"</div>":"");
+}
+function btVerConf(x,local){
+  return '<button class="btn ghost sm" type="button" data-ctv="'+esc(x.pid)+
+    '" data-ctvloc="'+esc(local||"")+'">Ver</button>';
+}
+/* um bloco (Faltou ou Sobrou): tabela no computador, cartões no celular */
+function blocoConfContagem(chave, tit, cor, linhas, comValor, local, vazio){
+  if(!linhas.length)return '<div class="cf-bloco" data-cfbloco="'+chave+'"><p class="sect-t" style="margin:0 0 6px;color:'+cor+
+    '">'+esc(tit)+'</p><div class="t-sub">'+esc(vazio)+"</div></div>";
+  var cab="<th>Código</th><th>Produto</th><th class=\"num\">Sistema tinha</th>"+
+    "<th class=\"num\">Contou</th><th class=\"num\">Diferença</th>"+
+    (comValor?"<th class=\"num\">Valor da diferença</th>":"")+"<th></th>";
+  var trs=linhas.map(function(x){
+    var q=Math.abs(x.dif);
+    return '<tr data-cflinha="'+esc(x.pid)+'"><td><code class="cf-cod" data-cfcod="1">'+esc(x.cod||"—")+"</code></td>"+
+      "<td>"+celProdutoConf(x)+"</td>"+
+      '<td class="num">'+x.sis+"</td>"+
+      '<td class="num">'+x.contou+"</td>"+
+      '<td class="num"><b style="color:'+cor+'">'+(x.dif<0?"-":"+")+q+"</b></td>"+
+      (comValor?('<td class="num">'+esc(x.val.txt||"—")+
+        (x.val.obs?'<div class="t-sub">'+esc(x.val.obs)+"</div>":"")+"</td>"):"")+
+      '<td style="text-align:right">'+btVerConf(x,local)+"</td></tr>";
+  }).join("");
+  var cartoes=linhas.map(function(x){
+    var q=Math.abs(x.dif);
+    return '<div class="card" data-cflinha="'+esc(x.pid)+'" style="margin:0 0 8px;border-left:4px solid '+cor+'">'+
+      '<div class="cf-cod" data-cfcod="1"><b>'+esc(x.cod||"sem código")+"</b></div>"+
+      '<div class="t-main" style="font-weight:600">'+esc(x.nome||"—")+"</div>"+
+      '<div class="t-sub">o sistema tinha <b>'+x.sis+"</b> · você contou <b>"+x.contou+"</b></div>"+
+      '<div style="margin:4px 0;color:'+cor+';font-weight:600">'+(x.dif<0?"faltou ":"sobrou ")+q+"</div>"+
+      (comValor?('<div class="t-sub">valor da diferença: <b>'+esc(x.val.txt||"—")+"</b>"+
+        (x.val.obs?(" · "+esc(x.val.obs)):"")+"</div>"):"")+
+      (nomeDecisaoConf(x.dec)?'<div class="t-sub">decisão: '+esc(nomeDecisaoConf(x.dec))+"</div>":"")+
+      '<div class="actions" style="margin-top:8px">'+btVerConf(x,local)+"</div></div>";
+  }).join("");
+  return '<div class="cf-bloco" data-cfbloco="'+chave+'"><p class="sect-t" style="margin:0 0 6px;color:'+cor+'">'+esc(tit)+
+    " <span class=\"t-sub\">"+linhas.length+(linhas.length===1?" produto":" produtos")+"</span></p>"+
+    '<div class="cf-pc"><div class="tw"><table class="tb"><thead><tr>'+cab+"</tr></thead><tbody>"+
+      trs+"</tbody></table></div></div>"+
+    '<div class="cf-cel">'+cartoes+"</div></div>";
+}
+function totaisConfContagem(L,contados){
+  var h='<div class="cf-tot">'+
+    '<div><div class="l">Produtos contados</div><div class="v"><b>'+contados+"</b></div></div>"+
+    '<div><div class="l">Produtos com diferença</div><div class="v"><b>'+L.vis.length+"</b></div></div>"+
+    '<div><div class="l">Faltou</div><div class="v"><b style="color:var(--crit)">'+L.itensF+
+      (L.itensF===1?" item":" itens")+"</b> · "+BRL(L.valorF)+"</div></div>"+
+    '<div><div class="l">Sobrou</div><div class="v"><b style="color:var(--ok)">'+L.itensS+
+      (L.itensS===1?" item":" itens")+"</b></div></div></div>";
+  var avisos=[];
+  if(L.semPreco)avisos.push(L.semPreco+(L.semPreco===1?" produto está":" produtos estão")+
+    " sem preço cadastrado e ficaram fora do valor que faltou");
+  if(L.sucatas)avisos.push(L.sucatas===1?"1 sucata não tem preço de venda":(L.sucatas+" sucatas não têm preço de venda"));
+  avisos.push("o que sobrou não tem valor: não há cobrança sobre sobra");
+  if(L.busca)avisos.push('os totais são do que a busca "'+esc(L.busca)+'" deixou na tela');
+  return h+'<div class="t-sub" style="margin-top:6px">'+avisos.join(" · ")+"</div>";
+}
 /* v650: o quadro do dono da caixinha (ou do responsável da loja) — a contagem do início ao
-   fim, com a situação, o que foi contado, as diferenças, as decisões e a confirmação. */
-function renderContagensDoColab(w,quem,localLoja){
+   fim, com a situação, o que foi contado, as diferenças, as decisões e a confirmação.
+   10/12: as diferenças passaram a ser a tabela de conferência acima; o resto da tela (trilha,
+   tarja do desconto, Confirmo / Não concordo) continua igual. A busca é a mesma caixa de
+   cima da tela (#ecBusca), que chega aqui no parâmetro `q`. */
+function renderContagensDoColab(w,quem,localLoja,q){
   var lista;
   if(localLoja)lista=contagensDaLoja().filter(function(v){return v.local===localLoja;});
   else lista=contagensDaLoja().filter(function(v){return donoDaContagem(v)===quem;});
@@ -78971,6 +79117,8 @@ function renderContagensDoColab(w,quem,localLoja){
     return;
   }
   var eu=usuarioAtual;
+  /* o contador de cima fala desta aba, e não do que ficou da aba anterior */
+  try{$("ecCount").textContent=lista.length+(lista.length===1?" contagem":" contagens");}catch(eC){}
   w.innerHTML=lista.map(function(inv){
     var st=situacaoContagem(inv),t=textoSituacaoContagem(inv);
     var difs=difsDaContagem(inv);
@@ -78984,7 +79132,16 @@ function renderContagensDoColab(w,quem,localLoja){
       return '<span class="pill '+(feito?"p-ok":(agora?"p-warn":"p-mut"))+'">'+esc(p[0])+"</span>";
     }).join(" ");
     var valor=valorCobrancaContagem(inv);
-    return '<div class="card" style="margin-bottom:12px">'+
+    var L=linhasConfContagem(inv,q);
+    var conf="";
+    if(difs.length){
+      conf=totaisConfContagem(L,contados.length)+
+        blocoConfContagem("faltou","Faltou","var(--crit)",L.faltou,true,inv.local,
+          L.busca?"nada com esse código ou nome faltou nesta contagem.":"nada faltou nesta contagem.")+
+        blocoConfContagem("sobrou","Sobrou","var(--ok)",L.sobrou,false,inv.local,
+          L.busca?"nada com esse código ou nome sobrou nesta contagem.":"nada sobrou nesta contagem.");
+    }
+    return '<div class="card" style="margin-bottom:12px" data-ctinvc="'+esc(inv.id)+'">'+
       '<div class="t-main" style="font-weight:600">Contagem nº '+esc(inv.numero)+" · "+
         esc(dataBR(String(inv.abertoEm||"").slice(0,10).split("/").reverse().join("-")||hojeISO()))+
         ' <span class="t-sub">por '+esc(inv.abertoPor||"—")+"</span></div>"+
@@ -78993,11 +79150,7 @@ function renderContagensDoColab(w,quem,localLoja){
         :trilha)+"</div>"+
       '<div class="t-sub">Contado: '+contados.length+" produto(s) · "+
         (difs.length?("<b>"+difs.length+"</b> com diferença"):"tudo bateu")+"</div>"+
-      (difs.length?'<div class="t-sub">'+difs.map(function(it){
-        var d=difInv(it),dec=decisaoDe(inv,it.pid);
-        var nm={ajustar:"ajustar",pagar:"cobrar",editar:"editar"};
-        return esc(it.nome||"")+": "+(d<0?"faltou ":"sobrou ")+Math.abs(d)+
-          (dec?(" · "+(nm[dec.acao]||dec.acao)):"");}).join("<br>")+"</div>":"")+
+      conf+
       (valor>0?'<div class="note warn" style="margin:8px 0 0">A descontar no salário: <b>'+
         BRL(valor)+"</b></div>":"")+
       ((st==="confirmar"&&meu)
@@ -79009,6 +79162,8 @@ function renderContagensDoColab(w,quem,localLoja){
         ?'<div class="note crit" style="margin-top:8px">Você não concordou: '+esc(inv.confirmacao.motivo||"")+"</div>":"")+
       "</div>";
   }).join("");
+  Array.prototype.forEach.call(w.querySelectorAll("[data-ctv]"),function(b){
+    b.onclick=function(){abrirMovsConfContagem(b.getAttribute("data-ctv"),b.getAttribute("data-ctvloc"));};});
   Array.prototype.forEach.call(w.querySelectorAll("[data-ecct]"),function(b){
     b.onclick=async function(){
       var id=b.getAttribute("data-ecinv"),ok=(b.getAttribute("data-ecct")==="ok");
@@ -79030,6 +79185,45 @@ function renderContagensDoColab(w,quem,localLoja){
     };
   });
 }
+/* o "Ver" de cada linha: as últimas entradas e saídas daquele produto NO ESTOQUE DA CONTAGEM.
+   Só leitura, e só o estoque dele: o filtro é pelo local da própria contagem, e a janela
+   repete a mesma trava da tela (podeVerEstoque) para o caso de alguém chamar por fora. */
+var ctvProdConf={pid:"",local:""};
+function abrirMovsConfContagem(pid,local){
+  var m=$("ctvModal");if(!m)return;
+  if(!pid||!local){toast("Esta contagem não diz de qual estoque é.");return;}
+  var liberado=true;try{liberado=podeVerEstoque(local);}catch(eP){liberado=true;}
+  if(!liberado){toast("Você vê somente o seu estoque.");return;}
+  ctvProdConf={pid:pid,local:local};
+  var p=prodPorId(pid)||{};
+  $("ctv_titulo").textContent="Entradas e saídas · "+(p.nome||"produto");
+  $("ctv_sub").innerHTML="No "+esc(nomeLocal(local))+" · "+esc(p.cod||"sem código")+
+    " · as 30 últimas, só para ver. O saldo de hoje neste estoque é <b>"+saldoEm(pid,local)+"</b>.";
+  var lm=movEst.filter(function(x){
+    return x.loja===lojaAtual&&x.produtoId===pid&&(x.origem===local||x.destino===local);})
+    .sort(function(a,b){return String((b.data||"")+(b.em||"")).localeCompare(String((a.data||"")+(a.em||"")));})
+    .slice(0,30);
+  if(!lm.length){
+    $("ctv_corpo").innerHTML='<div class="empty"><div class="big">Sem movimentação</div>'+
+      "Este produto não entrou nem saiu deste estoque.</div>";
+  }else{
+    /* uma linha por movimento, sem tabela: assim o papel não rola de lado no celular */
+    $("ctv_corpo").innerHTML=lm.map(function(x){
+      var entrou=(x.destino===local);
+      var qd=+x.qtd||0;
+      var dt=/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(x.data||"")?dataBR(x.data):(x.data||"—");
+      return '<div data-ctvlinha="1" style="padding:8px 0;border-bottom:1px solid var(--line)">'+
+        '<div><b>'+esc(dt)+"</b> · "+
+          (entrou?'<span class="pill p-ok">entrou de '+esc(nomeLocal(x.origem))+"</span>"
+                 :'<span class="pill p-warn">saiu para '+esc(nomeLocal(x.destino))+"</span>")+
+          ' · <b>'+(entrou?"+":"-")+qd+"</b></div>"+
+        '<div class="t-sub">'+esc(x.doc||"sem documento")+
+          (x.obs?(" · "+esc(x.obs)):"")+"</div></div>";
+    }).join("");
+  }
+  m.hidden=false;
+}
+function fecharMovsConfContagem(){var m=$("ctvModal");if(m)m.hidden=true;ctvProdConf={pid:"",local:""};}
 /* ---------- a janela das diferenças: decisão, administradores e confirmação ---------- */
 var ctDecId="";
 function abrirDecisoesContagem(inv){
@@ -85921,6 +86115,8 @@ function ligar(){
   if(bCtqF)bCtqF.onclick=function(){$("ctQtdModal").hidden=true;};
   var bCtdF=$("ctd_fechar");
   if(bCtdF)bCtdF.onclick=function(){fecharDecisoesContagem();};
+  var bCtvF=$("ctv_fechar");
+  if(bCtvF)bCtvF.onclick=function(){fecharMovsConfContagem();};
   $("ins_pdf").onclick=function(){if(instAberta)abrirDocVenda(instAberta);};
   $("docv_imprimir").onclick=function(){window.print();};
   /* baixar o arquivo sem passar pela janela de impressão (pedido dele, 19/10). O PDF é o MESMO
