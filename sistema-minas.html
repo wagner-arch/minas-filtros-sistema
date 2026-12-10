@@ -2155,6 +2155,7 @@ body.trava-ponto .app{grid-template-columns:minmax(0,1fr)!important}
 @media (max-width:700px){.cf-pc{display:none}.cf-cel{display:block}.cf-tot>div{flex:1 1 calc(50% - 8px)}}
 .cf-cod{font-family:ui-monospace,Menlo,Consolas,monospace;white-space:normal;word-break:break-all}
 .cf-bloco{margin:12px 0 0}
+tr.cf-nb>td{background:color-mix(in srgb,var(--crit) 8%,transparent)}
 .cf-tot{display:flex;flex-wrap:wrap;gap:8px;margin:8px 0 0}
 .cf-tot>div{border:1px solid var(--line);border-radius:8px;padding:6px 10px;min-width:0;flex:1 1 150px}
 .cf-tot .l{font-size:11.5px;color:var(--ink-3);text-transform:uppercase;letter-spacing:.3px}
@@ -3604,11 +3605,23 @@ img{max-width:100%}
 
           <div class="card vstep" data-s="5">
             <h2>Quem vendeu</h2>
-            <p class="help" style="margin:-6px 0 14px">É por aqui que a comissão é repartida: prospector 20%, vendedor 60%, instalador 20%.</p>
+            <!-- v672: os rótulos e esta ajuda são reescritos pela divisão quando o pedido nasce de
+                 uma OS (prospector 80 · instalador 20, prospector 100, ou manutenção 80 ·
+                 prospector 20). Na venda normal continuam como sempre foram. -->
+            <p class="help" id="v_divAjuda" style="margin:-6px 0 14px">É por aqui que a comissão é repartida: prospector 20%, vendedor 60%, instalador 20%.</p>
             <div class="grid g3">
-              <div class="fld"><label for="v_prosp">Prospector · 20%</label><select id="v_prosp"></select></div>
-              <div class="fld"><label for="v_vend">Vendedor · 60%</label><select id="v_vend"></select></div>
-              <div class="fld"><label for="v_inst">Instalador · 20%</label><select id="v_inst"></select></div>
+              <div class="fld"><label for="v_prosp" id="lb_prosp">Prospector · 20%</label><select id="v_prosp"></select></div>
+              <div class="fld"><label for="v_vend" id="lb_vend">Vendedor · 60%</label><select id="v_vend"></select></div>
+              <div class="fld"><label for="v_inst" id="lb_inst">Instalador · 20%</label><select id="v_inst"></select></div>
+            </div>
+            <!-- v672 (regra dele, 10/12): QUEM FEZ A MANUTENÇÃO. Só aparece no pedido que nasce de
+                 uma OS. Quem fez a manutenção nem sempre é quem instala, entrega ou devolve o
+                 aparelho: as peças do conserto saem do estoque DELE, e na OS externa é ele que
+                 fica com os 80% da comissão. "Bancada / almoxarifado" = o conserto foi feito na
+                 loja, e aí as peças saem do almoxarifado. -->
+            <div class="fld" id="v_manutWrap" hidden>
+              <label for="v_manut">Quem fez a manutenção</label><select id="v_manut"></select>
+              <p class="help" id="v_manutNota"></p>
             </div>
             <p class="help" id="v_prospAjuda"></p>
             <div class="fld" id="v_prospMotivoWrap" hidden><label for="v_prospMotivo">Motivo da troca do prospector <span class="req">*</span></label><input id="v_prospMotivo" placeholder="Fica registrado no histórico do pedido"></div>
@@ -3697,11 +3710,16 @@ img{max-width:100%}
             </div>
             <!-- em que tabela cada produto caiu, refeito a cada mudança de valor (regra dele, 20/09) -->
             <div id="c_faixas"></div>
+            <!-- v672: os rótulos e os % agora vêm da divisaoDaVenda: na venda normal continuam
+                 prospector 20 · vendedor 60 · instalador 20, e no pedido de OS gravado desta
+                 versão em diante são os da regra da OS, com o motivo embaixo. Os três lugares e
+                 os ids de sempre ficam: o que não é usado some. -->
             <div class="split">
-              <div><div class="lbl">Prospector 20%</div><div class="val" id="r_p">—</div><div class="pts" id="pt_p">—</div></div>
-              <div><div class="lbl">Vendedor 60%</div><div class="val" id="r_v">—</div><div class="pts" id="pt_v">—</div></div>
-              <div><div class="lbl">Instalador 20%</div><div class="val" id="r_i">—</div><div class="pts" id="pt_i">—</div></div>
+              <div id="rb_p"><div class="lbl" id="rl_p">Prospector 20%</div><div class="val" id="r_p">—</div><div class="pts" id="pt_p">—</div></div>
+              <div id="rb_v"><div class="lbl" id="rl_v">Vendedor 60%</div><div class="val" id="r_v">—</div><div class="pts" id="pt_v">—</div></div>
+              <div id="rb_i"><div class="lbl" id="rl_i">Instalador 20%</div><div class="val" id="r_i">—</div><div class="pts" id="pt_i">—</div></div>
             </div>
+            <p class="help" id="r_motivo" hidden></p>
             <div id="v_alerta"></div>
             <div class="actions">
               <button class="btn" type="button" id="v_salvar">Finalizar pedido</button>
@@ -21782,6 +21800,20 @@ function ajustarInstalador(){
   var osV=osDaVendaTela();
   if(osV&&!(temInst&&valorIresp())){
     var exV=executorDaOS(osV)||vend;
+    /* v672 (regra dele, 10/12): no pedido de OS gravado desta versão em diante, quem executou o
+       serviço tem campo próprio ("Quem fez a manutenção") e NÃO é mais o instalador. Este campo
+       passa a ser de quem LEVA o aparelho, escolhido à mão, e fica com os 20% só na OS interna. */
+    if(divisaoOSnaTela()){
+      /* o executor continua sendo o primeiro palpite; só para de ser quando a pessoa escolhe
+         outro nome no campo (`__tocadoOS`), senão o campo voltaria sozinho a cada conta */
+      garantirOpcaoSel(si,exV);
+      if(!si.__tocadoOS)si.value=exV;
+      si.disabled=false;
+      if(aj)aj.textContent=osExternaDoPedido({osLocal:(osV.local||"")})
+        ? "OS "+osV.numero+" externa: quem fez a manutenção fica com os 80% e o prospector com os 20%. Este campo não entra na comissão desta OS."
+        : "OS "+osV.numero+" interna: quem leva ou instala o aparelho fica com os 20%; com o cliente buscando na loja, o prospector fica com 100%.";
+      return;
+    }
     garantirOpcaoSel(si,exV);si.value=exV;si.disabled=true;
     if(aj)aj.textContent="OS "+osV.numero+": "+(exV||"—")+" executou o serviço, é o instalador e fica com os 20%.";
     return;
@@ -22826,11 +22858,8 @@ function calcular(){
      item, com o depreciado unitário que foi comparado com a tabela. Refeito a cada mudança. */
   $("c_faixas").innerHTML=htmlFaixasComissao(linhasFaixa,total,dep);
   /* instalação futura por prestador: os 20% de instalador não vão para ninguém (30/10) */
-  var semInst=!!($("v_idata")&&$("v_idata").value&&ehValorPrest(valorIresp()));
-  $("r_p").textContent=BRL(base*.2);$("r_v").textContent=BRL(base*.6);$("r_i").textContent=semInst?"não vai para ninguém":BRL(base*.2);
-  $("pt_p").textContent=(pontos*.2).toFixed(1).replace(".",",")+" pts";
-  $("pt_v").textContent=(pontos*.6).toFixed(1).replace(".",",")+" pts";
-  $("pt_i").textContent=semInst?"prestador recebe à parte":(pontos*.2).toFixed(1).replace(".",",")+" pts";
+  /* v672: a Comissão ao vivo mostra a divisão da `divisaoDaVenda` e, no pedido de OS, o motivo */
+  pintarDivisaoAoVivo(base,pontos);
   try{atualizarEtapas();}catch(e){}
   $("v_alerta").innerHTML=abaixo?'<div class="note crit"><b>Abaixo da tabela.</b> Ao finalizar, você escreve o motivo e a autorização é pedida ao Administrador. Até ele autorizar, o item entra com faturamento zerado; ao autorizar, ele escolhe a tabela que vale para a comissão (100%, 70%, campanha ou sem comissão).</div>':"";
 
@@ -24300,6 +24329,18 @@ async function salvarPedidoAgora(){
   ped.freteLoja=freteLojaVenda();
   ped.freteForaMeta=true;
   ped.creditoForaBase=true;   /* v582: o crédito do plano sai da base de comissão e da meta */
+  /* ===== v672 (regra dele, 10/12): QUEM FEZ A MANUTENÇÃO E A DIVISÃO DO PEDIDO DE OS =====
+     A marca `divisaoOS` NASCE AQUI, na primeira gravação, e só no pedido que nasce de uma OS. É
+     ela que manda na divisão da comissão e na origem das peças; pedido antigo nunca a ganha, nem
+     ao ser editado, aprovado, reaberto ou cancelado. `levouPor` é quem instala ou entrega, que na
+     OS interna fica com os 20% — não se confunde mais com quem consertou. */
+  if(divisaoOSnaTela()){
+    ped.divisaoOS=true;
+    ped.manutPor=manutPorTela();
+    ped.manutBancada=manutBancadaTela();
+    ped.manutPrestador=manutPrestadorTela();
+    ped.levouPor=quemLevaForm();
+  }
   /* v584: o desconto por indicação, as indicações que ele consome e quem o desmarcou */
   ped.indicForaBase=true;
   ped.indicacao=indVenda.ids.length?{pct:indVenda.pct,qtd:indVenda.qtd,valor:indVenda.valor,
@@ -25940,7 +25981,148 @@ function retiradasPendentesSaindo(pid,loja){
   return requisicoes.filter(function(r){return r.tipo==="retirada"&&r.status==="pendente"&&(r.lojaOrigem||r.loja)===loja;})
     .reduce(function(a,r){return a+r.itens.filter(function(i){return i.pid===pid;}).reduce(function(b,i){return b+(+i.qtd||0);},0);},0);
 }
+/* ===== v672 (regra dele, 10/12): QUEM FEZ A MANUTENÇÃO MANDA NA ORIGEM DAS PEÇAS =====
+   No pedido de OS, quem fez a manutenção nem sempre é quem instala, entrega ou devolve o aparelho.
+   As peças do conserto saem do estoque de QUEM FEZ A MANUTENÇÃO: o técnico da bancada trabalha com
+   o almoxarifado, e quem só instala ou entrega não tem nada baixado da caixinha dele.
+   "Bancada / almoxarifado", ou pessoa sem caixinha, = almoxarifado (`LOC_EMPRESA`).
+   A escolha de origem item por item continua existindo, para as exceções. */
+var MANUT_BANCADA="__bancada__";
+function pedidoEhDeOS(){return !!osDaVendaTela();}
+function manutSelTela(){var s=$("v_manut");return s?String(s.value||""):"";}
+function manutBancadaTela(){var v=manutSelTela();return !v||v===MANUT_BANCADA;}
+/* o NOME de quem fez a manutencao (sem enfeite): ele vale para o estoque e para a tela */
+function manutPorTela(){return manutBancadaTela()?"":manutSelTela();}
+/* prestador tem estoque como colaborador (05/10), mas NAO recebe comissao: a marca separa as
+   duas coisas — a peca sai da caixinha dele e os 80% nao vao para ninguem */
+function manutPrestadorTela(){
+  var v=manutSelTela();
+  if(!v||manutBancadaTela())return false;
+  try{return prestAtivos().some(function(x){return x.nome===v;});}catch(e){return false;}
+}
+/* quem LEVA o aparelho (instala ou entrega): fica só para isso — não define a origem das peças */
+function quemLevaForm(){
+  var resp=valorIresp(),temData=!!($("v_idata")&&$("v_idata").value);
+  if(temData&&ehValorPrest(resp))return rotuloPrestador(resp);
+  if(temData&&resp)return resp;
+  if(temInstalacaoVenda()==="agora")return ($("v_inst")&&$("v_inst").value)||"";
+  return "";
+}
+function localDaManutencao(){
+  if(manutBancadaTela())return LOC_EMPRESA;
+  var nm=manutSelTela();
+  if(!nm)return LOC_EMPRESA;
+  try{if(colabsComEstoque().indexOf(nm)<0)return LOC_EMPRESA;}catch(e){}
+  return locColab(nm);
+}
+/* a marca da divisão nova NASCE UMA VEZ, no pedido de OS gravado pela primeira vez desta versão
+   em diante. Pedido de OS antigo, editado ou revisado, NUNCA ganha a marca (cuidado da aba de
+   Vendas): ele continua com a divisão de 30/10. */
+function divisaoOSnaTela(){
+  if(!pedidoEhDeOS())return false;
+  if(pedEditando)return !!pedEditando.divisaoOS;
+  return true;
+}
+function pedidoDaTelaParaDivisao(){
+  var osV=osDaVendaTela();
+  return {osId:(osV&&osV.id)||(pedEditando&&pedEditando.osId)||"",
+    osLocal:(osV&&(osV.local||""))||(pedEditando&&pedEditando.osLocal)||"",
+    divisaoOS:divisaoOSnaTela(),
+    prospector:(($("v_prosp")||{}).value)||"",
+    vendedor:(($("v_vend")||{}).value)||"",
+    instalador:instaladorDaVenda(),
+    levouPor:quemLevaForm(),
+    manutPor:manutPorTela(),manutBancada:manutBancadaTela(),manutPrestador:manutPrestadorTela(),
+    instalacao:(($("v_idata")||{}).value)||"",
+    instalacaoAgora:(temInstalacaoVenda()==="agora"&&!(($("v_idata")||{}).value))};
+}
+function divisaoDaVendaTela(){return divisaoDaVenda(pedidoDaTelaParaDivisao());}
+/* o que o campo mostra ao abrir o pedido da OS: na OS EXTERNA, quem executou o serviço na casa do
+   cliente; na OS INTERNA, a bancada — o conserto foi feito na loja, e as peças saem do
+   almoxarifado, mesmo havendo instalador escolhido para levar o aparelho (regra dele, item A). */
+function manutPadraoDaOS(o){
+  if(!o||String(o.local||"")!=="externo")return MANUT_BANCADA;
+  return executorDaOS(o)||o.tecnicoCampo||MANUT_BANCADA;
+}
+function renderManutOS(){
+  var w=$("v_manutWrap");if(!w)return;
+  var de=pedidoEhDeOS()&&divisaoOSnaTela();
+  w.hidden=!de;
+  pintarPapeisDaVenda(de);
+  if(!de)return;
+  var nt=$("v_manutNota");if(!nt)return;
+  nt.textContent="As peças do conserto saem do estoque de quem fez a manutenção: "+
+    nomeLocal(localDaManutencao())+
+    ". Quem vai instalar ou entregar só leva o aparelho — nada é baixado da caixinha dele.";
+}
+/* v672: os rótulos do cartão "Quem vendeu" dizem a verdade também no pedido de OS — senão a tela
+   continuaria escrita 20/60/20 enquanto a comissão era repartida de outro jeito */
+function pintarPapeisDaVenda(deOS){
+  var aj=$("v_divAjuda");
+  var rot={Prospector:"lb_prosp",Vendedor:"lb_vend",Instalador:"lb_inst"};
+  var base={lb_prosp:"Prospector · 20%",lb_vend:"Vendedor · 60%",lb_inst:"Instalador · 20%"};
+  if(!deOS){
+    Object.keys(base).forEach(function(id){if($(id))$(id).textContent=base[id];});
+    if(aj)aj.textContent="É por aqui que a comissão é repartida: prospector 20%, vendedor 60%, instalador 20%.";
+    return;
+  }
+  var d=divisaoDaVendaTela(),pct={};
+  d.partes.forEach(function(x){if(rot[x.n])pct[rot[x.n]]=x.pct;});
+  Object.keys(base).forEach(function(id){
+    if(!$(id))return;
+    var nome=base[id].split(" · ")[0];
+    $(id).textContent=nome+(pct[id]?(" · "+pct[id]+"%"):" · não entra nesta OS");
+  });
+  if(aj)aj.textContent="Nesta OS a comissão é repartida assim: "+
+    d.partes.map(function(x){return x.n.toLowerCase()+" "+x.pct+"%";}).join(", ")+
+    " — "+d.motivo+". O técnico da bancada não entra.";
+}
+/* v672: trocou quem fez a manutenção, a peça passa a sair de outro estoque — então a série já
+   escolhida é conferida contra o estoque NOVO (a trava da v668). Não servindo mais, ela é limpa e
+   a tela avisa; nada é gravado e nenhuma série some do estoque. */
+function conferirSeriesPelaOrigem(){
+  var nomes=[];
+  (itens||[]).forEach(function(i){
+    if(!i||!i.serie)return;
+    var loc;try{loc=locItemCarrinho(i);}catch(e){return;}
+    var r;try{r=recusaSerieEscolhidaVenda(i.serie,i.pid,loc,(pedEditando&&pedEditando.id)||"","");}
+    catch(e){return;}
+    if(!r)return;
+    nomes.push((i.nome||"item")+" · série "+i.serie);
+    i.serie="";i.serieDepois=undefined;
+  });
+  if(nomes.length)toast("A série não está no estoque de quem fez a manutenção e foi apagada: "+
+    nomes.join("; ")+". Escolha a série pelo novo estoque.");
+  return nomes.length;
+}
+/* os três lugares da Comissão ao vivo, preenchidos pela divisão: na venda normal é prospector 20 ·
+   vendedor 60 · instalador 20, com os mesmos números de antes; no pedido de OS o que não é usado
+   some e embaixo aparece o motivo da divisão */
+function pintarDivisaoAoVivo(base,pontos){
+  try{renderManutOS();}catch(eM){}
+  var d=divisaoDaVendaTela();
+  var semInst=!!($("v_idata")&&$("v_idata").value&&ehValorPrest(valorIresp()));
+  [["rb_p","rl_p","r_p","pt_p"],["rb_v","rl_v","r_v","pt_v"],["rb_i","rl_i","r_i","pt_i"]]
+    .forEach(function(s,i){
+      var x=d.partes[i],box=$(s[0]);
+      if(box)box.hidden=!x;
+      if(!x)return;
+      var semP=x.prestador||(x.n==="Instalador"&&semInst);
+      if($(s[1]))$(s[1]).textContent=x.n+" "+x.pct+"%";
+      if($(s[2]))$(s[2]).textContent=semP?"não vai para ninguém":BRL(base*x.f);
+      if($(s[3]))$(s[3]).textContent=semP?"prestador recebe à parte":
+        (pontos*x.f).toFixed(1).replace(".",",")+" pts";
+    });
+  var mt=$("r_motivo");
+  if(mt){mt.hidden=!d.motivo;
+    mt.textContent=d.motivo?d.motivo+". O técnico da bancada não entra na comissão.":"";}
+}
+window.__divisaoTelaMF=function(){return divisaoDaVendaTela();};
+window.__manutTelaMF=function(){return {sel:manutSelTela(),por:manutPorTela(),
+  bancada:manutBancadaTela(),local:localDaManutencao(),levou:quemLevaForm()};};
 function localVendaForm(){
+  /* v672: pedido de OS — a peça sai do estoque de quem fez a manutenção */
+  if(pedidoEhDeOS()&&divisaoOSnaTela())return localDaManutencao();
   /* pedido de OS interna sem instalação futura: confere o estoque da empresa, não o do técnico */
   if(pedOrigemOS&&pedOrigemOS.local==="loja"&&!($("v_idata")&&$("v_idata").value))return LOC_EMPRESA;
   var temInst=!!($("v_idata")&&$("v_idata").value);
@@ -27034,7 +27216,17 @@ window.__revEstMF=function(k,v){if(k===null){revEstoque={};return;}revEstoque[k]
 window.__estPadraoMF=function(){return estoquePadraoVenda();};
 /* trocar vendedor, instalador ou a pergunta da instalação refaz o "Sai de" */
 document.addEventListener("change",function(e){var id=e.target&&e.target.id;
-  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"){try{opcoesEstoqueItem();notaEstoqueItem();}catch(x){}}
+  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"||id==="v_manut"){try{opcoesEstoqueItem();notaEstoqueItem();}catch(x){}}
+  /* v672: trocou QUEM FEZ A MANUTENCAO — a origem padrao das pecas muda, a nota se refaz, a
+     comissao ao vivo se refaz e a serie ja escolhida e conferida de novo contra o estoque novo */
+  /* v672: no pedido de OS o campo do instalador e de quem LEVA o aparelho e pode ser escolhido;
+     a marca diz que a pessoa escolheu, para o palpite do executor nao voltar por cima */
+  if(id==="v_inst"&&osDaVendaTela()&&$("v_inst"))$("v_inst").__tocadoOS=true;
+  if(id==="v_manut"){
+    try{renderManutOS();}catch(x){console.warn(x);}
+    try{conferirSeriesPelaOrigem();}catch(x){console.warn(x);}
+    try{calcular();}catch(x){}
+  }
   /* 05/11: trocou o instalador e algum produto sai da caixinha de outra pessoa → pergunta de onde sai */
   if(id==="v_inst"||id==="v_iresp"){try{conferirTrocaInstalador(false);}catch(x){console.warn(x);}}});
 /* a foto de antes da troca, para o "Cancelar a troca do instalador" */
@@ -27202,7 +27394,9 @@ function opcoesEstoqueItem__base(){
   if(wEst)wEst.hidden=false;
   {
   var donoMeu=localVendaForm(),nomeMeu=(donoMeu.indexOf("colab:")===0)?donoMeu.slice(6):nomeLocal(donoMeu);
-  add("meu",(nomeMeu===eu?"Meu estoque":"Estoque de quem vende")+(nomeMeu?" · "+nomeMeu:""));
+  /* v672: no pedido de OS o automatico e o estoque de QUEM FEZ A MANUTENCAO (bancada = almoxarifado) */
+  if(pedidoEhDeOS()&&divisaoOSnaTela())add("meu","Automatico · quem fez a manutencao · "+nomeLocal(localDaManutencao()));
+  else add("meu",(nomeMeu===eu?"Meu estoque":"Estoque de quem vende")+(nomeMeu?" · "+nomeMeu:""));
   }
   /* o estoque geral só quando o vendedor escolhe de propósito (30/10) — nunca sozinho */
   add(LOC_EMPRESA,"Estoque geral (almoxarifado)");
@@ -28298,11 +28492,10 @@ async function comissaoDoSaldoEnc(t,dataPag){
   var r=rateio(p,base,pts),feitos=[];
   var nomes=Object.keys(r);
   for(var i=0;i<nomes.length;i++){
-    var nm=nomes[i],papeis=[];
-    if(p.prospector===nm)papeis.push("Prospector");
-    if(p.vendedor===nm)papeis.push("Vendedor");
-    if((p.instalador||p.vendedor)===nm)papeis.push("Instalador");
-    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis.join(" + ")||"—",
+    var nm=nomes[i];
+    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
+    var papeis=papeisDaPessoaNaVenda(p,nm);
+    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis||"—",
       valor:centavos(r[nm].valor),pontos:Math.round(r[nm].pontos*10)/10,
       pedido:p.numero,pedidoId:p.id,encSaldo:true,
       motivo:"Saldo da encomenda · pedido "+p.numero+" pago em "+dataBR(String(dataPag||hojeISO()).slice(0,10)),
@@ -29202,11 +29395,10 @@ async function descontoComissaoDesistencia(p,motivo){
   var c=mesSeguinteComp(p.loja),r=rateio(p,base,pts),feitos=0;
   var nomes=Object.keys(r);
   for(var i=0;i<nomes.length;i++){
-    var nm=nomes[i],papeis=[];
-    if(p.prospector===nm)papeis.push("Prospector");
-    if(p.vendedor===nm)papeis.push("Vendedor");
-    if((p.instalador||p.vendedor)===nm)papeis.push("Instalador");
-    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis.join(" + ")||"—",
+    var nm=nomes[i];
+    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
+    var papeis=papeisDaPessoaNaVenda(p,nm);
+    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis||"—",
       valor:-centavos(r[nm].valor),pontos:-Math.round(r[nm].pontos*10)/10,
       pedido:p.numero,pedidoId:p.id,encDesistencia:true,
       motivo:"Desistência da encomenda · pedido "+p.numero+(motivo?" · "+motivo:""),
@@ -31100,6 +31292,14 @@ function textoLocaisBaixa(p){
   return ls.length?ls.map(nomeLocal).join(", "):nomeLocal(localDaVenda(p));
 }
 function localDaVenda(p){
+  /* v672: pedido de OS gravado com a marca — a peça sai do estoque de QUEM FEZ A MANUTENÇÃO
+     (bancada, ou pessoa sem caixinha, = almoxarifado). Pedido de OS antigo, sem a marca, continua
+     sendo lido exatamente como antes: nada do que já está gravado muda de lugar. */
+  if(pedidoComDivisaoOS(p)){
+    if(p.manutBancada||!p.manutPor)return LOC_EMPRESA;
+    try{if(colabsComEstoque().indexOf(p.manutPor)<0)return LOC_EMPRESA;}catch(eC){}
+    return locColab(p.manutPor);
+  }
   if(p&&p.osId&&p.osLocal==="loja"&&!p.instalacao)return LOC_EMPRESA;
   var n=responsavelVenda(p);return n?locColab(n):LOC_EMPRESA;
 }
@@ -40381,11 +40581,15 @@ function sincronizarEquipe(){
      ler os usuários do banco — e ficavam com os colaboradores de exemplo do código para
      sempre (relato do Wagner, 18/09: "aqui deve estar somente os usuários cadastrados").
      Agora eles se refazem toda vez que a equipe muda, guardando quem já estava escolhido. */
-  ["v_prosp","v_vend","v_inst","v_iresp","agendaPessoa"].forEach(function(id){
+  ["v_prosp","v_vend","v_inst","v_iresp","agendaPessoa","v_manut"].forEach(function(id){
     var s=$(id);if(!s)return;
     var antes=s.value;
     var vazio=(id==="v_inst"||id==="v_iresp"||id==="agendaPessoa");
     s.innerHTML=vazio?('<option value="">'+(id==="agendaPessoa"?"Equipe toda":"—")+"</option>"):"";
+    /* v672: "Quem fez a manutenção" começa pela bancada — o conserto feito na loja, com as
+       peças saindo do almoxarifado. É o padrão quando ninguém de campo fez o serviço. */
+    if(id==="v_manut"){var ob=document.createElement("option");
+      ob.value=MANUT_BANCADA;ob.textContent="Bancada / almoxarifado";s.appendChild(ob);}
     EQUIPE.forEach(function(n){var o=document.createElement("option");o.textContent=n;s.appendChild(o);});
     /* "Quem vai instalar" lista também os PRESTADORES cadastrados (regra dele, 05/10):
        a instalação futura pode ser de um colaborador ou de um prestador, no mesmo campo */
@@ -40401,7 +40605,8 @@ function sincronizarEquipe(){
       }catch(ePz){}
     }
     if(antes&&[].some.call(s.options,function(o3){return o3.value===antes;}))s.value=antes;
-    else if(!vazio)s.value=(EQUIPE.indexOf(usuarioAtual)>=0?usuarioAtual:(EQUIPE[0]||""));
+    /* v672: o "Quem fez a manutencao" fica na bancada quando nada foi escolhido — nunca em quem esta logado */
+    else if(!vazio&&id!=="v_manut")s.value=(EQUIPE.indexOf(usuarioAtual)>=0?usuarioAtual:(EQUIPE[0]||""));
   });
   try{$("cx_resp").innerHTML='<option value="">—</option>'+EQUIPE.map(function(n){return "<option>"+esc(n)+"</option>";}).join("");}catch(e){}
   /* estes são montados uma vez pela própria tela ("if(!options.length)"): esvaziar faz
@@ -41120,7 +41325,10 @@ function sincAtendNovo(){
 }
 /* ===== v517: VISÃO CLIENTE / VISÃO COMISSÃO na ficha do pedido (acompanha a tela nova do pedido, v529) ===== */
 var pdVisao="cliente";
-function podeVerComissaoPed(p){return ehGestor()||[p.prospector,p.vendedor,p.instalador,p.respInstalacao].indexOf(usuarioAtual)>=0;}
+/* v672: quem fez a manutenção e quem leva o aparelho também participam da venda de OS — eles veem
+   a visão comissão do pedido, como o prospector, o vendedor e o instalador já veem */
+function podeVerComissaoPed(p){return ehGestor()||
+  [p.prospector,p.vendedor,p.instalador,p.respInstalacao,p.manutPor,p.levouPor].indexOf(usuarioAtual)>=0;}
 function htmlVisaoPedido(p,r,verRemun){
   if(!vendaNova()||verRemun)return "";
   var pode=podeVerComissaoPed(p);
@@ -41139,11 +41347,17 @@ function htmlVisaoPedido(p,r,verRemun){
       (freteLojaDe(p)>0?'<div class="r"><span>− Frete por conta da loja</span><span>'+BRL(freteLojaDe(p))+"</span></div>":"")+
       '<div class="r sep big"><span>Base de comissão</span><span>'+BRL(b)+"</span></div></div>"+
     '<div class="tw" style="margin-top:10px"><table><thead><tr><th>Item</th><th>Tabela</th><th class="num">Base do item</th></tr></thead><tbody>'+linhas+"</tbody></table></div>"+
+    /* v672: a divisão e o MOTIVO dela saem da divisaoDaVenda — no pedido de OS gravado desta
+       versão em diante ela é outra, e a tela diz por quê */
     '<div class="split" style="margin-top:12px">'+
-      '<div><div class="lbl">Prospector 20%</div><div class="val">'+BRL(b*.2)+'</div><div class="pts">'+esc(p.prospector||"—")+"</div></div>"+
-      '<div><div class="lbl">Vendedor 60%</div><div class="val">'+BRL(b*.6)+'</div><div class="pts">'+esc(p.vendedor||"—")+"</div></div>"+
-      '<div><div class="lbl">Instalador 20%</div><div class="val">'+(semInst?"prestador":BRL(b*.2))+'</div><div class="pts">'+esc(p.instalador||p.vendedor||"—")+"</div></div>"+
-    "</div>";
+      divisaoDaVenda(p).partes.map(function(x){
+        var semP=x.prestador||(x.n==="Instalador"&&semInst);
+        return '<div><div class="lbl">'+esc(x.n)+" "+x.pct+'%</div><div class="val">'+
+          (semP?"prestador":BRL(b*x.f))+'</div><div class="pts">'+esc(x.quem||"—")+"</div></div>";
+      }).join("")+
+    "</div>"+
+    (motivoDaDivisao(p)?'<p class="help" id="pd_motivoDiv" style="margin-top:8px">'+esc(motivoDaDivisao(p))+
+      ". O técnico da bancada não entra na comissão.</p>":"");
 }
 /* ===== v517: CONTA A PAGAR DO FRETE POR CONTA DA LOJA =====
    Na aprovação nasce "Frete do pedido N" no Contas a Pagar, para o financeiro completar o
@@ -53218,11 +53432,78 @@ function produtoMaisCaro(p){
     .sort(function(a,b){return (+b.valor||0)-(+a.valor||0);})[0];
   return it?it.nome:"—";
 }
+/* ===== v672 (regra dele, 10/12): A DIVISÃO DA COMISSÃO SAI DE UM LUGAR SÓ =====
+   A divisão estava escrita à mão em onze lugares (comissão, Remuneração, folha, painel, metas,
+   ficha do pedido, orçamento, acerto de mês fechado, autorizações). Agora todos leem a
+   `divisaoDaVenda`, para não existir um quadro dizendo um valor e outro dizendo outro.
+
+   VENDA NORMAL (e todo pedido de OS gravado ANTES desta versão): prospector 20 · vendedor 60 ·
+   instalador 20 — exatamente a conta de 20/09, nos mesmos centavos. O fator de cada parte é o
+   mesmo número de antes (.2, .6), não uma divisão nova, para não mudar um centavo por
+   arredondamento.
+
+   PEDIDO DE OS gravado DESTA VERSÃO EM DIANTE (marca `divisaoOS`, item C da regra dele):
+   - OS interna (`osLocal` "loja"; a externa que foi TRAZIDA para a loja já virou "loja" na v659)
+     com instalação ou entrega: prospector 80 · quem leva/instala 20
+   - OS interna com o cliente buscando na loja: prospector 100
+   - OS externa, resolvida na casa do cliente: quem fez a manutenção 80 · prospector 20
+   - OS externa sem ninguém informado na manutenção (Bancada / almoxarifado): prospector 100
+   O técnico da bancada NÃO entra: ele já é pago para isso. Mesma pessoa em dois papéis soma as
+   partes, porque a conta é por NOME, como sempre foi. Prestador (na instalação ou na manutenção)
+   não recebe comissão: a parte dele não vai para ninguém e o prestador recebe pela tabela dele
+   (regra de 30/10) — aqui isso acontece sozinho, porque o nome gravado é o texto
+   "prestador: nome", que nunca é o nome de um colaborador. */
+var FATOR_DIV={20:.2,60:.6,80:.8,100:1};
+function ehNomeDePrestador(n){return String(n||"").indexOf("prestador: ")===0;}
+function papelDaDivisao(n,pct,quem){
+  return {n:n,pct:pct,f:FATOR_DIV[pct],quem:quem,prestador:ehNomeDePrestador(quem)};
+}
+/* o pedido de OS que segue a divisão nova: só com a marca, nascida na 1ª gravação */
+function pedidoComDivisaoOS(p){return !!(p&&p.osId&&p.divisaoOS);}
+function osExternaDoPedido(p){return String((p&&p.osLocal)||"")==="externo";}
+/* "Não — o cliente leva" é o cliente buscando na loja; as outras duas respostas da pergunta da
+   instalação (agendada ou na entrega) são instalação/entrega (decisão dele, 10/12) */
+function temEntregaOuInstPed(p){return !!(p&&(String(p.instalacao||"").trim()||p.instalacaoAgora));}
+function quemLevaPedido(p){return (p&&(p.levouPor||p.respInstalacao||p.instalador||p.vendedor))||"";}
+function quemFezManutPed(p){
+  if(!p||p.manutBancada||!p.manutPor)return "";
+  return p.manutPrestador?("prestador: "+p.manutPor):p.manutPor;
+}
+function divisaoDaVenda(p){
+  if(!pedidoComDivisaoOS(p))return {motivo:"",partes:[
+    papelDaDivisao("Prospector",20,p&&p.prospector),
+    papelDaDivisao("Vendedor",60,p&&p.vendedor),
+    papelDaDivisao("Instalador",20,p&&(p.instalador||p.vendedor))]};
+  if(osExternaDoPedido(p)){
+    var mt=quemFezManutPed(p);
+    if(!mt)return {motivo:"OS externa, sem ninguém informado na manutenção",
+      partes:[papelDaDivisao("Prospector",100,p.prospector)]};
+    return {motivo:"OS externa, resolvida na casa do cliente",
+      partes:[papelDaDivisao("Manutenção",80,mt),papelDaDivisao("Prospector",20,p.prospector)]};
+  }
+  if(temEntregaOuInstPed(p))return {motivo:"OS interna, com instalação ou entrega",
+    partes:[papelDaDivisao("Prospector",80,p.prospector),
+      papelDaDivisao("Instalador",20,quemLevaPedido(p))]};
+  return {motivo:"OS interna, cliente busca na loja",
+    partes:[papelDaDivisao("Prospector",100,p.prospector)]};
+}
+function motivoDaDivisao(p){return divisaoDaVenda(p).motivo;}
+/* a pessoa entra nesta venda? (o filtro do painel e das listas) */
+function entraNaVenda(p,quem){
+  return divisaoDaVenda(p).partes.some(function(x){return x.quem===quem;});
+}
+/* os papéis de uma pessoa numa venda, em texto ("Prospector + Instalador") — o rótulo do acerto */
+function papeisDaPessoaNaVenda(p,nome){
+  return divisaoDaVenda(p).partes.filter(function(x){return x.quem===nome;})
+    .map(function(x){return x.n;}).join(" + ");
+}
+window.__divisaoVendaMF=function(p){return divisaoDaVenda(p);};
 function posicoesNaVenda(p,quem,comissao){
   var dep=comissao?valorComissaoPedido(p):valorDepreciadoPedido(p),out=[];
-  if(p.prospector===quem)out.push({n:"Prospector",pct:20,v:dep*.2});
-  if(p.vendedor===quem)out.push({n:"Vendedor",pct:60,v:dep*.6});
-  if((p.instalador||p.vendedor)===quem)out.push({n:"Instalador",pct:20,v:dep*.2});
+  divisaoDaVenda(p).partes.forEach(function(x){
+    if(x.quem!==quem)return;
+    out.push({n:x.n,pct:x.pct,v:dep*x.f});
+  });
   return out;
 }
 function extratoRemuneracao(quem,c){
@@ -53267,6 +53548,14 @@ function textoRegrasRem(){
   return '<div class="note"><b>1. Base de cálculo.</b> Cada venda entra no mês da <b>aprovação financeira</b> com o valor <b>depreciado pela forma de pagamento</b> (cada parcela dividida pelo coeficiente da forma e do número de parcelas — o valor à vista equivalente). '+
       "Esse valor é repartido pela <b>posição do colaborador na venda</b>: prospector 20%, vendedor 60% e instalador 20%. "+
       "Sem instalação futura ou sem instalador informado, o vendedor é o instalador e fica também com os 20%.</div>"+
+    /* v672 (regra dele, 10/12): a divisão do pedido de OS */
+    '<div class="note"><b>1.1. Pedido de Ordem de Serviço.</b> No pedido de OS gravado a partir desta versão a divisão é outra, pelo tipo da OS: '+
+      "<b>OS interna</b> (o aparelho foi consertado na loja) com instalação ou entrega — prospector 80% e quem instala ou entrega 20%; "+
+      "<b>OS interna com o cliente buscando na loja</b> — prospector 100%; "+
+      "<b>OS externa</b> (resolvida na casa do cliente) — quem fez a manutenção 80% e prospector 20%. "+
+      "A OS que começou externa e teve o aparelho trazido para a loja vale como interna. "+
+      "O técnico da bancada não entra na comissão, porque já é pago para isso. "+
+      "Pedido de OS gravado antes desta versão continua com a divisão antiga, e nada é recalculado.</div>"+
     '<div class="note"><b>2. Comissão.</b> Soma-se o valor depreciado de todas as posições do colaborador no mês (com os ajustes de meses já fechados). A faixa desse total define a porcentagem, aplicada sobre o total inteiro: '+
       fx+". Abaixo da primeira faixa não há comissão. As faixas ficam em Configurações › Metas e Comissões.</div>"+
     '<div class="note"><b>3. Vale alimentação.</b> '+BRL(B.va)+" por mês, fixo.</div>"+
@@ -55831,7 +56120,7 @@ function dadosDash(quem){
   var aprov=pedidos.filter(function(p){
     var da=dataContaVenda(p);
     return p.loja===lojaAtual&&vendaContaNoMes(p)&&!!da&&noPeriodo(da,j)&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   /* CONVERSÃO DE VENDA (v462/v464, não mudou): só a venda em que a pessoa é a VENDEDORA e só os
      contatos em que ela conseguiu falar com o cliente; por cliente, em até DIAS_CONVERSAO dias */
   var vdsVend=vds;
@@ -55892,7 +56181,7 @@ function dadosDash(quem){
      pessoa é a de cada parte, como já era; na equipe cada pedido conta uma vez. */
   var aprovPer=pedidos.filter(function(p){
     return p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&vendaContaNoMes(p)&&!!dataContaVenda(p)&&noPeriodo(p.data,j)&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   var assinPer=vendasPendentes(quem).filter(function(p){
     return !!(p.assinaturaImg||p.assinadoPeloLink)&&p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&noPeriodo(p.data,j);});
   var prevIds={};aprovPer.forEach(function(p){prevIds[p.id]=1;});
@@ -55910,14 +56199,15 @@ function dadosDash(quem){
   var semDono=0,foraLista=0;
   if(!quem)aprov.forEach(function(p){
     var dep=valorDepreciadoPedido(p);
-    [[p.prospector,.2],[p.vendedor,.6],[p.instalador||p.vendedor,.2]].forEach(function(x){
-      if(!x[0])semDono+=dep*x[1];else if(EQUIPE.indexOf(x[0])<0)foraLista+=dep*x[1];});});
+    /* v672: as partes saem da divisaoDaVenda, a mesma da comissao */
+    divisaoDaVenda(p).partes.forEach(function(x){
+      if(!x.quem)semDono+=dep*x.f;else if(EQUIPE.indexOf(x.quem)<0)foraLista+=dep*x.f;});});
   /* v553 (15/11, regra dele): FATURADO do Dashboard = vendas feitas no período, pela DATA DA VENDA,
      aprovadas ou não pelo financeiro, sem canceladas, sem teste e SEM pendência aberta; as com
      pendência ficam na coluna "Com pendência". Só o Dashboard: comissão, folha e metas não mudam. */
   var doPeriodo=pedidos.filter(function(p){
     return !ehTeste(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&p.status!=="Cancelada"&&!p.cancelada&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   var fatPed=doPeriodo.filter(function(p){return !pendenciaAberta(p);});
   var pendPed=doPeriodo.filter(pendenciaAberta);
   /* v633 (01/12, pedido dele): as CANCELADAS do período, que o doPeriodo deixa de fora de
@@ -55926,13 +56216,14 @@ function dadosDash(quem){
      não faz sentido depreciar nem repartir entre as pessoas. */
   var cancPed=pedidos.filter(function(p){
     return !ehTeste(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&ehCanceladaPed(p)&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   var cancVal=Math.round(cancPed.reduce(function(a,p){return a+(+p.total||0);},0)*100)/100;
   var semDonoF=0,foraListaF=0;
   if(!quem)fatPed.forEach(function(p){
     var dep=valorComissaoPedido(p);
-    [[p.prospector,.2],[p.vendedor,.6],[p.instalador||p.vendedor,.2]].forEach(function(x){
-      if(!x[0])semDonoF+=dep*x[1];else if(EQUIPE.indexOf(x[0])<0)foraListaF+=dep*x[1];});});
+    /* v672: as partes saem da divisaoDaVenda, a mesma da comissão */
+    divisaoDaVenda(p).partes.forEach(function(x){
+      if(!x.quem)semDonoF+=dep*x.f;else if(EQUIPE.indexOf(x.quem)<0)foraListaF+=dep*x.f;});});
   var prodVds=qtdProdutosDash(vds),prodPrev=qtdProdutosDash(prevPed);
   return {j:j,ats:ats,atsMan:atsMan,atsAuto:atsAuto,atsZapMan:atsZapMan,criadas:criadas,feitas:feitas,vds:vds,inst:inst,aprov:aprov,vdsVend:vdsVend,conversas:conversas,
     prevPed:prevPed,prevAprov:aprovPer.length,prevAssin:assinPer.length,prevDep:depDe(prevPed),prevMeta:parteDe(prevPed),
@@ -58277,6 +58568,9 @@ function abrirPedidoParaEditar(p){
     $("v_prosp").__manual=false;if($("v_prospMotivo"))$("v_prospMotivo").value="";
     if(p.vendedor)$("v_vend").value=p.vendedor;
     if(p.instalador)$("v_inst").value=p.instalador;
+    /* v672: pedido de OS com a marca — quem fez a manutencao volta como estava gravado */
+    try{if($("v_manut")){var mv=p.divisaoOS?(p.manutBancada||!p.manutPor?MANUT_BANCADA:p.manutPor):MANUT_BANCADA;
+      garantirOpcaoSel($("v_manut"),mv);$("v_manut").value=mv;}}catch(eMv){}
     $("v_obs").value=p.obs||"";
     /* v553: pendência aberta continua Sim (só o Financeiro resolve); o texto pode ser corrigido */
     if($("v_pend")){$("v_pend").value=pendenciaAberta(p)?"sim":"nao";$("v_pendTexto").value=pendenciaAberta(p)?(p.pendencia||""):"";
@@ -58497,6 +58791,11 @@ function abrirPedidoDaOS(o,modo,ativ,opc){
      fechou a venda, técnico ou vendedor; instalador = quem fez o serviço */
   var quemExec=executorDaOS(o)||usuarioAtual;
   try{escolherClienteVenda(c);garantirOpcaoSel($("v_vend"),quemExec);$("v_vend").value=quemExec;aplicarProspectorVenda();}catch(e){}
+  /* v672: "Quem fez a manutenção" — na OS externa vem quem executou; na interna, a bancada */
+  try{if($("v_inst"))$("v_inst").__tocadoOS=false;}catch(eTo){}
+  try{var mpOS=manutPadraoDaOS(o);
+    if($("v_manut")){garantirOpcaoSel($("v_manut"),mpOS);$("v_manut").value=mpOS;}
+    renderManutOS();}catch(eMn){console.warn("quem fez a manutenção",eMn);}
   /* instalação futura, se houver, sugere o técnico da OS como responsável */
   try{if(o.tecnico&&[].slice.call($("v_iresp").options).some(function(x){return (x.value||x.textContent)===o.tecnico;}))$("v_iresp").value=o.tecnico;}catch(e){}
   /* a peça que o técnico marcou como "não usei" na execução NÃO vai para o pedido (09/10) */
@@ -59804,10 +60103,12 @@ function pctFaixa(v){
 function rateio(p,base,pontos){
   var m={};
   function soma(n,v,pt){if(!n)return;if(!m[n])m[n]={valor:0,pontos:0};m[n].valor+=v;m[n].pontos+=pt;}
-  soma(p.prospector,base*.2,pontos*.2);
-  soma(p.vendedor,base*.6,pontos*.6);
-  /* instalação por prestador: os 20% não vão para ninguém (30/10) */
-  if(!ehInstPrestador(p))soma(p.instalador||p.vendedor,base*.2,pontos*.2);
+  /* v672: a divisão vem da `divisaoDaVenda` — a mesma que a comissão, a folha e o painel leem.
+     Instalação (ou manutenção) por prestador: a parte dele não vai para ninguém (30/10). */
+  divisaoDaVenda(p).partes.forEach(function(x){
+    if(x.prestador)return;
+    soma(x.quem,base*x.f,pontos*x.f);
+  });
   return m;
 }
 async function gravarFechamento(f){if(db){try{await col("fechamentos").doc(f.id).set(f);}catch(e){console.warn(e);}}}
@@ -59826,11 +60127,9 @@ async function gerarAjustes(p,antes,depois,motivo){
     var v=((rd[n]&&rd[n].valor)||0)-((ra[n]&&ra[n].valor)||0);
     var pt=((rd[n]&&rd[n].pontos)||0)-((ra[n]&&ra[n].pontos)||0);
     if(Math.abs(v)<0.005&&Math.abs(pt)<0.05)continue;
-    var papeis=[];
-    if(p.prospector===n)papeis.push("Prospector");
-    if(p.vendedor===n)papeis.push("Vendedor");
-    if((p.instalador||p.vendedor)===n)papeis.push("Instalador");
-    var a={id:uid(),loja:p.loja,comp:cDestino,colaborador:n,papel:papeis.join(" + ")||"—",
+    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
+    var papeis=papeisDaPessoaNaVenda(p,n);
+    var a={id:uid(),loja:p.loja,comp:cDestino,colaborador:n,papel:papeis||"—",
       valor:Math.round(v*100)/100,pontos:Math.round(pt*10)/10,
       pedido:p.numero,pedidoId:p.id,origemComp:cOrigem,motivo:motivo||"",
       quando:iso(new Date()),por:usuarioAtual};
@@ -68881,19 +69180,19 @@ function renderPedDet(){
      continuam gravados no pedido, na folha e nos relatórios. */
   var verRemun=edInline;
   if($("pd_secTrio"))$("pd_secTrio").hidden=!verRemun;
-  var papeis=[{p:"Prospector",q:p.prospector,f:.2},{p:"Vendedor",q:p.vendedor,f:.6},
-    {p:"Instalador",q:p.instalador||p.vendedor,f:.2}];
+  /* v672: os papeis e os % saem da divisaoDaVenda (no pedido de OS novo a divisao e outra) */
+  var papeis=divisaoDaVenda(p).partes.map(function(x){return {p:x.n,q:x.quem,f:x.f,pct:x.pct,prest:x.prestador};});
   var tb=$("pd_trio");tb.innerHTML="";
   papeis.forEach(function(x){
     var antes=p.base*x.f,depois=r.base*x.f,mudou=Math.abs(antes-depois)>=0.005;
     var at=x.q?colabAtivo(x.q):false;
-    if(x.p==="Instalador"&&ehInstPrestador(p)){
+    if(x.prest){
       tb.innerHTML+="<tr><td>"+x.p+"</td><td>"+esc(x.q)+'</td><td class="num">—</td><td class="num">não vai para ninguém</td>'+
         '<td><span class="pill p-mut">prestador</span></td></tr>';
       return;
     }
     tb.innerHTML+="<tr><td>"+x.p+"</td><td>"+esc(x.q||"—")+"</td>"+
-      '<td class="num">'+(x.f*100)+"%</td>"+
+      '<td class="num">'+x.pct+"%</td>"+
       '<td class="num">'+BRL(antes)+(mudou?' <span class="pill p-warn">→ '+BRL(depois)+"</span>":"")+"</td>"+
       "<td>"+(x.q?(at?'<span class="pill p-ok">ativo</span>':'<span class="pill p-mut">inativo</span>'):'<span class="pill p-mut">—</span>')+"</td></tr>";
   });
@@ -69715,7 +70014,9 @@ function htmlVendaCompletaDesc(p){
   return '<div class="sect"><p class="sect-t">Venda completa · pedido '+esc(p.numero)+" · "+esc(dataCurta(p.data))+(p.hora?" "+esc(p.hora):"")+"</p>"+
     '<div class="note"><b>Cliente:</b> '+esc(p.cliente||"—")+(c.doc?" · "+esc(c.doc):"")+(c.tel?" · "+esc(c.tel):"")+
       (c.cidade?" · "+esc(c.cidade)+(c.uf?"/"+esc(c.uf):""):"")+
-      "<br><b>Prospector:</b> "+esc(p.prospector||"—")+" · <b>Vendedor:</b> "+esc(p.vendedor||"—")+" · <b>Instalador:</b> "+esc(p.instalador||p.vendedor||"—")+"</div>"+
+      /* v672: os papeis saem da divisaoDaVenda — no pedido de OS novo a divisao e outra */
+      "<br>"+divisaoDaVenda(p).partes.map(function(x){
+        return "<b>"+esc(x.n)+" ("+x.pct+"%):</b> "+esc(x.quem||"—");}).join(" · ")+"</div>"+
     '<div class="tw"><table><thead><tr><th>Produto</th><th class="num">Qtd</th><th class="num">Unitário</th><th class="num">Total</th></tr></thead><tbody>'+
     (p.itens||[]).map(function(i){
       return "<tr><td>"+esc(i.nome)+'<div class="t-sub">'+esc(i.cod||"")+(i.serie?" · série "+esc(i.serie):"")+(i.garantia?" · garantia "+esc(i.garantia):"")+"</div></td>"+
@@ -69790,7 +70091,10 @@ function previaAutDesconto(){
   $("da_alerta").innerHTML="";
   $("da_previa").innerHTML='<div class="note ok"><b>'+esc(nomeTabelaDesc(descAutFator))+":</b> a venda conta "+BRL(conta)+
     " na comissão, nas metas e na folha ("+BRL(r.depAbaixo)+" abaixo da tabela × "+Math.round(descAutFator*100)+"%"+
-    (r.dep-r.depAbaixo>0.004?" + "+BRL(r.dep-r.depAbaixo)+" dos demais itens":"")+"). Vendedor (60%): "+BRL(conta*.6)+".</div>";
+    (r.dep-r.depAbaixo>0.004?" + "+BRL(r.dep-r.depAbaixo)+" dos demais itens":"")+"). "+
+    /* v672: a divisao vem da divisaoDaVenda, e no pedido de OS novo nao ha vendedor com 60% */
+    divisaoDaVenda(p).partes.map(function(x){
+      return esc(x.n)+" ("+x.pct+"%): "+(x.prestador?"nao vai para ninguem":BRL(conta*x.f));}).join(" · ")+".</div>";
 }
 async function autorizarDesconto(p,fator){
   if(!pode("aprovarDesconto")){toast("Só quem aprova venda abaixo da tabela autoriza o desconto.");return false;}
@@ -75688,11 +75992,11 @@ function checarPendencias(){
     " · você entra como "+(meu?meu.papel:"—");
   $("au_motivo").innerHTML="<b>"+esc(r.por)+" pediu a reabertura em "+esc(dataBR(r.quando))+".</b><br>"+esc(r.motivo);
   var tb=$("au_impacto");tb.innerHTML="";
-  [{p:"Prospector",q:p.prospector,f:.2},{p:"Vendedor",q:p.vendedor,f:.6},
-   {p:"Instalador",q:p.instalador||p.vendedor,f:.2}].forEach(function(x){
+  /* v672: a divisao vem da divisaoDaVenda */
+  divisaoDaVenda(p).partes.map(function(x){return {p:x.n,q:x.quem,f:x.f,pct:x.pct,prest:x.prestador};}).forEach(function(x){
     var eu=(x.q===usuarioAtual);
     tb.innerHTML+="<tr><td>"+x.p+"</td><td>"+esc(x.q||"—")+(eu?' <span class="pill p-acc">você</span>':"")+"</td>"+
-      '<td class="num">'+((x.p==="Instalador"&&ehInstPrestador(p))?"não vai para ninguém":BRL(p.base*x.f))+"</td></tr>";
+      '<td class="num">'+(x.prest?"não vai para ninguém":BRL(p.base*x.f))+"</td></tr>";
   });
   $("au_estoque").textContent="Estoque envolvido: "+
     (p.itens||[]).reduce(function(a,i){return a+(i.qtd||1);},0)+" unidade(s) na responsabilidade de "+
@@ -79527,17 +79831,34 @@ function valorDifConf(it){
   if(un<=0)return {valor:0,txt:"sem preço cadastrado",obs:"",semPreco:true,sucata:false};
   return {valor:un*Math.abs(dif),txt:BRL(un*Math.abs(dif)),obs:"",semPreco:false,sucata:false};
 }
-/* as linhas da conferência, já filtradas pela busca e separadas em faltou/sobrou */
+/* 10/12 (ajuste da v670): a conferência do dono passou a ser a contagem INTEIRA.
+   Ele não decide nada — só confere e confirma —, então a tela traz TODOS os produtos
+   contados, inclusive os que bateram, numa tabela só, em ordem de código, com a decisão
+   que o almoxarifado e os administradores já registraram. Diferença, valor e os blocos
+   "Faltou"/"Sobrou" saíram daqui: quem decide e quem cobra tem a outra tela. */
+function itensContadosConf(inv){
+  var its=(inv&&inv.itens)||{};
+  return Object.keys(its).map(function(k){
+    var it=its[k]||{};
+    if(it.pid)return it;
+    var c={};for(var p2 in it)if(Object.prototype.hasOwnProperty.call(it,p2))c[p2]=it[p2];
+    c.pid=k;return c;
+  }).filter(function(it){return (it.c1||[]).length||(it.c2||[]).length;});
+}
 function linhasConfContagem(inv,q){
   var busca=String(q||"").trim().toLowerCase();
-  var todas=difsDaContagem(inv).map(function(it){
-    var f=faseDaDifInv(it);
+  var todas=itensContadosConf(inv).map(function(it){
+    var f=faseDaDifInv(it),dif=difInv(it);
     return {pid:it.pid,cod:String(it.cod||""),nome:String(it.nome||""),
-      sis:sisFaseInv(it,f),contou:totalFaseInv(it,f),dif:difInv(it),
+      sis:sisFaseInv(it,f),contou:totalFaseInv(it,f),dif:dif,bateu:(dif===0),
       val:valorDifConf(it),dec:decisaoDe(inv,it.pid)};
-  });
+  }).sort(ordCodigoConf);
   var vis=busca?todas.filter(function(x){
     return x.cod.toLowerCase().indexOf(busca)>=0||x.nome.toLowerCase().indexOf(busca)>=0;}):todas;
+  var bateram=vis.filter(function(x){return x.bateu;});
+  var naoBateram=vis.filter(function(x){return !x.bateu;});
+  /* os dois blocos da primeira versão continuam saindo daqui: a tela do dono não os usa
+     mais, mas nada foi tirado do sistema */
   var faltou=vis.filter(function(x){return x.dif<0;}).sort(ordCodigoConf);
   var sobrou=vis.filter(function(x){return x.dif>0;}).sort(ordCodigoConf);
   var itensF=faltou.reduce(function(a,x){return a+Math.abs(x.dif);},0);
@@ -79545,13 +79866,27 @@ function linhasConfContagem(inv,q){
   var valorF=faltou.reduce(function(a,x){return a+(+x.val.valor||0);},0);
   var semPreco=faltou.filter(function(x){return x.val.semPreco;}).length;
   var sucatas=faltou.filter(function(x){return x.val.sucata;}).length;
-  return {todas:todas,vis:vis,faltou:faltou,sobrou:sobrou,itensF:itensF,itensS:itensS,
+  return {todas:todas,vis:vis,bateram:bateram,naoBateram:naoBateram,
+    faltou:faltou,sobrou:sobrou,itensF:itensF,itensS:itensS,
     valorF:Math.round(valorF*100)/100,semPreco:semPreco,sucatas:sucatas,busca:busca};
 }
+/* a decisão em português, do jeito que foi registrada — nunca uma conta nossa */
 function nomeDecisaoConf(dec){
   if(!dec)return "";
-  var nm={ajustar:"ajustar",pagar:"cobrar",editar:"editar"};
+  var nm={ajustar:"ajustar para o que foi contado",pagar:"pagar a diferença",
+    editar:"contar este produto de novo"};
   return nm[dec.acao]||dec.acao||"";
+}
+/* o administrador pode ter tirado a cobrança: isso também é decisão registrada */
+function obsDecisaoConf(dec){
+  var a=dec&&dec.adm&&dec.adm.acao;
+  return a==="empresa"?"a empresa arcou com a diferença":"";
+}
+function textoDecisaoConf(x){
+  if(x.bateu)return {txt:"✔ bateu",cor:"var(--ok)",obs:""};
+  var t=nomeDecisaoConf(x.dec);
+  if(!t)return {txt:"sem decisão registrada",cor:"var(--ink-3)",obs:""};
+  return {txt:t,cor:"var(--ink)",obs:obsDecisaoConf(x.dec)};
 }
 function celProdutoConf(x){
   var dec=nomeDecisaoConf(x.dec);
@@ -79561,6 +79896,60 @@ function celProdutoConf(x){
 function btVerConf(x,local){
   return '<button class="btn ghost sm" type="button" data-ctv="'+esc(x.pid)+
     '" data-ctvloc="'+esc(local||"")+'">Ver</button>';
+}
+/* a tabela do dono do estoque: uma só, todos os produtos contados, em ordem de código.
+   Quem não bateu fica com a linha levemente vermelha (e borda vermelha no celular). */
+function tabelaConfContagem(linhas,local,vazio){
+  if(!linhas.length)return '<div class="cf-bloco" data-cftabela="1"><div class="t-sub">'+esc(vazio)+"</div></div>";
+  var trs=linhas.map(function(x){
+    var d=textoDecisaoConf(x);
+    return '<tr data-cflinha="'+esc(x.pid)+'" data-cfbateu="'+(x.bateu?"1":"0")+'"'+
+      (x.bateu?"":' class="cf-nb"')+">"+
+      '<td><code class="cf-cod" data-cfcod="1">'+esc(x.cod||"—")+"</code></td>"+
+      '<td><div class="t-main">'+esc(x.nome||"—")+"</div></td>"+
+      '<td class="num">'+x.sis+"</td>"+
+      '<td class="num">'+x.contou+"</td>"+
+      '<td data-cfdec="1"><b style="color:'+d.cor+'">'+esc(d.txt)+"</b>"+
+        (d.obs?'<div class="t-sub">'+esc(d.obs)+"</div>":"")+"</td>"+
+      '<td style="text-align:right">'+btVerConf(x,local)+"</td></tr>";
+  }).join("");
+  var cartoes=linhas.map(function(x){
+    var d=textoDecisaoConf(x);
+    return '<div class="card" data-cflinha="'+esc(x.pid)+'" data-cfbateu="'+(x.bateu?"1":"0")+
+      '" style="margin:0 0 8px;border-left:4px solid '+(x.bateu?"var(--ok)":"var(--crit)")+'">'+
+      '<div class="cf-cod" data-cfcod="1"><b>'+esc(x.cod||"sem código")+"</b></div>"+
+      '<div class="t-main" style="font-weight:600">'+esc(x.nome||"—")+"</div>"+
+      '<div class="t-sub">o sistema tinha <b>'+x.sis+"</b> · foi contado <b>"+x.contou+"</b></div>"+
+      '<div data-cfdec="1" style="margin:4px 0;color:'+d.cor+';font-weight:600">'+esc(d.txt)+"</div>"+
+      (d.obs?'<div class="t-sub">'+esc(d.obs)+"</div>":"")+
+      '<div class="actions" style="margin-top:8px">'+btVerConf(x,local)+"</div></div>";
+  }).join("");
+  return '<div class="cf-bloco" data-cftabela="1">'+
+    '<div class="cf-pc"><div class="tw"><table class="tb"><thead><tr>'+
+      "<th>Código</th><th>Produto</th><th class=\"num\">O sistema tinha</th>"+
+      "<th class=\"num\">Foi contado</th><th>Decisão</th><th></th>"+
+    "</tr></thead><tbody>"+trs+"</tbody></table></div></div>"+
+    '<div class="cf-cel">'+cartoes+"</div></div>";
+}
+/* o resumo curto do topo; com busca na tela, ele conta o que ficou à vista */
+function resumoConfContagem(L){
+  return '<div class="t-sub" data-cfresumo="1" style="margin:6px 0 0">Contados: <b>'+L.vis.length+
+    "</b> · Bateram: <b>"+L.bateram.length+"</b> · Não bateram: <b>"+L.naoBateram.length+"</b>"+
+    (L.busca?(' · a busca "'+esc(L.busca)+'" está filtrando a lista'):"")+"</div>";
+}
+/* a lista só aparece quando a contagem chegou nele: esperando a confirmação dele, já
+   confirmada (pronta para fechar) ou concluída. Antes disso — almoxarifado ou
+   administradores decidindo — o cartão mostra só a situação. */
+function listaVisivelConfContagem(st){
+  return st==="confirmar"||st==="lancar"||st==="concluida";
+}
+function situacaoSoTextoConf(st){
+  var m={contando:"o almoxarifado ainda está contando",
+    decidir:"em análise pelo almoxarifado",
+    adm:"em análise pelos administradores",
+    reagendada:"reagendada — a contagem vai ser feita de novo",
+    cancelada:"contagem cancelada"};
+  return m[st]||"em análise";
 }
 /* um bloco (Faltou ou Sobrou): tabela no computador, cartões no celular */
 function blocoConfContagem(chave, tit, cor, linhas, comValor, local, vazio){
@@ -79634,8 +80023,6 @@ function renderContagensDoColab(w,quem,localLoja,q){
   try{$("ecCount").textContent=lista.length+(lista.length===1?" contagem":" contagens");}catch(eC){}
   w.innerHTML=lista.map(function(inv){
     var st=situacaoContagem(inv),t=textoSituacaoContagem(inv);
-    var difs=difsDaContagem(inv);
-    var contados=Object.keys(inv.itens||{}).filter(function(k){return (inv.itens[k].c1||[]).length;});
     var meu=(donoDaContagem(inv)===eu);
     var passos=["contando","decidir","adm","confirmar","concluida"];
     var ondeEsta=passos.indexOf(st==="lancar"?"confirmar":st);
@@ -79646,14 +80033,13 @@ function renderContagensDoColab(w,quem,localLoja,q){
     }).join(" ");
     var valor=valorCobrancaContagem(inv);
     var L=linhasConfContagem(inv,q);
-    var conf="";
-    if(difs.length){
-      conf=totaisConfContagem(L,contados.length)+
-        blocoConfContagem("faltou","Faltou","var(--crit)",L.faltou,true,inv.local,
-          L.busca?"nada com esse código ou nome faltou nesta contagem.":"nada faltou nesta contagem.")+
-        blocoConfContagem("sobrou","Sobrou","var(--ok)",L.sobrou,false,inv.local,
-          L.busca?"nada com esse código ou nome sobrou nesta contagem.":"nada sobrou nesta contagem.");
-    }
+    var mostraLista=listaVisivelConfContagem(st);
+    var conf=mostraLista
+      ?(resumoConfContagem(L)+tabelaConfContagem(L.vis,inv.local,
+        L.busca?"nenhum produto com esse código ou nome nesta contagem."
+               :"nenhum produto foi contado nesta contagem."))
+      :('<div class="t-sub" data-cfsituacao="1" style="margin:6px 0 0">Contagem nº '+esc(inv.numero)+
+        " · "+esc(situacaoSoTextoConf(st))+"</div>");
     return '<div class="card" style="margin-bottom:12px" data-ctinvc="'+esc(inv.id)+'">'+
       '<div class="t-main" style="font-weight:600">Contagem nº '+esc(inv.numero)+" · "+
         esc(dataBR(String(inv.abertoEm||"").slice(0,10).split("/").reverse().join("-")||hojeISO()))+
@@ -79661,8 +80047,6 @@ function renderContagensDoColab(w,quem,localLoja,q){
       '<div style="margin:6px 0">'+(st==="reagendada"
         ?'<span class="pill p-mut">Reagendada'+(inv.reagendadaPara?(" para "+esc(dataBR(inv.reagendadaPara))):"")+"</span>"
         :trilha)+"</div>"+
-      '<div class="t-sub">Contado: '+contados.length+" produto(s) · "+
-        (difs.length?("<b>"+difs.length+"</b> com diferença"):"tudo bateu")+"</div>"+
       conf+
       (valor>0?'<div class="note warn" style="margin:8px 0 0">A descontar no salário: <b>'+
         BRL(valor)+"</b></div>":"")+
