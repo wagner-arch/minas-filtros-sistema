@@ -3605,11 +3605,23 @@ img{max-width:100%}
 
           <div class="card vstep" data-s="5">
             <h2>Quem vendeu</h2>
-            <p class="help" style="margin:-6px 0 14px">É por aqui que a comissão é repartida: prospector 20%, vendedor 60%, instalador 20%.</p>
+            <!-- v672: os rótulos e esta ajuda são reescritos pela divisão quando o pedido nasce de
+                 uma OS (prospector 80 · instalador 20, prospector 100, ou manutenção 80 ·
+                 prospector 20). Na venda normal continuam como sempre foram. -->
+            <p class="help" id="v_divAjuda" style="margin:-6px 0 14px">É por aqui que a comissão é repartida: prospector 20%, vendedor 60%, instalador 20%.</p>
             <div class="grid g3">
-              <div class="fld"><label for="v_prosp">Prospector · 20%</label><select id="v_prosp"></select></div>
-              <div class="fld"><label for="v_vend">Vendedor · 60%</label><select id="v_vend"></select></div>
-              <div class="fld"><label for="v_inst">Instalador · 20%</label><select id="v_inst"></select></div>
+              <div class="fld"><label for="v_prosp" id="lb_prosp">Prospector · 20%</label><select id="v_prosp"></select></div>
+              <div class="fld"><label for="v_vend" id="lb_vend">Vendedor · 60%</label><select id="v_vend"></select></div>
+              <div class="fld"><label for="v_inst" id="lb_inst">Instalador · 20%</label><select id="v_inst"></select></div>
+            </div>
+            <!-- v672 (regra dele, 10/12): QUEM FEZ A MANUTENÇÃO. Só aparece no pedido que nasce de
+                 uma OS. Quem fez a manutenção nem sempre é quem instala, entrega ou devolve o
+                 aparelho: as peças do conserto saem do estoque DELE, e na OS externa é ele que
+                 fica com os 80% da comissão. "Bancada / almoxarifado" = o conserto foi feito na
+                 loja, e aí as peças saem do almoxarifado. -->
+            <div class="fld" id="v_manutWrap" hidden>
+              <label for="v_manut">Quem fez a manutenção</label><select id="v_manut"></select>
+              <p class="help" id="v_manutNota"></p>
             </div>
             <p class="help" id="v_prospAjuda"></p>
             <div class="fld" id="v_prospMotivoWrap" hidden><label for="v_prospMotivo">Motivo da troca do prospector <span class="req">*</span></label><input id="v_prospMotivo" placeholder="Fica registrado no histórico do pedido"></div>
@@ -3698,11 +3710,16 @@ img{max-width:100%}
             </div>
             <!-- em que tabela cada produto caiu, refeito a cada mudança de valor (regra dele, 20/09) -->
             <div id="c_faixas"></div>
+            <!-- v672: os rótulos e os % agora vêm da divisaoDaVenda: na venda normal continuam
+                 prospector 20 · vendedor 60 · instalador 20, e no pedido de OS gravado desta
+                 versão em diante são os da regra da OS, com o motivo embaixo. Os três lugares e
+                 os ids de sempre ficam: o que não é usado some. -->
             <div class="split">
-              <div><div class="lbl">Prospector 20%</div><div class="val" id="r_p">—</div><div class="pts" id="pt_p">—</div></div>
-              <div><div class="lbl">Vendedor 60%</div><div class="val" id="r_v">—</div><div class="pts" id="pt_v">—</div></div>
-              <div><div class="lbl">Instalador 20%</div><div class="val" id="r_i">—</div><div class="pts" id="pt_i">—</div></div>
+              <div id="rb_p"><div class="lbl" id="rl_p">Prospector 20%</div><div class="val" id="r_p">—</div><div class="pts" id="pt_p">—</div></div>
+              <div id="rb_v"><div class="lbl" id="rl_v">Vendedor 60%</div><div class="val" id="r_v">—</div><div class="pts" id="pt_v">—</div></div>
+              <div id="rb_i"><div class="lbl" id="rl_i">Instalador 20%</div><div class="val" id="r_i">—</div><div class="pts" id="pt_i">—</div></div>
             </div>
+            <p class="help" id="r_motivo" hidden></p>
             <div id="v_alerta"></div>
             <div class="actions">
               <button class="btn" type="button" id="v_salvar">Finalizar pedido</button>
@@ -10777,7 +10794,7 @@ img{max-width:100%}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <!-- banco de dados do teste real (v133, 17/09): Supabase + adaptador que imita o banco antigo -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0/dist/umd/supabase.js"></script>
-<script src="supabase/adapter.js?v=628"></script>
+<script src="supabase/adapter.js?v=674"></script>
 <script>
 (function(){
 "use strict";
@@ -21299,6 +21316,32 @@ function trocaNoPedido(p){return !!p&&(trocaDasFormas(p.formas)>0||qtdTrocaDosIt
 function pedidoDescontoFolha(p){return !!(p&&p.descontoFolha);}
 function pedidoNaoEhVenda(p){return pedidoSoCoberto(p)||pedidoDescontoFolha(p);}
 window.__pedidoNaoEhVendaMF=function(p){return pedidoNaoEhVenda(p);};
+/* ===== v671 (10/12, regra dele): A COBRANÇA FECHA NA FOLHA =====
+   Aprovada, a parcela nasce quitada como "Descontado na folha" (sem caixa) e o valor sai em
+   Remunerações do MÊS DA APROVAÇÃO, como a multa. De quem: o colaborador do cadastro interno
+   (o mesmo que o "Pagar diferença" usou); sem ele, o vendedor do pedido, que é o dono. */
+function tituloDescFolha(t){return !!(t&&t.descontadoFolha);}
+function donoDaCobrancaFolha(p){
+  if(!p)return "";
+  var c=p.clienteId?(clientes||[]).filter(function(x){return x.id===p.clienteId;})[0]:null;
+  return String((c&&c.colaborador)||p.vendedor||"").trim();
+}
+function compDescFolha(p){return p&&p.aprovadoEm?comp(String(p.aprovadoEm).slice(0,10)):"";}
+function cobrancaFolhaValendo(p){
+  return pedidoDescontoFolha(p)&&pedidoAprovado(p)&&!(p.status==="Cancelada"||p.cancelada);
+}
+function descontosContagemDoMes(quem,c){
+  return (pedidos||[]).filter(function(p){
+    return p.loja===lojaAtual&&cobrancaFolhaValendo(p)&&compDescFolha(p)===c&&
+      donoDaCobrancaFolha(p).toLowerCase()===String(quem||"").trim().toLowerCase();
+  }).sort(function(a,b){return String(a.aprovadoEm).localeCompare(String(b.aprovadoEm))||a.numero-b.numero;});
+}
+/* o "Fechar <mês>" de Remunerações vale como "salário pago" (decisão dele, 10/12) */
+function cobrancaComSalarioPago(p){
+  return cobrancaFolhaValendo(p)&&!!compDescFolha(p)&&mesFechado(p.loja,compDescFolha(p));
+}
+window.__descFolhaMF={dono:donoDaCobrancaFolha,doMes:descontosContagemDoMes,salarioPago:cobrancaComSalarioPago,
+  comp:compDescFolha};
 function pedidoSoCoberto(p){
   var its=(p&&p.itens)||[];
   if(!its.length)return false;
@@ -21757,6 +21800,20 @@ function ajustarInstalador(){
   var osV=osDaVendaTela();
   if(osV&&!(temInst&&valorIresp())){
     var exV=executorDaOS(osV)||vend;
+    /* v672 (regra dele, 10/12): no pedido de OS gravado desta versão em diante, quem executou o
+       serviço tem campo próprio ("Quem fez a manutenção") e NÃO é mais o instalador. Este campo
+       passa a ser de quem LEVA o aparelho, escolhido à mão, e fica com os 20% só na OS interna. */
+    if(divisaoOSnaTela()){
+      /* o executor continua sendo o primeiro palpite; só para de ser quando a pessoa escolhe
+         outro nome no campo (`__tocadoOS`), senão o campo voltaria sozinho a cada conta */
+      garantirOpcaoSel(si,exV);
+      if(!si.__tocadoOS)si.value=exV;
+      si.disabled=false;
+      if(aj)aj.textContent=osExternaDoPedido({osLocal:(osV.local||"")})
+        ? "OS "+osV.numero+" externa: quem fez a manutenção fica com os 80% e o prospector com os 20%. Este campo não entra na comissão desta OS."
+        : "OS "+osV.numero+" interna: quem leva ou instala o aparelho fica com os 20%; com o cliente buscando na loja, o prospector fica com 100%.";
+      return;
+    }
     garantirOpcaoSel(si,exV);si.value=exV;si.disabled=true;
     if(aj)aj.textContent="OS "+osV.numero+": "+(exV||"—")+" executou o serviço, é o instalador e fica com os 20%.";
     return;
@@ -22801,11 +22858,8 @@ function calcular(){
      item, com o depreciado unitário que foi comparado com a tabela. Refeito a cada mudança. */
   $("c_faixas").innerHTML=htmlFaixasComissao(linhasFaixa,total,dep);
   /* instalação futura por prestador: os 20% de instalador não vão para ninguém (30/10) */
-  var semInst=!!($("v_idata")&&$("v_idata").value&&ehValorPrest(valorIresp()));
-  $("r_p").textContent=BRL(base*.2);$("r_v").textContent=BRL(base*.6);$("r_i").textContent=semInst?"não vai para ninguém":BRL(base*.2);
-  $("pt_p").textContent=(pontos*.2).toFixed(1).replace(".",",")+" pts";
-  $("pt_v").textContent=(pontos*.6).toFixed(1).replace(".",",")+" pts";
-  $("pt_i").textContent=semInst?"prestador recebe à parte":(pontos*.2).toFixed(1).replace(".",",")+" pts";
+  /* v672: a Comissão ao vivo mostra a divisão da `divisaoDaVenda` e, no pedido de OS, o motivo */
+  pintarDivisaoAoVivo(base,pontos);
   try{atualizarEtapas();}catch(e){}
   $("v_alerta").innerHTML=abaixo?'<div class="note crit"><b>Abaixo da tabela.</b> Ao finalizar, você escreve o motivo e a autorização é pedida ao Administrador. Até ele autorizar, o item entra com faturamento zerado; ao autorizar, ele escolhe a tabela que vale para a comissão (100%, 70%, campanha ou sem comissão).</div>':"";
 
@@ -24275,6 +24329,18 @@ async function salvarPedidoAgora(){
   ped.freteLoja=freteLojaVenda();
   ped.freteForaMeta=true;
   ped.creditoForaBase=true;   /* v582: o crédito do plano sai da base de comissão e da meta */
+  /* ===== v672 (regra dele, 10/12): QUEM FEZ A MANUTENÇÃO E A DIVISÃO DO PEDIDO DE OS =====
+     A marca `divisaoOS` NASCE AQUI, na primeira gravação, e só no pedido que nasce de uma OS. É
+     ela que manda na divisão da comissão e na origem das peças; pedido antigo nunca a ganha, nem
+     ao ser editado, aprovado, reaberto ou cancelado. `levouPor` é quem instala ou entrega, que na
+     OS interna fica com os 20% — não se confunde mais com quem consertou. */
+  if(divisaoOSnaTela()){
+    ped.divisaoOS=true;
+    ped.manutPor=manutPorTela();
+    ped.manutBancada=manutBancadaTela();
+    ped.manutPrestador=manutPrestadorTela();
+    ped.levouPor=quemLevaForm();
+  }
   /* v584: o desconto por indicação, as indicações que ele consome e quem o desmarcou */
   ped.indicForaBase=true;
   ped.indicacao=indVenda.ids.length?{pct:indVenda.pct,qtd:indVenda.qtd,valor:indVenda.valor,
@@ -25557,6 +25623,10 @@ function renderAnexosCli(c,rotAba){
 
 /* assinatura */
 var assinaturaFeita=false;
+/* v674: o quadro só tem a assinatura JÁ GUARDADA, redesenhada na edição — ninguém assinou de novo.
+   A edição grava então a imagem original, e não o quadro (que podia ir em branco se a imagem ainda
+   não tivesse carregado). Um traço novo ou o Limpar desligam. */
+var assinaturaSoRedesenhada=false;
 /* a assinatura vai para os documentos da venda: traço escuro sobre fundo transparente
    (no tema escuro o traço sai claro e sumiria no papel) */
 function assinaturaParaDoc(canvasId,feita){
@@ -25573,7 +25643,7 @@ function assinaturaParaDoc(canvasId,feita){
 function limparAssinatura(){
   var c=$("v_sig");if(!c)return;
   var x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);
-  assinaturaFeita=false;$("v_sigStatus").textContent="Assine com o dedo ou com o mouse.";
+  assinaturaFeita=false;assinaturaSoRedesenhada=false;$("v_sigStatus").textContent="Assine com o dedo ou com o mouse.";
 }
 function ligarAssinatura(){
   var c=$("v_sig");if(!c)return;
@@ -25585,6 +25655,7 @@ function ligarAssinatura(){
     return {x:(cx-r.left)*(c.width/r.width),y:(cy-r.top)*(c.height/r.height)};}
   function ini(e){e.preventDefault();cor();desenhando=true;var p=pos(e);x.beginPath();x.moveTo(p.x,p.y);}
   function mov(e){if(!desenhando)return;e.preventDefault();var p=pos(e);x.lineTo(p.x,p.y);x.stroke();
+    assinaturaSoRedesenhada=false;
     if(!assinaturaFeita){assinaturaFeita=true;try{atualizarEtapas();}catch(er){}$("v_sigStatus").textContent="Assinado — será replicado no Pedido, na Garantia Fiduciária e na Declaração.";}}
   function fim(){desenhando=false;}
   c.addEventListener("mousedown",ini);c.addEventListener("mousemove",mov);
@@ -25915,7 +25986,148 @@ function retiradasPendentesSaindo(pid,loja){
   return requisicoes.filter(function(r){return r.tipo==="retirada"&&r.status==="pendente"&&(r.lojaOrigem||r.loja)===loja;})
     .reduce(function(a,r){return a+r.itens.filter(function(i){return i.pid===pid;}).reduce(function(b,i){return b+(+i.qtd||0);},0);},0);
 }
+/* ===== v672 (regra dele, 10/12): QUEM FEZ A MANUTENÇÃO MANDA NA ORIGEM DAS PEÇAS =====
+   No pedido de OS, quem fez a manutenção nem sempre é quem instala, entrega ou devolve o aparelho.
+   As peças do conserto saem do estoque de QUEM FEZ A MANUTENÇÃO: o técnico da bancada trabalha com
+   o almoxarifado, e quem só instala ou entrega não tem nada baixado da caixinha dele.
+   "Bancada / almoxarifado", ou pessoa sem caixinha, = almoxarifado (`LOC_EMPRESA`).
+   A escolha de origem item por item continua existindo, para as exceções. */
+var MANUT_BANCADA="__bancada__";
+function pedidoEhDeOS(){return !!osDaVendaTela();}
+function manutSelTela(){var s=$("v_manut");return s?String(s.value||""):"";}
+function manutBancadaTela(){var v=manutSelTela();return !v||v===MANUT_BANCADA;}
+/* o NOME de quem fez a manutencao (sem enfeite): ele vale para o estoque e para a tela */
+function manutPorTela(){return manutBancadaTela()?"":manutSelTela();}
+/* prestador tem estoque como colaborador (05/10), mas NAO recebe comissao: a marca separa as
+   duas coisas — a peca sai da caixinha dele e os 80% nao vao para ninguem */
+function manutPrestadorTela(){
+  var v=manutSelTela();
+  if(!v||manutBancadaTela())return false;
+  try{return prestAtivos().some(function(x){return x.nome===v;});}catch(e){return false;}
+}
+/* quem LEVA o aparelho (instala ou entrega): fica só para isso — não define a origem das peças */
+function quemLevaForm(){
+  var resp=valorIresp(),temData=!!($("v_idata")&&$("v_idata").value);
+  if(temData&&ehValorPrest(resp))return rotuloPrestador(resp);
+  if(temData&&resp)return resp;
+  if(temInstalacaoVenda()==="agora")return ($("v_inst")&&$("v_inst").value)||"";
+  return "";
+}
+function localDaManutencao(){
+  if(manutBancadaTela())return LOC_EMPRESA;
+  var nm=manutSelTela();
+  if(!nm)return LOC_EMPRESA;
+  try{if(colabsComEstoque().indexOf(nm)<0)return LOC_EMPRESA;}catch(e){}
+  return locColab(nm);
+}
+/* a marca da divisão nova NASCE UMA VEZ, no pedido de OS gravado pela primeira vez desta versão
+   em diante. Pedido de OS antigo, editado ou revisado, NUNCA ganha a marca (cuidado da aba de
+   Vendas): ele continua com a divisão de 30/10. */
+function divisaoOSnaTela(){
+  if(!pedidoEhDeOS())return false;
+  if(pedEditando)return !!pedEditando.divisaoOS;
+  return true;
+}
+function pedidoDaTelaParaDivisao(){
+  var osV=osDaVendaTela();
+  return {osId:(osV&&osV.id)||(pedEditando&&pedEditando.osId)||"",
+    osLocal:(osV&&(osV.local||""))||(pedEditando&&pedEditando.osLocal)||"",
+    divisaoOS:divisaoOSnaTela(),
+    prospector:(($("v_prosp")||{}).value)||"",
+    vendedor:(($("v_vend")||{}).value)||"",
+    instalador:instaladorDaVenda(),
+    levouPor:quemLevaForm(),
+    manutPor:manutPorTela(),manutBancada:manutBancadaTela(),manutPrestador:manutPrestadorTela(),
+    instalacao:(($("v_idata")||{}).value)||"",
+    instalacaoAgora:(temInstalacaoVenda()==="agora"&&!(($("v_idata")||{}).value))};
+}
+function divisaoDaVendaTela(){return divisaoDaVenda(pedidoDaTelaParaDivisao());}
+/* o que o campo mostra ao abrir o pedido da OS: na OS EXTERNA, quem executou o serviço na casa do
+   cliente; na OS INTERNA, a bancada — o conserto foi feito na loja, e as peças saem do
+   almoxarifado, mesmo havendo instalador escolhido para levar o aparelho (regra dele, item A). */
+function manutPadraoDaOS(o){
+  if(!o||String(o.local||"")!=="externo")return MANUT_BANCADA;
+  return executorDaOS(o)||o.tecnicoCampo||MANUT_BANCADA;
+}
+function renderManutOS(){
+  var w=$("v_manutWrap");if(!w)return;
+  var de=pedidoEhDeOS()&&divisaoOSnaTela();
+  w.hidden=!de;
+  pintarPapeisDaVenda(de);
+  if(!de)return;
+  var nt=$("v_manutNota");if(!nt)return;
+  nt.textContent="As peças do conserto saem do estoque de quem fez a manutenção: "+
+    nomeLocal(localDaManutencao())+
+    ". Quem vai instalar ou entregar só leva o aparelho — nada é baixado da caixinha dele.";
+}
+/* v672: os rótulos do cartão "Quem vendeu" dizem a verdade também no pedido de OS — senão a tela
+   continuaria escrita 20/60/20 enquanto a comissão era repartida de outro jeito */
+function pintarPapeisDaVenda(deOS){
+  var aj=$("v_divAjuda");
+  var rot={Prospector:"lb_prosp",Vendedor:"lb_vend",Instalador:"lb_inst"};
+  var base={lb_prosp:"Prospector · 20%",lb_vend:"Vendedor · 60%",lb_inst:"Instalador · 20%"};
+  if(!deOS){
+    Object.keys(base).forEach(function(id){if($(id))$(id).textContent=base[id];});
+    if(aj)aj.textContent="É por aqui que a comissão é repartida: prospector 20%, vendedor 60%, instalador 20%.";
+    return;
+  }
+  var d=divisaoDaVendaTela(),pct={};
+  d.partes.forEach(function(x){if(rot[x.n])pct[rot[x.n]]=x.pct;});
+  Object.keys(base).forEach(function(id){
+    if(!$(id))return;
+    var nome=base[id].split(" · ")[0];
+    $(id).textContent=nome+(pct[id]?(" · "+pct[id]+"%"):" · não entra nesta OS");
+  });
+  if(aj)aj.textContent="Nesta OS a comissão é repartida assim: "+
+    d.partes.map(function(x){return x.n.toLowerCase()+" "+x.pct+"%";}).join(", ")+
+    " — "+d.motivo+". O técnico da bancada não entra.";
+}
+/* v672: trocou quem fez a manutenção, a peça passa a sair de outro estoque — então a série já
+   escolhida é conferida contra o estoque NOVO (a trava da v668). Não servindo mais, ela é limpa e
+   a tela avisa; nada é gravado e nenhuma série some do estoque. */
+function conferirSeriesPelaOrigem(){
+  var nomes=[];
+  (itens||[]).forEach(function(i){
+    if(!i||!i.serie)return;
+    var loc;try{loc=locItemCarrinho(i);}catch(e){return;}
+    var r;try{r=recusaSerieEscolhidaVenda(i.serie,i.pid,loc,(pedEditando&&pedEditando.id)||"","");}
+    catch(e){return;}
+    if(!r)return;
+    nomes.push((i.nome||"item")+" · série "+i.serie);
+    i.serie="";i.serieDepois=undefined;
+  });
+  if(nomes.length)toast("A série não está no estoque de quem fez a manutenção e foi apagada: "+
+    nomes.join("; ")+". Escolha a série pelo novo estoque.");
+  return nomes.length;
+}
+/* os três lugares da Comissão ao vivo, preenchidos pela divisão: na venda normal é prospector 20 ·
+   vendedor 60 · instalador 20, com os mesmos números de antes; no pedido de OS o que não é usado
+   some e embaixo aparece o motivo da divisão */
+function pintarDivisaoAoVivo(base,pontos){
+  try{renderManutOS();}catch(eM){}
+  var d=divisaoDaVendaTela();
+  var semInst=!!($("v_idata")&&$("v_idata").value&&ehValorPrest(valorIresp()));
+  [["rb_p","rl_p","r_p","pt_p"],["rb_v","rl_v","r_v","pt_v"],["rb_i","rl_i","r_i","pt_i"]]
+    .forEach(function(s,i){
+      var x=d.partes[i],box=$(s[0]);
+      if(box)box.hidden=!x;
+      if(!x)return;
+      var semP=x.prestador||(x.n==="Instalador"&&semInst);
+      if($(s[1]))$(s[1]).textContent=x.n+" "+x.pct+"%";
+      if($(s[2]))$(s[2]).textContent=semP?"não vai para ninguém":BRL(base*x.f);
+      if($(s[3]))$(s[3]).textContent=semP?"prestador recebe à parte":
+        (pontos*x.f).toFixed(1).replace(".",",")+" pts";
+    });
+  var mt=$("r_motivo");
+  if(mt){mt.hidden=!d.motivo;
+    mt.textContent=d.motivo?d.motivo+". O técnico da bancada não entra na comissão.":"";}
+}
+window.__divisaoTelaMF=function(){return divisaoDaVendaTela();};
+window.__manutTelaMF=function(){return {sel:manutSelTela(),por:manutPorTela(),
+  bancada:manutBancadaTela(),local:localDaManutencao(),levou:quemLevaForm()};};
 function localVendaForm(){
+  /* v672: pedido de OS — a peça sai do estoque de quem fez a manutenção */
+  if(pedidoEhDeOS()&&divisaoOSnaTela())return localDaManutencao();
   /* pedido de OS interna sem instalação futura: confere o estoque da empresa, não o do técnico */
   if(pedOrigemOS&&pedOrigemOS.local==="loja"&&!($("v_idata")&&$("v_idata").value))return LOC_EMPRESA;
   var temInst=!!($("v_idata")&&$("v_idata").value);
@@ -27009,7 +27221,17 @@ window.__revEstMF=function(k,v){if(k===null){revEstoque={};return;}revEstoque[k]
 window.__estPadraoMF=function(){return estoquePadraoVenda();};
 /* trocar vendedor, instalador ou a pergunta da instalação refaz o "Sai de" */
 document.addEventListener("change",function(e){var id=e.target&&e.target.id;
-  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"){try{opcoesEstoqueItem();notaEstoqueItem();}catch(x){}}
+  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"||id==="v_manut"){try{opcoesEstoqueItem();notaEstoqueItem();}catch(x){}}
+  /* v672: trocou QUEM FEZ A MANUTENCAO — a origem padrao das pecas muda, a nota se refaz, a
+     comissao ao vivo se refaz e a serie ja escolhida e conferida de novo contra o estoque novo */
+  /* v672: no pedido de OS o campo do instalador e de quem LEVA o aparelho e pode ser escolhido;
+     a marca diz que a pessoa escolheu, para o palpite do executor nao voltar por cima */
+  if(id==="v_inst"&&osDaVendaTela()&&$("v_inst"))$("v_inst").__tocadoOS=true;
+  if(id==="v_manut"){
+    try{renderManutOS();}catch(x){console.warn(x);}
+    try{conferirSeriesPelaOrigem();}catch(x){console.warn(x);}
+    try{calcular();}catch(x){}
+  }
   /* 05/11: trocou o instalador e algum produto sai da caixinha de outra pessoa → pergunta de onde sai */
   if(id==="v_inst"||id==="v_iresp"){try{conferirTrocaInstalador(false);}catch(x){console.warn(x);}}});
 /* a foto de antes da troca, para o "Cancelar a troca do instalador" */
@@ -27177,7 +27399,9 @@ function opcoesEstoqueItem__base(){
   if(wEst)wEst.hidden=false;
   {
   var donoMeu=localVendaForm(),nomeMeu=(donoMeu.indexOf("colab:")===0)?donoMeu.slice(6):nomeLocal(donoMeu);
-  add("meu",(nomeMeu===eu?"Meu estoque":"Estoque de quem vende")+(nomeMeu?" · "+nomeMeu:""));
+  /* v672: no pedido de OS o automatico e o estoque de QUEM FEZ A MANUTENCAO (bancada = almoxarifado) */
+  if(pedidoEhDeOS()&&divisaoOSnaTela())add("meu","Automatico · quem fez a manutencao · "+nomeLocal(localDaManutencao()));
+  else add("meu",(nomeMeu===eu?"Meu estoque":"Estoque de quem vende")+(nomeMeu?" · "+nomeMeu:""));
   }
   /* o estoque geral só quando o vendedor escolhe de propósito (30/10) — nunca sozinho */
   add(LOC_EMPRESA,"Estoque geral (almoxarifado)");
@@ -28273,11 +28497,10 @@ async function comissaoDoSaldoEnc(t,dataPag){
   var r=rateio(p,base,pts),feitos=[];
   var nomes=Object.keys(r);
   for(var i=0;i<nomes.length;i++){
-    var nm=nomes[i],papeis=[];
-    if(p.prospector===nm)papeis.push("Prospector");
-    if(p.vendedor===nm)papeis.push("Vendedor");
-    if((p.instalador||p.vendedor)===nm)papeis.push("Instalador");
-    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis.join(" + ")||"—",
+    var nm=nomes[i];
+    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
+    var papeis=papeisDaPessoaNaVenda(p,nm);
+    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis||"—",
       valor:centavos(r[nm].valor),pontos:Math.round(r[nm].pontos*10)/10,
       pedido:p.numero,pedidoId:p.id,encSaldo:true,
       motivo:"Saldo da encomenda · pedido "+p.numero+" pago em "+dataBR(String(dataPag||hojeISO()).slice(0,10)),
@@ -29177,11 +29400,10 @@ async function descontoComissaoDesistencia(p,motivo){
   var c=mesSeguinteComp(p.loja),r=rateio(p,base,pts),feitos=0;
   var nomes=Object.keys(r);
   for(var i=0;i<nomes.length;i++){
-    var nm=nomes[i],papeis=[];
-    if(p.prospector===nm)papeis.push("Prospector");
-    if(p.vendedor===nm)papeis.push("Vendedor");
-    if((p.instalador||p.vendedor)===nm)papeis.push("Instalador");
-    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis.join(" + ")||"—",
+    var nm=nomes[i];
+    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
+    var papeis=papeisDaPessoaNaVenda(p,nm);
+    var a={id:uid(),loja:p.loja,comp:c,colaborador:nm,papel:papeis||"—",
       valor:-centavos(r[nm].valor),pontos:-Math.round(r[nm].pontos*10)/10,
       pedido:p.numero,pedidoId:p.id,encDesistencia:true,
       motivo:"Desistência da encomenda · pedido "+p.numero+(motivo?" · "+motivo:""),
@@ -31075,6 +31297,14 @@ function textoLocaisBaixa(p){
   return ls.length?ls.map(nomeLocal).join(", "):nomeLocal(localDaVenda(p));
 }
 function localDaVenda(p){
+  /* v672: pedido de OS gravado com a marca — a peça sai do estoque de QUEM FEZ A MANUTENÇÃO
+     (bancada, ou pessoa sem caixinha, = almoxarifado). Pedido de OS antigo, sem a marca, continua
+     sendo lido exatamente como antes: nada do que já está gravado muda de lugar. */
+  if(pedidoComDivisaoOS(p)){
+    if(p.manutBancada||!p.manutPor)return LOC_EMPRESA;
+    try{if(colabsComEstoque().indexOf(p.manutPor)<0)return LOC_EMPRESA;}catch(eC){}
+    return locColab(p.manutPor);
+  }
   if(p&&p.osId&&p.osLocal==="loja"&&!p.instalacao)return LOC_EMPRESA;
   var n=responsavelVenda(p);return n?locColab(n):LOC_EMPRESA;
 }
@@ -31704,9 +31934,22 @@ window.__repoFaltandoMF=function(p){return repoFaltandoDoPedido(p);};
 function cancelarPedido(){return travaSalvar("cancelarPedido",cancelarPedido__corpo,this,arguments);}
 async function cancelarPedido__corpo(p,motivo){
     motivo=String(motivo||"");
+    /* v671 (regra dele): a cobrança da contagem cujo salário daquele mês JÁ FOI PAGO (o mês está
+       fechado em Remunerações) não cancela direto — só o Administrador, com motivo, e fica
+       registrado quem, quando e o motivo */
+    if(cobrancaComSalarioPago(p)){
+      var mesSP=rotuloComp(compDescFolha(p));
+      if(!ehAdministrador()){
+        toast("O salário de "+mesSP+" já foi pago com este desconto — fale com o Administrador.");return false;}
+      if(motivo.trim().length<3){toast("Escreva o motivo do cancelamento.");return false;}
+      p.cancelSalarioPago={por:usuarioAtual,quando:agoraCarimbo(),motivo:motivo.trim(),mes:compDescFolha(p)};
+      registrarEvento(p,"Cancelado pelo Administrador depois do salário de "+mesSP+
+        " pago com este desconto: "+motivo.trim());
+    }
     /* venda de mês já fechado: o mês fechado não muda — a venda continua lá e o desconto entra
-       como acerto no mês aberto (09/11) */
-    var cFech=(p.aprovado&&!ehTeste(p))?compComissao(p):"";
+       como acerto no mês aberto (09/11). v671: a cobrança da contagem nunca contou comissão,
+       então não gera acerto nenhum. */
+    var cFech=(p.aprovado&&!ehTeste(p)&&!pedidoDescontoFolha(p))?compComissao(p):"";
     if(cFech&&cFech!==compAtual()&&mesFechado(p.loja,cFech)&&!p.cancelAjustado){
       try{
         await gerarAjustes(p,{base:valorComissaoPedido(p),pontos:+p.pontos||0},{base:0,pontos:0},"Pedido "+p.numero+" cancelado");
@@ -31732,6 +31975,16 @@ async function cancelarPedido__corpo(p,motivo){
     catch(eEs){console.warn("estorno do recebimento",eEs);}
     var abertos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status==="aberto";});
     for(var i=0;i<abertos.length;i++){abertos[i].status="cancelado";await grava("titulos",abertos[i]);}
+    /* v671: a parcela "Descontado na folha" não tem dinheiro a devolver — cancela junto, e o
+       desconto sai de Remunerações (que só conta o pedido não cancelado) */
+    var descF=titulos.filter(function(t){return t.pedidoId===p.id&&tituloDescFolha(t)&&t.status==="pago";});
+    for(var iD=0;iD<descF.length;iD++){
+      var tD=descF[iD];
+      tD.status="cancelado";tD.canceladoPor=usuarioAtual;tD.canceladoEm=agoraCarimbo();
+      tD.canceladoMotivo="pedido "+p.numero+" cancelado: "+motivo.trim();
+      await grava("titulos",tD);
+    }
+    if(descF.length)registrarEvento(p,"Desconto no salário cancelado junto com o pedido");
     /* estorno: só o que de fato saiu (líquido de estornos anteriores) volta para onde saiu.
        Venda ainda não aprovada não tinha baixa — a reserva some sozinha. */
     var devolvidas=await estornarVenda(p,motivo.trim());
@@ -40333,11 +40586,15 @@ function sincronizarEquipe(){
      ler os usuários do banco — e ficavam com os colaboradores de exemplo do código para
      sempre (relato do Wagner, 18/09: "aqui deve estar somente os usuários cadastrados").
      Agora eles se refazem toda vez que a equipe muda, guardando quem já estava escolhido. */
-  ["v_prosp","v_vend","v_inst","v_iresp","agendaPessoa"].forEach(function(id){
+  ["v_prosp","v_vend","v_inst","v_iresp","agendaPessoa","v_manut"].forEach(function(id){
     var s=$(id);if(!s)return;
     var antes=s.value;
     var vazio=(id==="v_inst"||id==="v_iresp"||id==="agendaPessoa");
     s.innerHTML=vazio?('<option value="">'+(id==="agendaPessoa"?"Equipe toda":"—")+"</option>"):"";
+    /* v672: "Quem fez a manutenção" começa pela bancada — o conserto feito na loja, com as
+       peças saindo do almoxarifado. É o padrão quando ninguém de campo fez o serviço. */
+    if(id==="v_manut"){var ob=document.createElement("option");
+      ob.value=MANUT_BANCADA;ob.textContent="Bancada / almoxarifado";s.appendChild(ob);}
     EQUIPE.forEach(function(n){var o=document.createElement("option");o.textContent=n;s.appendChild(o);});
     /* "Quem vai instalar" lista também os PRESTADORES cadastrados (regra dele, 05/10):
        a instalação futura pode ser de um colaborador ou de um prestador, no mesmo campo */
@@ -40353,7 +40610,8 @@ function sincronizarEquipe(){
       }catch(ePz){}
     }
     if(antes&&[].some.call(s.options,function(o3){return o3.value===antes;}))s.value=antes;
-    else if(!vazio)s.value=(EQUIPE.indexOf(usuarioAtual)>=0?usuarioAtual:(EQUIPE[0]||""));
+    /* v672: o "Quem fez a manutencao" fica na bancada quando nada foi escolhido — nunca em quem esta logado */
+    else if(!vazio&&id!=="v_manut")s.value=(EQUIPE.indexOf(usuarioAtual)>=0?usuarioAtual:(EQUIPE[0]||""));
   });
   try{$("cx_resp").innerHTML='<option value="">—</option>'+EQUIPE.map(function(n){return "<option>"+esc(n)+"</option>";}).join("");}catch(e){}
   /* estes são montados uma vez pela própria tela ("if(!options.length)"): esvaziar faz
@@ -41072,7 +41330,10 @@ function sincAtendNovo(){
 }
 /* ===== v517: VISÃO CLIENTE / VISÃO COMISSÃO na ficha do pedido (acompanha a tela nova do pedido, v529) ===== */
 var pdVisao="cliente";
-function podeVerComissaoPed(p){return ehGestor()||[p.prospector,p.vendedor,p.instalador,p.respInstalacao].indexOf(usuarioAtual)>=0;}
+/* v672: quem fez a manutenção e quem leva o aparelho também participam da venda de OS — eles veem
+   a visão comissão do pedido, como o prospector, o vendedor e o instalador já veem */
+function podeVerComissaoPed(p){return ehGestor()||
+  [p.prospector,p.vendedor,p.instalador,p.respInstalacao,p.manutPor,p.levouPor].indexOf(usuarioAtual)>=0;}
 function htmlVisaoPedido(p,r,verRemun){
   if(!vendaNova()||verRemun)return "";
   var pode=podeVerComissaoPed(p);
@@ -41091,11 +41352,17 @@ function htmlVisaoPedido(p,r,verRemun){
       (freteLojaDe(p)>0?'<div class="r"><span>− Frete por conta da loja</span><span>'+BRL(freteLojaDe(p))+"</span></div>":"")+
       '<div class="r sep big"><span>Base de comissão</span><span>'+BRL(b)+"</span></div></div>"+
     '<div class="tw" style="margin-top:10px"><table><thead><tr><th>Item</th><th>Tabela</th><th class="num">Base do item</th></tr></thead><tbody>'+linhas+"</tbody></table></div>"+
+    /* v672: a divisão e o MOTIVO dela saem da divisaoDaVenda — no pedido de OS gravado desta
+       versão em diante ela é outra, e a tela diz por quê */
     '<div class="split" style="margin-top:12px">'+
-      '<div><div class="lbl">Prospector 20%</div><div class="val">'+BRL(b*.2)+'</div><div class="pts">'+esc(p.prospector||"—")+"</div></div>"+
-      '<div><div class="lbl">Vendedor 60%</div><div class="val">'+BRL(b*.6)+'</div><div class="pts">'+esc(p.vendedor||"—")+"</div></div>"+
-      '<div><div class="lbl">Instalador 20%</div><div class="val">'+(semInst?"prestador":BRL(b*.2))+'</div><div class="pts">'+esc(p.instalador||p.vendedor||"—")+"</div></div>"+
-    "</div>";
+      divisaoDaVenda(p).partes.map(function(x){
+        var semP=x.prestador||(x.n==="Instalador"&&semInst);
+        return '<div><div class="lbl">'+esc(x.n)+" "+x.pct+'%</div><div class="val">'+
+          (semP?"prestador":BRL(b*x.f))+'</div><div class="pts">'+esc(x.quem||"—")+"</div></div>";
+      }).join("")+
+    "</div>"+
+    (motivoDaDivisao(p)?'<p class="help" id="pd_motivoDiv" style="margin-top:8px">'+esc(motivoDaDivisao(p))+
+      ". O técnico da bancada não entra na comissão.</p>":"");
 }
 /* ===== v517: CONTA A PAGAR DO FRETE POR CONTA DA LOJA =====
    Na aprovação nasce "Frete do pedido N" no Contas a Pagar, para o financeiro completar o
@@ -42311,6 +42578,8 @@ function linhaTitulo(t,especie){
         " em "+esc((caixas.filter(function(z){return z.id===t.caixaId;})[0]||{}).nome||"conta não informada")+"</div>":"")+
       /* v577: a nota fiscal da venda aparecia aqui embaixo; v604: virou coluna própria, com o lápis */
       (t.recebidoNaAprovacao?' <span class="pill p-ok">recebido na aprovação</span>':"")+
+      /* v671: a cobrança da contagem — quitada na folha, sem caixa */
+      (tituloDescFolha(t)?' <span class="pill p-mut tit-descfolha">Descontado na folha</span>':"")+
       /* v606: o saldo da encomenda já recebido no balcão, esperando o financeiro escolher o caixa */
       (saldoNoBalcao(t)?'<div class="t-sub"><span class="pill p-warn">recebido no balcão</span> '+
         esc(t.saldoRecebidoBalcao.forma||"")+" · "+BRL(t.saldoRecebidoBalcao.valor)+" · por "+esc(t.saldoRecebidoBalcao.por||"")+
@@ -42341,7 +42610,7 @@ function linhaTitulo(t,especie){
           : '<button class="btn ghost sm" type="button" data-bx="'+t.id+'">Baixar</button> ')+
         '<button class="btn mut sm" type="button" data-tvenc="'+t.id+'">Vencimento</button> '+
         '<button class="btn mut sm" type="button" data-tcx="'+t.id+'">Cancelar</button>'
-      : (t.status==="pago"?'<button class="btn mut sm" type="button" data-est="'+t.id+'">Estornar</button>':"")))+"</td></tr>";
+      : (t.status==="pago"&&!tituloDescFolha(t)?'<button class="btn mut sm" type="button" data-est="'+t.id+'">Estornar</button>':"")))+"</td></tr>";
 }
 function ligarTitulos(b){
   Array.prototype.forEach.call(b.querySelectorAll("[data-bx]"),function(bt){
@@ -42385,6 +42654,8 @@ function estornarTituloFin(){return travaSalvar("estornarTituloFin",estornarTitu
 async function estornarTituloFin__corpo(id){
   var t=tituloPorId(id);if(!t||!travaTituloFin(t))return false;
   if(t.status!=="pago"){toast("Só título baixado se estorna.");return false;}
+  /* v671: o "Descontado na folha" não passou por caixa nenhum — não há o que estornar */
+  if(tituloDescFolha(t)){toast("Esta parcela foi descontada na folha, sem caixa: não há baixa para estornar. Para desfazer, cancele o pedido da cobrança.");return false;}
   var rest=t.parcialRestanteId?tituloPorId(t.parcialRestanteId):null;
   if(rest&&rest.status==="pago"){toast("O restante deste pagamento parcial já foi baixado. Estorne primeiro o restante.");return false;}
   if(!confirm("Estornar a baixa de "+(t.descricao||"")+"? O título volta para em aberto e o lançamento sai do caixa."))return false;
@@ -42677,7 +42948,7 @@ document.addEventListener("click",function(ev){
   if(p)resolverPendencia(p);
 });
 /* toda venda vira parcelas em contas a receber */
-async function gerarReceberDoPedido(p){
+async function gerarReceberDoPedido(p,dataDesc){
   var gerados=[],ccVenda=await centroFixo("Venda de produto","Receitas","entrada");
   /* crédito do plano não vira título: o dinheiro entrou quando o plano foi vendido.
      Ele vira o custo de entregar o direito (regra do Wagner, 16/09). */
@@ -42699,6 +42970,23 @@ async function gerarReceberDoPedido(p){
     if(f.tipo===FORMA_TROCA)return;     /* o cliente pagou com o purificador usado: não há dinheiro a receber */
     if(f.tipo===FORMA_INDIC)return;     /* v584: desconto por indicação é desconto, não dinheiro a receber */
     if(f.tipo===FORMA_ORC)return;       /* o orçamento entrou no caixa na abertura da OS */
+    /* v671 (10/12, regra dele): a cobrança da contagem não traz dinheiro nenhum — a parcela
+       nasce QUITADA como "Descontado na folha", SEM caixa e sem lançamento no caixa: fica fora
+       do fluxo de caixa e do Contas a Receber em aberto, e o desconto sai em Remunerações do
+       mês da aprovação. Só o pedido da cobrança com esta forma; nenhuma outra forma muda. */
+    if(f.tipo===FORMA_DESC_FOLHA&&pedidoDescontoFolha(p)){
+      var dq=String(dataDesc||hojeISO()).slice(0,10);
+      var ja=titulos.filter(function(x){return x.pedidoId===p.id&&x.descontadoFolha;}).length;
+      var td={id:"dfl-"+p.id+(ja?"-"+ja:""),loja:p.loja,especie:"receber",origem:"pedido",
+        pedidoId:p.id,docRef:"Pedido "+p.numero,clienteId:p.clienteId,pessoa:p.cliente,
+        descricao:"Descontado na folha · contagem nº "+(p.contagemNumero||"")+" · pedido "+p.numero,
+        formaTipo:f.tipo,centroId:ccVenda,caixaId:"",
+        emissao:p.data,vencimento:dq,valor:centavos(v),parcela:1,totalParcelas:1,
+        status:"pago",valorPago:centavos(v),pagoEm:dq,
+        descontadoFolha:true,semCaixa:true,baixadoPor:usuarioAtual,baixadoEm:agoraCarimbo(),
+        criadoEm:hojeISO()};
+      titulos.push(td);gerados.push(td);return;
+    }
     var n=f.parc||1,parcela=Math.round(v/n*100)/100;
     var cxF=caixaDaForma(f.tipo),dias=diasCreditoForma(f.tipo);
     /* ANTECIPADA: a operadora credita tudo de uma vez, já com a taxa descontada.
@@ -45806,6 +46094,8 @@ function relTitulos(esp,P){
   function dataBase(t){return base==="emissao"?t.emissao:base==="pagamento"?t.pagoEm:t.vencimento;}
   var ls=titulos.filter(function(t){
     if(t.loja!==lojaAtual||t.especie!==esp)return false;
+    /* v671 (decisão dele): o "Descontado na folha" não é dinheiro recebido — fica FORA */
+    if(tituloDescFolha(t))return false;
     var d=dataBase(t);
     if(!d||d<P.de||d>P.ate)return false;
     var s=sitTitulo(t).k;
@@ -53147,11 +53437,78 @@ function produtoMaisCaro(p){
     .sort(function(a,b){return (+b.valor||0)-(+a.valor||0);})[0];
   return it?it.nome:"—";
 }
+/* ===== v672 (regra dele, 10/12): A DIVISÃO DA COMISSÃO SAI DE UM LUGAR SÓ =====
+   A divisão estava escrita à mão em onze lugares (comissão, Remuneração, folha, painel, metas,
+   ficha do pedido, orçamento, acerto de mês fechado, autorizações). Agora todos leem a
+   `divisaoDaVenda`, para não existir um quadro dizendo um valor e outro dizendo outro.
+
+   VENDA NORMAL (e todo pedido de OS gravado ANTES desta versão): prospector 20 · vendedor 60 ·
+   instalador 20 — exatamente a conta de 20/09, nos mesmos centavos. O fator de cada parte é o
+   mesmo número de antes (.2, .6), não uma divisão nova, para não mudar um centavo por
+   arredondamento.
+
+   PEDIDO DE OS gravado DESTA VERSÃO EM DIANTE (marca `divisaoOS`, item C da regra dele):
+   - OS interna (`osLocal` "loja"; a externa que foi TRAZIDA para a loja já virou "loja" na v659)
+     com instalação ou entrega: prospector 80 · quem leva/instala 20
+   - OS interna com o cliente buscando na loja: prospector 100
+   - OS externa, resolvida na casa do cliente: quem fez a manutenção 80 · prospector 20
+   - OS externa sem ninguém informado na manutenção (Bancada / almoxarifado): prospector 100
+   O técnico da bancada NÃO entra: ele já é pago para isso. Mesma pessoa em dois papéis soma as
+   partes, porque a conta é por NOME, como sempre foi. Prestador (na instalação ou na manutenção)
+   não recebe comissão: a parte dele não vai para ninguém e o prestador recebe pela tabela dele
+   (regra de 30/10) — aqui isso acontece sozinho, porque o nome gravado é o texto
+   "prestador: nome", que nunca é o nome de um colaborador. */
+var FATOR_DIV={20:.2,60:.6,80:.8,100:1};
+function ehNomeDePrestador(n){return String(n||"").indexOf("prestador: ")===0;}
+function papelDaDivisao(n,pct,quem){
+  return {n:n,pct:pct,f:FATOR_DIV[pct],quem:quem,prestador:ehNomeDePrestador(quem)};
+}
+/* o pedido de OS que segue a divisão nova: só com a marca, nascida na 1ª gravação */
+function pedidoComDivisaoOS(p){return !!(p&&p.osId&&p.divisaoOS);}
+function osExternaDoPedido(p){return String((p&&p.osLocal)||"")==="externo";}
+/* "Não — o cliente leva" é o cliente buscando na loja; as outras duas respostas da pergunta da
+   instalação (agendada ou na entrega) são instalação/entrega (decisão dele, 10/12) */
+function temEntregaOuInstPed(p){return !!(p&&(String(p.instalacao||"").trim()||p.instalacaoAgora));}
+function quemLevaPedido(p){return (p&&(p.levouPor||p.respInstalacao||p.instalador||p.vendedor))||"";}
+function quemFezManutPed(p){
+  if(!p||p.manutBancada||!p.manutPor)return "";
+  return p.manutPrestador?("prestador: "+p.manutPor):p.manutPor;
+}
+function divisaoDaVenda(p){
+  if(!pedidoComDivisaoOS(p))return {motivo:"",partes:[
+    papelDaDivisao("Prospector",20,p&&p.prospector),
+    papelDaDivisao("Vendedor",60,p&&p.vendedor),
+    papelDaDivisao("Instalador",20,p&&(p.instalador||p.vendedor))]};
+  if(osExternaDoPedido(p)){
+    var mt=quemFezManutPed(p);
+    if(!mt)return {motivo:"OS externa, sem ninguém informado na manutenção",
+      partes:[papelDaDivisao("Prospector",100,p.prospector)]};
+    return {motivo:"OS externa, resolvida na casa do cliente",
+      partes:[papelDaDivisao("Manutenção",80,mt),papelDaDivisao("Prospector",20,p.prospector)]};
+  }
+  if(temEntregaOuInstPed(p))return {motivo:"OS interna, com instalação ou entrega",
+    partes:[papelDaDivisao("Prospector",80,p.prospector),
+      papelDaDivisao("Instalador",20,quemLevaPedido(p))]};
+  return {motivo:"OS interna, cliente busca na loja",
+    partes:[papelDaDivisao("Prospector",100,p.prospector)]};
+}
+function motivoDaDivisao(p){return divisaoDaVenda(p).motivo;}
+/* a pessoa entra nesta venda? (o filtro do painel e das listas) */
+function entraNaVenda(p,quem){
+  return divisaoDaVenda(p).partes.some(function(x){return x.quem===quem;});
+}
+/* os papéis de uma pessoa numa venda, em texto ("Prospector + Instalador") — o rótulo do acerto */
+function papeisDaPessoaNaVenda(p,nome){
+  return divisaoDaVenda(p).partes.filter(function(x){return x.quem===nome;})
+    .map(function(x){return x.n;}).join(" + ");
+}
+window.__divisaoVendaMF=function(p){return divisaoDaVenda(p);};
 function posicoesNaVenda(p,quem,comissao){
   var dep=comissao?valorComissaoPedido(p):valorDepreciadoPedido(p),out=[];
-  if(p.prospector===quem)out.push({n:"Prospector",pct:20,v:dep*.2});
-  if(p.vendedor===quem)out.push({n:"Vendedor",pct:60,v:dep*.6});
-  if((p.instalador||p.vendedor)===quem)out.push({n:"Instalador",pct:20,v:dep*.2});
+  divisaoDaVenda(p).partes.forEach(function(x){
+    if(x.quem!==quem)return;
+    out.push({n:x.n,pct:x.pct,v:dep*x.f});
+  });
   return out;
 }
 function extratoRemuneracao(quem,c){
@@ -53173,9 +53530,17 @@ function extratoRemuneracao(quem,c){
     return m.loja===lojaAtual&&m.descontoFolha&&!m.contestada&&m.condutor===quem&&
       comp(String(m.dataHora||"").slice(0,10))===c;});
   var multa=mlt.reduce(function(s,m){return s+(+m.valor||0);},0);
+  /* v671: a cobrança da diferença da contagem aprovada no mês — desconto, como a multa */
+  var dct=descontosContagemDoMes(quem,c);
+  var descCont=Math.round(dct.reduce(function(s,p){return s+(+p.total||0);},0)*100)/100;
+  var descontos=Math.round((adiant+multa+descCont)*100)/100;
   return {vendas:vendas,ajustes:aj,fat:fat,pct:pct,comissao:com,rem:rem,adiant:adiant,
-    multas:mlt,multa:multa,
-    total:Math.round((com+rem.total-adiant-multa)*100)/100};
+    multas:mlt,multa:multa,contagens:dct,descContagem:descCont,descontos:descontos,
+    total:Math.round((com+rem.total-descontos)*100)/100};
+}
+/* v671: o texto da linha de cada cobrança da contagem (tela, recibo e resumo usam o mesmo) */
+function rotuloDescContagem(p){
+  return "Desconto da contagem nº "+(p.contagemNumero||"—")+" · pedido "+p.numero;
 }
 function remLinha(rot,valor,forte,sub,cls){
   return '<div class="rem-l'+(cls?" rem-"+cls:"")+'"><span>'+esc(rot)+(sub?"<small>"+esc(sub)+"</small>":"")+"</span>"+
@@ -53188,6 +53553,14 @@ function textoRegrasRem(){
   return '<div class="note"><b>1. Base de cálculo.</b> Cada venda entra no mês da <b>aprovação financeira</b> com o valor <b>depreciado pela forma de pagamento</b> (cada parcela dividida pelo coeficiente da forma e do número de parcelas — o valor à vista equivalente). '+
       "Esse valor é repartido pela <b>posição do colaborador na venda</b>: prospector 20%, vendedor 60% e instalador 20%. "+
       "Sem instalação futura ou sem instalador informado, o vendedor é o instalador e fica também com os 20%.</div>"+
+    /* v672 (regra dele, 10/12): a divisão do pedido de OS */
+    '<div class="note"><b>1.1. Pedido de Ordem de Serviço.</b> No pedido de OS gravado a partir desta versão a divisão é outra, pelo tipo da OS: '+
+      "<b>OS interna</b> (o aparelho foi consertado na loja) com instalação ou entrega — prospector 80% e quem instala ou entrega 20%; "+
+      "<b>OS interna com o cliente buscando na loja</b> — prospector 100%; "+
+      "<b>OS externa</b> (resolvida na casa do cliente) — quem fez a manutenção 80% e prospector 20%. "+
+      "A OS que começou externa e teve o aparelho trazido para a loja vale como interna. "+
+      "O técnico da bancada não entra na comissão, porque já é pago para isso. "+
+      "Pedido de OS gravado antes desta versão continua com a divisão antiga, e nada é recalculado.</div>"+
     '<div class="note"><b>2. Comissão.</b> Soma-se o valor depreciado de todas as posições do colaborador no mês (com os ajustes de meses já fechados). A faixa desse total define a porcentagem, aplicada sobre o total inteiro: '+
       fx+". Abaixo da primeira faixa não há comissão. As faixas ficam em Configurações › Metas e Comissões.</div>"+
     '<div class="note"><b>3. Vale alimentação.</b> '+BRL(B.va)+" por mês, fixo.</div>"+
@@ -53198,6 +53571,7 @@ function textoRegrasRem(){
       " (depois, só com liberação do administrador). Quando o colaborador toca em Recebido, o valor é descontado do total a receber do mês.</div>"+
     '<div class="note"><b>7. Multa de trânsito.</b> A multa lançada na aba Veículos com desconto em folha entra como desconto do <b>condutor que respondia pelo veículo na data e hora da infração</b> — pela entrega aceita e assinada. Multa contestada pelo condutor não desconta enquanto a contestação estiver aberta.</div>'+
     '<div class="note"><b>8. Venda abaixo da tabela.</b> Só entra depois da autorização do Administrador, que escolhe a tabela de depreciação: o valor depreciado dos itens abaixo da tabela conta × 100%, × 70%, × 50% (campanha) ou não conta (sem comissão). Ex.: depreciado de R$ 1.500 abaixo da tabela, autorizado na tabela 70% → conta R$ 1.050.</div>'+
+    '<div class="note"><b>9. Desconto da contagem.</b> A diferença da contagem do estoque cobrada do colaborador ("Pagar diferença") entra como desconto no <b>mês em que o financeiro aprova</b> o pedido da cobrança. Não passa pelo caixa: a parcela nasce quitada como Descontado na folha. Pedido cancelado não desconta.</div>'+
     '<p class="help">Valores e regras dos benefícios em Configurações › Benefícios; adiantamento na aba Adiantamento desta tela; multas na aba Veículos.</p>';
 }
 function renderExtratoRem(){
@@ -53244,6 +53618,10 @@ function renderExtratoRem(){
           var vv=veicPor(m.veiculoId);
           return (vv?vv.placa:"veículo")+" · "+dataCurta(String(m.dataHora).slice(0,10))+" · "+(m.infracao||"");
         }).join(" · ")):"")+
+      (x.contagens||[]).map(function(p){
+        return remLinha(rotuloDescContagem(p),"− "+BRL(+p.total||0),false,
+          "diferença da contagem do estoque · aprovado em "+dataCurta(String(p.aprovadoEm).slice(0,10)),"descfolha");
+      }).join("")+
       remLinha("Total a receber",BRL(x.total),true,null,"total")+
     "</div>";
   $("fat_regras").innerHTML=textoRegrasRem();
@@ -53270,7 +53648,7 @@ function baixarArquivo(f){
 function colaboradoresDaFolha(c){
   return EQUIPE.filter(function(n){
     var u=usuarioPor(n)||{},x=extratoRemuneracao(n,c);
-    return (+u.salario||0)>0||x.vendas.length||x.ajustes.length||x.adiant>0||x.multa>0;
+    return (+u.salario||0)>0||x.vendas.length||x.ajustes.length||x.adiant>0||x.multa>0||x.descContagem>0;
   });
 }
 function cabecalhoFolha(c,titulo){
@@ -53325,15 +53703,18 @@ function htmlFolhaColab(quem,c){
         '<tr class="fp-tot"><td>Total de proventos</td><td class="n">'+BRL(totProv)+"</td></tr></tbody></table>"+
     "</div><div>"+
       "<h4>Descontos</h4>"+
-      "<table><tbody>"+((x.adiant||x.multa)
+      "<table><tbody>"+(x.descontos
           ?(x.adiant?linha(["Adiantamento salarial",x.adiant,"recebido pelo colaborador no mês"],true):"")+
            (x.multa?linha(["Multa de trânsito",x.multa,(x.multas||[]).map(function(m){
              var vv=veicPor(m.veiculoId);
-             return (vv?vv.placa:"veículo")+" · "+dataCurta(String(m.dataHora).slice(0,10));}).join(" · ")],true):"")
+             return (vv?vv.placa:"veículo")+" · "+dataCurta(String(m.dataHora).slice(0,10));}).join(" · ")],true):"")+
+           /* v671: a cobrança da diferença da contagem */
+           (x.contagens||[]).map(function(p){
+             return linha([rotuloDescContagem(p),+p.total||0,"diferença da contagem do estoque"],true);}).join("")
           :'<tr><td>Nenhum desconto lançado no sistema</td><td class="n">'+BRL(0)+"</td></tr>")+
-        '<tr class="fp-tot"><td>Total de descontos</td><td class="n">'+((x.adiant+x.multa)?"− ":"")+BRL(x.adiant+x.multa)+"</td></tr></tbody></table>"+
+        '<tr class="fp-tot"><td>Total de descontos</td><td class="n">'+(x.descontos?"− ":"")+BRL(x.descontos)+"</td></tr></tbody></table>"+
       '<div class="fp-liq"><span>Líquido a receber</span><b>'+BRL(x.total)+"</b>"+
-        "<small>"+BRL(totProv)+" de proventos − "+BRL(x.adiant+x.multa)+" de descontos</small></div>"+
+        "<small>"+BRL(totProv)+" de proventos − "+BRL(x.descontos)+" de descontos</small></div>"+
     "</div></div>"+
     '<div class="fp-obs"><b>Para a contabilidade:</b> valores gerenciais apurados pelo sistema — vendas pelo mês da aprovação financeira, '+
       "comissão pela faixa sobre o valor depreciado pela forma de pagamento e pela posição na venda (prospector 20%, vendedor 60%, instalador 20%), "+
@@ -53346,11 +53727,11 @@ function htmlFolhaResumo(nomes,c){
   var t={sal:0,com:0,va:0,as:0,de:0,ad:0,liq:0};
   var linhas=nomes.map(function(n){
     var x=extratoRemuneracao(n,c),r=x.rem;
-    t.sal+=r.salario;t.com+=x.comissao;t.va+=r.va;t.as+=r.assid.pago;t.de+=r.desemp.pago;t.ad+=x.adiant+x.multa;t.liq+=x.total;
+    t.sal+=r.salario;t.com+=x.comissao;t.va+=r.va;t.as+=r.assid.pago;t.de+=r.desemp.pago;t.ad+=x.descontos;t.liq+=x.total;
     return "<tr><td>"+esc(n)+'<span class="fp-sub">'+esc((usuarioPor(n)||{}).funcao||perfilDe(n)||"")+"</span></td>"+
       '<td class="n">'+BRL(r.salario)+'</td><td class="n">'+BRL(x.comissao)+'</td><td class="n">'+BRL(r.va)+"</td>"+
       '<td class="n">'+BRL(r.assid.pago)+'</td><td class="n">'+BRL(r.desemp.pago)+"</td>"+
-      '<td class="n">'+((x.adiant+x.multa)?"− "+BRL(x.adiant+x.multa):BRL(0))+'</td><td class="n"><b>'+BRL(x.total)+"</b></td></tr>";
+      '<td class="n">'+(x.descontos?"− "+BRL(x.descontos):BRL(0))+'</td><td class="n"><b>'+BRL(x.total)+"</b></td></tr>";
   }).join("");
   return '<div class="folha-pg">'+cabecalhoFolha(c,"RESUMO DA FOLHA")+
     "<h4>"+nomes.length+" colaborador"+(nomes.length===1?"":"es")+"</h4>"+
@@ -55744,7 +56125,7 @@ function dadosDash(quem){
   var aprov=pedidos.filter(function(p){
     var da=dataContaVenda(p);
     return p.loja===lojaAtual&&vendaContaNoMes(p)&&!!da&&noPeriodo(da,j)&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   /* CONVERSÃO DE VENDA (v462/v464, não mudou): só a venda em que a pessoa é a VENDEDORA e só os
      contatos em que ela conseguiu falar com o cliente; por cliente, em até DIAS_CONVERSAO dias */
   var vdsVend=vds;
@@ -55805,7 +56186,7 @@ function dadosDash(quem){
      pessoa é a de cada parte, como já era; na equipe cada pedido conta uma vez. */
   var aprovPer=pedidos.filter(function(p){
     return p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&vendaContaNoMes(p)&&!!dataContaVenda(p)&&noPeriodo(p.data,j)&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   var assinPer=vendasPendentes(quem).filter(function(p){
     return !!(p.assinaturaImg||p.assinadoPeloLink)&&p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&noPeriodo(p.data,j);});
   var prevIds={};aprovPer.forEach(function(p){prevIds[p.id]=1;});
@@ -55823,14 +56204,15 @@ function dadosDash(quem){
   var semDono=0,foraLista=0;
   if(!quem)aprov.forEach(function(p){
     var dep=valorDepreciadoPedido(p);
-    [[p.prospector,.2],[p.vendedor,.6],[p.instalador||p.vendedor,.2]].forEach(function(x){
-      if(!x[0])semDono+=dep*x[1];else if(EQUIPE.indexOf(x[0])<0)foraLista+=dep*x[1];});});
+    /* v672: as partes saem da divisaoDaVenda, a mesma da comissao */
+    divisaoDaVenda(p).partes.forEach(function(x){
+      if(!x.quem)semDono+=dep*x.f;else if(EQUIPE.indexOf(x.quem)<0)foraLista+=dep*x.f;});});
   /* v553 (15/11, regra dele): FATURADO do Dashboard = vendas feitas no período, pela DATA DA VENDA,
      aprovadas ou não pelo financeiro, sem canceladas, sem teste e SEM pendência aberta; as com
      pendência ficam na coluna "Com pendência". Só o Dashboard: comissão, folha e metas não mudam. */
   var doPeriodo=pedidos.filter(function(p){
     return !ehTeste(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&p.status!=="Cancelada"&&!p.cancelada&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   var fatPed=doPeriodo.filter(function(p){return !pendenciaAberta(p);});
   var pendPed=doPeriodo.filter(pendenciaAberta);
   /* v633 (01/12, pedido dele): as CANCELADAS do período, que o doPeriodo deixa de fora de
@@ -55839,13 +56221,14 @@ function dadosDash(quem){
      não faz sentido depreciar nem repartir entre as pessoas. */
   var cancPed=pedidos.filter(function(p){
     return !ehTeste(p)&&p.loja===lojaAtual&&noPeriodo(p.data,j)&&ehCanceladaPed(p)&&
-      (!quem||p.vendedor===quem||p.prospector===quem||(p.instalador||p.vendedor)===quem);});
+      (!quem||entraNaVenda(p,quem));});
   var cancVal=Math.round(cancPed.reduce(function(a,p){return a+(+p.total||0);},0)*100)/100;
   var semDonoF=0,foraListaF=0;
   if(!quem)fatPed.forEach(function(p){
     var dep=valorComissaoPedido(p);
-    [[p.prospector,.2],[p.vendedor,.6],[p.instalador||p.vendedor,.2]].forEach(function(x){
-      if(!x[0])semDonoF+=dep*x[1];else if(EQUIPE.indexOf(x[0])<0)foraListaF+=dep*x[1];});});
+    /* v672: as partes saem da divisaoDaVenda, a mesma da comissão */
+    divisaoDaVenda(p).partes.forEach(function(x){
+      if(!x.quem)semDonoF+=dep*x.f;else if(EQUIPE.indexOf(x.quem)<0)foraListaF+=dep*x.f;});});
   var prodVds=qtdProdutosDash(vds),prodPrev=qtdProdutosDash(prevPed);
   return {j:j,ats:ats,atsMan:atsMan,atsAuto:atsAuto,atsZapMan:atsZapMan,criadas:criadas,feitas:feitas,vds:vds,inst:inst,aprov:aprov,vdsVend:vdsVend,conversas:conversas,
     prevPed:prevPed,prevAprov:aprovPer.length,prevAssin:assinPer.length,prevDep:depDe(prevPed),prevMeta:parteDe(prevPed),
@@ -58190,6 +58573,9 @@ function abrirPedidoParaEditar(p){
     $("v_prosp").__manual=false;if($("v_prospMotivo"))$("v_prospMotivo").value="";
     if(p.vendedor)$("v_vend").value=p.vendedor;
     if(p.instalador)$("v_inst").value=p.instalador;
+    /* v672: pedido de OS com a marca — quem fez a manutencao volta como estava gravado */
+    try{if($("v_manut")){var mv=p.divisaoOS?(p.manutBancada||!p.manutPor?MANUT_BANCADA:p.manutPor):MANUT_BANCADA;
+      garantirOpcaoSel($("v_manut"),mv);$("v_manut").value=mv;}}catch(eMv){}
     $("v_obs").value=p.obs||"";
     /* v553: pendência aberta continua Sim (só o Financeiro resolve); o texto pode ser corrigido */
     if($("v_pend")){$("v_pend").value=pendenciaAberta(p)?"sim":"nao";$("v_pendTexto").value=pendenciaAberta(p)?(p.pendencia||""):"";
@@ -58223,7 +58609,7 @@ function desenharAssinaturaSalva(src){
   var im=new Image();
   im.onload=function(){try{x.drawImage(im,0,0,c.width,c.height);}catch(e){}};
   im.src=src;
-  assinaturaFeita=true;
+  assinaturaFeita=true;assinaturaSoRedesenhada=true;
   var st=$("v_sigStatus");
   if(st)st.textContent="Assinatura do cliente já coletada nesta venda. Para trocar, toque em Limpar e assine de novo.";
   return true;
@@ -58247,7 +58633,7 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   }
   var descAut0=descontoDaAutorizacao(p);   /* antes de trocar os itens (v532) */
   var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
-  var assNova=assinaturaParaDoc();
+  var assNova=assinaturaSoRedesenhada?"":assinaturaParaDoc();
   p.historico=(p.historico||[]);
   p.historico.push({quando:agoraCarimbo(),por:usuarioAtual,
     de:{total:p.total,base:p.base},para:{total:r.total,base:r.base},
@@ -58410,6 +58796,11 @@ function abrirPedidoDaOS(o,modo,ativ,opc){
      fechou a venda, técnico ou vendedor; instalador = quem fez o serviço */
   var quemExec=executorDaOS(o)||usuarioAtual;
   try{escolherClienteVenda(c);garantirOpcaoSel($("v_vend"),quemExec);$("v_vend").value=quemExec;aplicarProspectorVenda();}catch(e){}
+  /* v672: "Quem fez a manutenção" — na OS externa vem quem executou; na interna, a bancada */
+  try{if($("v_inst"))$("v_inst").__tocadoOS=false;}catch(eTo){}
+  try{var mpOS=manutPadraoDaOS(o);
+    if($("v_manut")){garantirOpcaoSel($("v_manut"),mpOS);$("v_manut").value=mpOS;}
+    renderManutOS();}catch(eMn){console.warn("quem fez a manutenção",eMn);}
   /* instalação futura, se houver, sugere o técnico da OS como responsável */
   try{if(o.tecnico&&[].slice.call($("v_iresp").options).some(function(x){return (x.value||x.textContent)===o.tecnico;}))$("v_iresp").value=o.tecnico;}catch(e){}
   /* a peça que o técnico marcou como "não usei" na execução NÃO vai para o pedido (09/10) */
@@ -59717,10 +60108,12 @@ function pctFaixa(v){
 function rateio(p,base,pontos){
   var m={};
   function soma(n,v,pt){if(!n)return;if(!m[n])m[n]={valor:0,pontos:0};m[n].valor+=v;m[n].pontos+=pt;}
-  soma(p.prospector,base*.2,pontos*.2);
-  soma(p.vendedor,base*.6,pontos*.6);
-  /* instalação por prestador: os 20% não vão para ninguém (30/10) */
-  if(!ehInstPrestador(p))soma(p.instalador||p.vendedor,base*.2,pontos*.2);
+  /* v672: a divisão vem da `divisaoDaVenda` — a mesma que a comissão, a folha e o painel leem.
+     Instalação (ou manutenção) por prestador: a parte dele não vai para ninguém (30/10). */
+  divisaoDaVenda(p).partes.forEach(function(x){
+    if(x.prestador)return;
+    soma(x.quem,base*x.f,pontos*x.f);
+  });
   return m;
 }
 async function gravarFechamento(f){if(db){try{await col("fechamentos").doc(f.id).set(f);}catch(e){console.warn(e);}}}
@@ -59739,11 +60132,9 @@ async function gerarAjustes(p,antes,depois,motivo){
     var v=((rd[n]&&rd[n].valor)||0)-((ra[n]&&ra[n].valor)||0);
     var pt=((rd[n]&&rd[n].pontos)||0)-((ra[n]&&ra[n].pontos)||0);
     if(Math.abs(v)<0.005&&Math.abs(pt)<0.05)continue;
-    var papeis=[];
-    if(p.prospector===n)papeis.push("Prospector");
-    if(p.vendedor===n)papeis.push("Vendedor");
-    if((p.instalador||p.vendedor)===n)papeis.push("Instalador");
-    var a={id:uid(),loja:p.loja,comp:cDestino,colaborador:n,papel:papeis.join(" + ")||"—",
+    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
+    var papeis=papeisDaPessoaNaVenda(p,n);
+    var a={id:uid(),loja:p.loja,comp:cDestino,colaborador:n,papel:papeis||"—",
       valor:Math.round(v*100)/100,pontos:Math.round(pt*10)/10,
       pedido:p.numero,pedidoId:p.id,origemComp:cOrigem,motivo:motivo||"",
       quando:iso(new Date()),por:usuarioAtual};
@@ -68794,19 +69185,19 @@ function renderPedDet(){
      continuam gravados no pedido, na folha e nos relatórios. */
   var verRemun=edInline;
   if($("pd_secTrio"))$("pd_secTrio").hidden=!verRemun;
-  var papeis=[{p:"Prospector",q:p.prospector,f:.2},{p:"Vendedor",q:p.vendedor,f:.6},
-    {p:"Instalador",q:p.instalador||p.vendedor,f:.2}];
+  /* v672: os papeis e os % saem da divisaoDaVenda (no pedido de OS novo a divisao e outra) */
+  var papeis=divisaoDaVenda(p).partes.map(function(x){return {p:x.n,q:x.quem,f:x.f,pct:x.pct,prest:x.prestador};});
   var tb=$("pd_trio");tb.innerHTML="";
   papeis.forEach(function(x){
     var antes=p.base*x.f,depois=r.base*x.f,mudou=Math.abs(antes-depois)>=0.005;
     var at=x.q?colabAtivo(x.q):false;
-    if(x.p==="Instalador"&&ehInstPrestador(p)){
+    if(x.prest){
       tb.innerHTML+="<tr><td>"+x.p+"</td><td>"+esc(x.q)+'</td><td class="num">—</td><td class="num">não vai para ninguém</td>'+
         '<td><span class="pill p-mut">prestador</span></td></tr>';
       return;
     }
     tb.innerHTML+="<tr><td>"+x.p+"</td><td>"+esc(x.q||"—")+"</td>"+
-      '<td class="num">'+(x.f*100)+"%</td>"+
+      '<td class="num">'+x.pct+"%</td>"+
       '<td class="num">'+BRL(antes)+(mudou?' <span class="pill p-warn">→ '+BRL(depois)+"</span>":"")+"</td>"+
       "<td>"+(x.q?(at?'<span class="pill p-ok">ativo</span>':'<span class="pill p-mut">inativo</span>'):'<span class="pill p-mut">—</span>')+"</td></tr>";
   });
@@ -69236,9 +69627,18 @@ function ligarPedDet(){
   on("pd_reabrir",function(){abrirReabertura(p);});
   on("pd_nfiscal",function(){abrirNotaFiscalPedido(p);});
   on("pd_cancelar",async function(){
-    var motivo=prompt("Cancelar o pedido "+p.numero+".\n\nPor quê? (fica registrado)");
+    /* v671: salário do mês já pago com este desconto → só o Administrador, com motivo */
+    var salPg=cobrancaComSalarioPago(p);
+    if(salPg&&!ehAdministrador()){
+      toast("O salário de "+rotuloComp(compDescFolha(p))+" já foi pago com este desconto — fale com o Administrador.");return;}
+    var motivo=prompt(salPg
+      ? "O salário de "+rotuloComp(compDescFolha(p))+" já foi pago com este desconto.\n\nCancelar o pedido "+p.numero+
+        " mesmo assim? Escreva o motivo (obrigatório, fica registrado com o seu nome)."
+      : "Cancelar o pedido "+p.numero+".\n\nPor quê? (fica registrado)");
     if(motivo===null)return;
-    var pagos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status==="pago";});
+    if(salPg&&String(motivo).trim().length<3){toast("Escreva o motivo do cancelamento.");return;}
+    /* a parcela "Descontado na folha" não é dinheiro recebido: não entra no aviso do caixa */
+    var pagos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status==="pago"&&!tituloDescFolha(t);});
     if(pagos.length&&!confirm(pagos.length+" parcela(s) já foram recebidas. "+
       "Cancelar assim mesmo? Os recebimentos ficam no caixa e você precisa lançar a devolução na mão.")){return;}
     await cancelarPedido(p,motivo);
@@ -69490,8 +69890,10 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     else registrarEvento(p,"Recebimento aprovado antes da instalação: o estoque baixa quando a instalação for concluída.");
     /* 3. parcelas no Contas a Receber, com o caixa de destino (venda antiga já tinha) */
     var parcelas=titulos.filter(function(t){return t.pedidoId===p.id&&t.status!=="cancelado";});
-    if(!parcelas.length)parcelas=await gerarReceberDoPedido(p);
+    if(!parcelas.length)parcelas=await gerarReceberDoPedido(p,pagoEm||p.pagoEm);
     for(var i=0;i<parcelas.length;i++){
+      /* v671: a parcela descontada na folha NUNCA recebe caixa (nem o padrão) */
+      if(parcelas[i].descontadoFolha)continue;
       if(caixaId&&parcelas[i].status==="aberto"&&!parcelas[i].caixaId){
         parcelas[i].caixaId=caixaId;await grava("titulos",parcelas[i]);}
     }
@@ -69554,7 +69956,9 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
       " em "+(ants.map(function(t){return (caixas.filter(function(z){return z.id===t.caixaId;})[0]||{}).nome||"conta não informada";})
         .filter(function(v,i,l){return l.indexOf(v)===i;}).join(", "))):"";
     toast("Pedido "+p.numero+" aprovado · estoque de "+nomeLocal(loc)+" baixado · "+
-      parcelas.length+" parcela(s) no Contas a Receber"+txtAnt+
+      (pedidoDescontoFolha(p)
+        ? "desconto de "+BRL(p.total)+" no salário de "+(p.vendedor||"—")+" em "+rotuloComp(comp(p.aprovadoEm||hojeISO()))+" (sem caixa)"
+        : parcelas.length+" parcela(s) no Contas a Receber")+txtAnt+
       (nRec?" · "+nRec+" recebimento(s) de PIX/dinheiro já no caixa":"")+
       (rman.trocas?" · manutenção periódica baixada em "+rman.trocas+" aparelho"+(rman.trocas===1?"":"s"):"")+
       /* resultado da troca de aparelho com plano (regra do Wagner, 16/09) */
@@ -69615,7 +70019,9 @@ function htmlVendaCompletaDesc(p){
   return '<div class="sect"><p class="sect-t">Venda completa · pedido '+esc(p.numero)+" · "+esc(dataCurta(p.data))+(p.hora?" "+esc(p.hora):"")+"</p>"+
     '<div class="note"><b>Cliente:</b> '+esc(p.cliente||"—")+(c.doc?" · "+esc(c.doc):"")+(c.tel?" · "+esc(c.tel):"")+
       (c.cidade?" · "+esc(c.cidade)+(c.uf?"/"+esc(c.uf):""):"")+
-      "<br><b>Prospector:</b> "+esc(p.prospector||"—")+" · <b>Vendedor:</b> "+esc(p.vendedor||"—")+" · <b>Instalador:</b> "+esc(p.instalador||p.vendedor||"—")+"</div>"+
+      /* v672: os papeis saem da divisaoDaVenda — no pedido de OS novo a divisao e outra */
+      "<br>"+divisaoDaVenda(p).partes.map(function(x){
+        return "<b>"+esc(x.n)+" ("+x.pct+"%):</b> "+esc(x.quem||"—");}).join(" · ")+"</div>"+
     '<div class="tw"><table><thead><tr><th>Produto</th><th class="num">Qtd</th><th class="num">Unitário</th><th class="num">Total</th></tr></thead><tbody>'+
     (p.itens||[]).map(function(i){
       return "<tr><td>"+esc(i.nome)+'<div class="t-sub">'+esc(i.cod||"")+(i.serie?" · série "+esc(i.serie):"")+(i.garantia?" · garantia "+esc(i.garantia):"")+"</div></td>"+
@@ -69690,7 +70096,10 @@ function previaAutDesconto(){
   $("da_alerta").innerHTML="";
   $("da_previa").innerHTML='<div class="note ok"><b>'+esc(nomeTabelaDesc(descAutFator))+":</b> a venda conta "+BRL(conta)+
     " na comissão, nas metas e na folha ("+BRL(r.depAbaixo)+" abaixo da tabela × "+Math.round(descAutFator*100)+"%"+
-    (r.dep-r.depAbaixo>0.004?" + "+BRL(r.dep-r.depAbaixo)+" dos demais itens":"")+"). Vendedor (60%): "+BRL(conta*.6)+".</div>";
+    (r.dep-r.depAbaixo>0.004?" + "+BRL(r.dep-r.depAbaixo)+" dos demais itens":"")+"). "+
+    /* v672: a divisao vem da divisaoDaVenda, e no pedido de OS novo nao ha vendedor com 60% */
+    divisaoDaVenda(p).partes.map(function(x){
+      return esc(x.n)+" ("+x.pct+"%): "+(x.prestador?"nao vai para ninguem":BRL(conta*x.f));}).join(" · ")+".</div>";
 }
 async function autorizarDesconto(p,fator){
   if(!pode("aprovarDesconto")){toast("Só quem aprova venda abaixo da tabela autoriza o desconto.");return false;}
@@ -74317,19 +74726,48 @@ function textoLinkAssinatura(p){
   return textoZap("linkass",varsBaseZap({nome:(p&&p.cliente)||""},{numero:p?p.numero:"",link:lkUrl}),arguments[1]);
 }
 /* o cliente assinou? a assinatura entra no pedido e vale em todos os De Acordo */
-async function aplicarAssinaturasRecebidas(avisar){
+/* v674 (11/12, regra dele: a assinatura do link nunca pode se perder). Antes: partia da cópia da
+   MEMÓRIA (podia estar velha e regravava o pedido inteiro por cima), não ligava "assinado",
+   gravava com a grava() que engole o erro — e marcava o link como recebido mesmo com a gravação
+   recusada, ou com o pedido fora da memória do aparelho: a assinatura nunca mais entrava.
+   Agora: o pedido é LIDO DO BANCO na hora; imagem, dados do link e assinado=true vão numa
+   gravação só, conferida (gravaConf); o link só é marcado como recebido depois de o pedido
+   estar gravado. Não leu ou não gravou: o link fica para a próxima vez. Uma rodada por vez. */
+var aplicandoAssLink=null;
+function aplicarAssinaturasRecebidas(avisar){
+  if(aplicandoAssLink)return aplicandoAssLink;
+  aplicandoAssLink=aplicarAssinaturasRecebidas__corpo(avisar);
+  aplicandoAssLink.then(function(){aplicandoAssLink=null;},function(){aplicandoAssLink=null;});
+  return aplicandoAssLink;
+}
+async function aplicarAssinaturasRecebidas__corpo(avisar){
   if(!modoBanco()||!db||!db.assinaturasNovas)return 0;
   var n=0;
   try{
     var lista=await db.assinaturasNovas();
     for(var i=0;i<lista.length;i++){
-      var a=lista[i],p=pedPorId(a.pedido_id);
+      var a=lista[i],p=null;
+      try{
+        var g=await col("pedidos").doc(a.pedido_id).get();
+        if(g&&g.exists){p=g.data()||null;if(p)p.id=a.pedido_id;}
+      }catch(eL){console.warn("assinatura do link: não li o pedido",a.pedido_numero,eL);continue;}
+      /* o pedido não existe mais no banco: não há onde aplicar (como antes) */
       if(!p){try{await db.marcarAssinaturaAplicada(a.token);}catch(e0){}continue;}
-      p.assinaturaImg=a.assinatura;
+      /* outro aparelho já aplicou e não chegou a marcar o link: só marca */
+      if(p.assinaturaImg===a.assinatura&&p.assinado===true&&p.assinaturaLink&&p.assinaturaLink.token===a.token){
+        try{await db.marcarAssinaturaAplicada(a.token);}catch(e0b){}continue;}
+      p.assinaturaImg=a.assinatura;p.assinado=true;
       p.assinaturaLink={quando:a.assinado_em,nome:a.assinante_nome||"",doc:a.assinante_doc||"",token:a.token};
       if(p.alteradaAposAssinatura)delete p.alteradaAposAssinatura;
       registrarEvento(p,"Cliente assinou pelo link enviado"+(a.assinante_nome?" ("+a.assinante_nome+")":""));
-      try{await grava("pedidos",p);await db.marcarAssinaturaAplicada(a.token);n++;}catch(e1){}
+      try{await gravaConf("pedidos",p);}
+      catch(eG){console.warn("assinatura do link: o pedido não foi gravado — fica para a próxima vez",a.pedido_numero,eG);continue;}
+      /* a memória do aparelho fica igual ao banco — no MESMO objeto, para a tela aberta com ele
+         também ter a assinatura */
+      var mem=pedPorId(a.pedido_id);
+      if(mem&&mem!==p)Object.keys(p).forEach(function(k){mem[k]=p[k];});
+      try{await db.marcarAssinaturaAplicada(a.token);}catch(e1){}
+      n++;
     }
   }catch(e){return 0;}
   if(n){
@@ -75165,6 +75603,25 @@ function pedirDataPagamento(p){
       $("pg_ok0").onclick=function(){m.hidden=true;fim({data:(p.pagoEm||p.data||hojeISO()),caixas:{}});};
       return;
     }
+    /* v671: a cobrança da diferença da contagem — não entra dinheiro: é desconto no salário */
+    if(pedidoDescontoFolha(p)){
+      var dqA=p.pagoEm||hojeISO();
+      m.innerHTML='<div class="box" style="width:min(560px,100%)"><h3>Aprovar o desconto no salário · pedido '+esc(p.numero)+"</h3>"+
+        '<div class="sub">'+esc(donoDaCobrancaFolha(p)||p.cliente||"")+" · "+BRL(p.total)+
+          (p.contagemNumero?" · contagem nº "+esc(p.contagemNumero):"")+"</div>"+
+        '<div class="note ok" style="margin-top:14px" id="pg_descFolha"><b>Desconto no salário de '+
+          esc(donoDaCobrancaFolha(p)||"—")+": "+BRL(p.total)+".</b><br>"+
+        "Não entra dinheiro no caixa: a parcela nasce quitada como <b>Descontado na folha</b>, sem caixa, "+
+        "e o desconto entra em <b>Remunerações de "+esc(rotuloComp(comp(dqA)))+"</b>. "+
+        "Ao aprovar, a peça baixa do estoque de "+esc(textoLocaisBaixa(p))+
+        ". Este pedido não conta em faturamento, meta, comissão nem no Dashboard.</div>"+
+        '<div class="actions"><button class="btn" type="button" id="pg_okDF">Aprovar</button>'+
+        '<button class="btn mut" type="button" id="pg_naoDF">Cancelar</button></div></div>';
+      m.hidden=false;
+      $("pg_naoDF").onclick=function(){m.hidden=true;fim(null);};
+      $("pg_okDF").onclick=function(){m.hidden=true;fim({data:dqA,caixas:{}});};
+      return;
+    }
     m.innerHTML='<div class="box" style="width:min(560px,100%)"><h3>Aprovar o recebimento · pedido '+esc(p.numero)+"</h3>"+
       '<div class="sub">'+esc(p.cliente||"")+" · "+BRL(p.total)+" · pedido de "+esc(dataCurta(p.data))+"</div>"+
       '<div class="fld" style="margin-top:14px"><label for="pg_data">Data em que o cliente pagou <span class="req">*</span></label>'+
@@ -75569,11 +76026,11 @@ function checarPendencias(){
     " · você entra como "+(meu?meu.papel:"—");
   $("au_motivo").innerHTML="<b>"+esc(r.por)+" pediu a reabertura em "+esc(dataBR(r.quando))+".</b><br>"+esc(r.motivo);
   var tb=$("au_impacto");tb.innerHTML="";
-  [{p:"Prospector",q:p.prospector,f:.2},{p:"Vendedor",q:p.vendedor,f:.6},
-   {p:"Instalador",q:p.instalador||p.vendedor,f:.2}].forEach(function(x){
+  /* v672: a divisao vem da divisaoDaVenda */
+  divisaoDaVenda(p).partes.map(function(x){return {p:x.n,q:x.quem,f:x.f,pct:x.pct,prest:x.prestador};}).forEach(function(x){
     var eu=(x.q===usuarioAtual);
     tb.innerHTML+="<tr><td>"+x.p+"</td><td>"+esc(x.q||"—")+(eu?' <span class="pill p-acc">você</span>':"")+"</td>"+
-      '<td class="num">'+((x.p==="Instalador"&&ehInstPrestador(p))?"não vai para ninguém":BRL(p.base*x.f))+"</td></tr>";
+      '<td class="num">'+(x.prest?"não vai para ninguém":BRL(p.base*x.f))+"</td></tr>";
   });
   $("au_estoque").textContent="Estoque envolvido: "+
     (p.itens||[]).reduce(function(a,i){return a+(i.qtd||1);},0)+" unidade(s) na responsabilidade de "+
