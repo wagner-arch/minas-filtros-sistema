@@ -2240,6 +2240,7 @@ tr.cf-nb>td{background:color-mix(in srgb,var(--crit) 8%,transparent)}
 .ap-meta-v{font-size:24px;font-weight:800;margin:4px 0 6px;word-break:break-word}
 .ap-meta-v small{font-size:14px;font-weight:600;color:var(--ap-ink2)}
 .ap-meta-s{font-size:13px;font-weight:700;margin-top:6px}
+.ap-meta-sem .ap-meta-s{color:var(--ap-ink2);font-weight:600}
 .ap-tw{overflow-x:auto;-webkit-overflow-scrolling:touch;max-width:100%}
 .ap-tab{width:100%;border-collapse:collapse;font-size:14px;min-width:640px}
 .ap-tab th{background:#eef1f7;text-align:left;padding:8px 10px;font-size:12.5px;white-space:nowrap}
@@ -56530,7 +56531,7 @@ function renderCfgMetas(){
   var m=metas[n]||{},s=m.semana||{};
   $("cm_hab").checked=!m.desabilitado;
   META_LINHAS.forEach(function(l){
-    $("cm_"+l.k).value=m[l.k]||"";$("cm_"+l.k+"_sem").value=s[l.k]||"";
+    $("cm_"+l.k).value=fmtCampoMeta(l,m[l.k]);$("cm_"+l.k+"_sem").value=fmtCampoMeta(l,s[l.k]);   /* v679: "10.000,00" */
     $("cm_"+l.k+"_on").checked=!(m.off&&m.off[l.k]);});
   if($("cm_anivModo")){$("cm_anivModo").value=(+m.anivPct>0)?"pct":"qtd";$("cm_anivPct").value=(+m.anivPct>0)?m.anivPct:"";}
   function chips(id,chave){
@@ -56555,7 +56556,8 @@ function renderCfgMetas(){
 function montarLinhasMetas(){
   var w=$("cm_linhas");if(!w||w.__pronto)return;w.__pronto=true;
   w.innerHTML=META_LINHAS.map(function(l){
-    var st=l.moeda?'type="text" inputmode="decimal"':'type="number" min="0" step="1"',rs=l.moeda?" (R$)":"";
+    /* v679: texto nos dois tipos — o campo numérico do navegador não aceita "1.000" (ponto de milhar) */
+    var st=l.moeda?'type="text" inputmode="decimal" placeholder="0,00"':'type="text" inputmode="numeric"',rs=l.moeda?" (R$)":"";
     return '<div class="cm-l" id="cm_l_'+l.k+'">'+
       '<label class="cm-n"><input type="checkbox" id="cm_'+l.k+'_on"><span><b>'+esc(l.n)+"</b>"+
         (l.k==="faturamento"?"<br><small>valor depreciado pela forma de pagamento, dividido pela posição</small>":"")+"</span></label>"+
@@ -56573,10 +56575,55 @@ function montarLinhasMetas(){
   $("cm_hab").onchange=espelhoMetas;
   if($("cm_anivModo")){$("cm_anivModo").onchange=espelhoMetas;$("cm_anivPct").oninput=espelhoMetas;}
 }
+/* ===== NÚMERO DA META NO FORMATO BRASILEIRO (v679, 11/12) =====
+   Ponto é milhar e vírgula é decimal: "10000", "10.000", "10.000,00", "10000,5" e "R$ 10.000,00".
+   A leitura é a do sistema (numMF); só "1.000.000" (mais de um ponto, sem vírgula) é tratado antes,
+   porque o numMF leria 1.000. Negativo ou inválido = 0. */
+function lerNumMeta(t,moeda){
+  var s=String(t==null?"":t).trim();
+  if(!s)return 0;
+  if(s.indexOf(",")<0&&/^[^0-9]*\d{1,3}(\.\d{3}){2,}[^0-9]*$/.test(s))s=s.replace(/\./g,"");
+  var n=numMF(s);
+  if(!isFinite(n)||n<0)n=0;
+  return moeda?Math.round(n*100)/100:n;
+}
+function fmtCampoMeta(l,v){v=+v||0;if(!(v>0))return "";return l.moeda?brMF(v,2):brMF(v,0);}
+/* antes de salvar: quantidade só inteira; faturamento abaixo de R$ 100,00 pede confirmação (não bloqueia) */
+function conferirFormMetas(f){
+  var naoInt=[],baixas=[];
+  META_LINHAS.forEach(function(l){
+    if(l.moeda){
+      [["sem","da semana"],["mes","do mês"]].forEach(function(x){var v=f[x[0]][l.k];if(v>0&&v<100)baixas.push({rot:x[1],v:v});});
+    }else [["sem","da semana"],["mes","do mês"]].forEach(function(x){var v=f[x[0]][l.k];if(v!==Math.floor(v))naoInt.push(l.n+" "+x[1]);});
+  });
+  return {naoInt:naoInt,baixas:baixas};
+}
+function perguntarMetaBaixa(baixas){
+  return new Promise(function(fim){
+    var m=$("cmConfModal");
+    if(!m){m=document.createElement("div");m.className="modal";m.id="cmConfModal";m.hidden=true;document.body.appendChild(m);}
+    m.innerHTML='<div class="box"><h3>Confira a meta de faturamento</h3>'+
+      baixas.map(function(b){return '<p class="big-q">Meta de faturamento '+esc(b.rot)+" de <b>"+esc(BRL(b.v))+"</b> — está certo?</p>";}).join("")+
+      '<div class="actions"><button class="btn ghost" type="button" id="cmConfCorrigir">Corrigir</button>'+
+      '<button class="btn" type="button" id="cmConfOk">Confirmar</button></div></div>';
+    m.hidden=false;
+    function sai(v){m.hidden=true;fim(v);}
+    $("cmConfOk").onclick=function(){sai(true);};
+    $("cmConfCorrigir").onclick=function(){sai(false);};
+  });
+}
+async function podeSalvarMetas(f){
+  var c=conferirFormMetas(f);
+  if(c.naoInt.length){toast("Use número inteiro em: "+c.naoInt.join(", ")+".");return false;}
+  if(c.baixas.length&&!(await perguntarMetaBaixa(c.baixas)))return false;
+  return true;
+}
+window.__metasFormMF={ler:function(){return lerFormMetas();},num:lerNumMeta,conferir:conferirFormMetas};
 function lerFormMetas(){
   var f={hab:$("cm_hab").checked,mes:{},sem:{},off:{}};
   META_LINHAS.forEach(function(l){
-    function num(id){var v=$(id).value;return (l.moeda?parseFloat(v):parseInt(v,10))||0;}
+    /* v679 (11/12, defeito achado por ele): parseFloat("10.000") dava 10 — agora o formato brasileiro */
+    function num(id){return lerNumMeta($(id).value,l.moeda);}
     f.mes[l.k]=num("cm_"+l.k);f.sem[l.k]=num("cm_"+l.k+"_sem");
     if(!$("cm_"+l.k+"_on").checked)f.off[l.k]=true;});
   f.anivPct=($("cm_anivModo")&&$("cm_anivModo").value==="pct")?Math.max(0,Math.min(100,parseFloat($("cm_anivPct").value)||0)):0;
@@ -57695,14 +57742,22 @@ function apSemanaMetas(j){
   else ref=(h>=j.de&&h<=j.ate)?h:j.ate;
   return janelaDe("semana",ref,ref);
 }
+/* v679 (11/12, regra dele): meta 0, vazia ou desligada = SEM META — não entra em "bateu", no selo nem
+   na animação. Contatos: precisa de PELO MENOS UMA meta de contato > 0 e TODAS as > 0 batidas. */
+function apTemMeta(v){v=+v;return isFinite(v)&&v>0;}
+var AP_LINHAS_FIXAS=["faturamento","vendas","ligTent","msgTent","agendadas"];
 function apMetasDe(n,js){
   if(!n||!metasHabilitadas(n))return null;
   var alvo=metaSemanaDe(n),r=realizadoMetas(n,js.de,js.ate);
-  var linhas=META_LINHAS.filter(function(l){return alvo[l.k]>0;}).map(function(l){
-    return {l:l,feito:+r[l.k]||0,meta:alvo[l.k],ok:(+r[l.k]||0)>=alvo[l.k]};});
-  var cont=["ligTent","msgTent","agendadas"].filter(function(k){return alvo[k]>0;});
-  return {alvo:alvo,real:r,linhas:linhas,
-    fat:alvo.faturamento>0&&(+r.faturamento||0)>=alvo.faturamento,
+  var linhas=META_LINHAS.filter(function(l){return apTemMeta(alvo[l.k]);}).map(function(l){
+    return {l:l,feito:+r[l.k]||0,meta:+alvo[l.k],ok:(+r[l.k]||0)>=+alvo[l.k]};});
+  /* o que aparece no quadro: as linhas da tabela sempre (meta 0 = "sem meta") e as outras com meta */
+  var mostra=META_LINHAS.filter(function(l){return AP_LINHAS_FIXAS.indexOf(l.k)>=0||apTemMeta(alvo[l.k]);}).map(function(l){
+    var tem=apTemMeta(alvo[l.k]);
+    return {l:l,feito:+r[l.k]||0,meta:tem?+alvo[l.k]:0,tem:tem,ok:tem&&(+r[l.k]||0)>=+alvo[l.k]};});
+  var cont=["ligTent","msgTent","agendadas"].filter(function(k){return apTemMeta(alvo[k]);});
+  return {alvo:alvo,real:r,linhas:linhas,mostra:mostra,
+    fat:apTemMeta(alvo.faturamento)&&(+r.faturamento||0)>=+alvo.faturamento,
     cont:cont.length>0&&cont.every(function(k){return (+r[k]||0)>=alvo[k];})};
 }
 function apSeloDados(){return [lojaAtual,pedidos.length,atendimentos.length,produtos.length,MUDOU_DADOS,usuarioAtual].join("|");}
@@ -57805,7 +57860,9 @@ function apMetasHtml(d){
     if(!m||!m.linhas.length){
       h+='<p class="ap-vazio">'+(m===null?"As metas de "+esc(d.quem)+" estão desabilitadas.":"Nenhuma meta da semana cadastrada para "+esc(d.quem)+".")+"</p></div>";
       return h;}
-    h+='<div class="ap-metas">'+m.linhas.map(function(x){
+    h+='<div class="ap-metas">'+m.mostra.map(function(x){
+      if(!x.tem)return '<div class="ap-meta ap-meta-sem"><div class="ap-meta-t">'+esc(x.l.n)+'</div>'+
+        '<div class="ap-meta-v">'+apFmt(x.l,x.feito)+'</div><div class="ap-meta-s">sem meta</div></div>';
       var pct=apPct(x.feito,x.meta),cor=x.ok?"#1a8f55":(pct>=70?"#2f62d8":"#e07b12");
       var falta=Math.max(0,x.meta-x.feito);if(x.l.moeda)falta=Math.round(falta*100)/100;
       return '<div class="ap-meta"><div class="ap-meta-t">'+esc(x.l.n)+'</div>'+
@@ -57819,7 +57876,7 @@ function apMetasHtml(d){
   var cols=[["faturamento","Faturamento"],["vendas","Vendas"],["ligTent","Ligações"],["msgTent","Mensagens"],["agendadas","Agendadas"]];
   var lk={};META_LINHAS.forEach(function(l){lk[l.k]=l;});
   function cel(k,real,alvo){
-    var f=+real[k]||0,a=+alvo[k]||0,ok=a>0&&f>=a;
+    var f=+real[k]||0,a=apTemMeta(alvo[k])?+alvo[k]:0,ok=a>0&&f>=a;
     return '<td class="ap-num'+(ok?" ap-ok":"")+'">'+apFmt(lk[k],f)+'<small> / '+(a>0?apFmt(lk[k],a):"—")+"</small></td>";
   }
   function conv(c,t){return '<td class="ap-num">'+apPct(c,t)+'%<small> · '+apNum(c)+" de "+apNum(t)+"</small></td>";}
@@ -89228,11 +89285,13 @@ function ligar(){
   $("pb_ok").onclick=function(){$("parabensModal").hidden=true;};
   $("cmSalvar").onclick=async function(){
     var n=$("cmQuem").value,f=lerFormMetas();
+    if(!(await podeSalvarMetas(f)))return;   /* v679 */
     metas[n]=metaDoForm(f);
     await gravarMetas();renderCfgMetas();renderMetasOp();renderDash();
     toast(f.hab?"Metas de "+n+" salvas.":"Metas de "+n+" desabilitadas.");};
   $("cmCopiar").onclick=async function(){
-    var n=$("cmQuem").value,base=metaDoForm(lerFormMetas());
+    var f0=lerFormMetas();if(!(await podeSalvarMetas(f0)))return;   /* v679 */
+    var n=$("cmQuem").value,base=metaDoForm(f0);
     EQUIPE.forEach(function(x){metas[x]=JSON.parse(JSON.stringify(base));});
     await gravarMetas();renderCfgMetas();renderMetasOp();renderDash();
     toast("Metas de "+n+" copiadas para os "+EQUIPE.length+" colaboradores ativos.");};
