@@ -888,6 +888,68 @@
       return fazerDocSnap(idConfigVisivel(colecao, id), r.data.data, true);
     }
 
+    /* TRAVA DA ASSINATURA DO PEDIDO (v674, 11/12, regra dele: "nenhuma gravação de pedido pode
+       apagar ou desligar uma assinatura já aplicada"). A gravação do pedido é o documento INTEIRO,
+       e uma tela aberta antes de o cliente assinar pelo link (ou com a memória ainda velha) segura
+       uma cópia SEM a assinatura — salvar essa cópia apagava a assinatura no banco. Aqui, se a
+       cópia não traz a imagem, a assinatura do banco (imagem, "assinado pelo link" e a marca)
+       é devolvida antes de gravar. Com imagem, a marca "assinado" vai sempre ligada.
+       Mesmo molde da trava dos anexos do cliente: fica no adapter para cobrir os ~50 pontos que
+       gravam pedido e qualquer caminho novo. Não deu para ler: não se grava por cima.
+       Hoje NÃO existe caminho que tire uma assinatura (pedido alterado depois de assinado mantém
+       a assinatura e ganha "alteradaAposAssinatura"). Um caminho próprio, se um dia existir,
+       grava junto o campo assinaturaRetirada = {por, quando, motivo} — e só ele passa por aqui. */
+    async function protegerAssinaturaPedido(corpo, obj, idFinal) {
+      if (corpo.assinaturaImg) { corpo.assinado = true; if (obj && typeof obj === "object") obj.assinado = true; return; }
+      if (corpo.assinaturaRetirada) return;
+      var atual = null, link = null;
+      try {
+        var snap = await buscarDoc("pedidos", idFinal);
+        atual = (snap && snap.exists) ? snap.data() : null;
+        /* o pedido do banco também está sem a imagem: o cliente pode ter assinado pelo link e
+           a assinatura ainda não ter entrado (ou ter sido apagada por uma gravação no mesmo
+           instante). A tabela dos links nunca é regravada pelo pedido: ela é a garantia. */
+        if (!atual || !atual.assinaturaImg) {
+          var rl = conferir(
+            await comSessao(function () {
+              return tab("assinaturas_link")
+                .select("token,assinatura,assinante_nome,assinante_doc,assinado_em")
+                .eq("pedido_id", idFinal).eq("status", "assinado")
+                .order("assinado_em", { ascending: false }).limit(1);
+            }),
+            "conferir a assinatura do pedido " + idFinal,
+            false
+          );
+          link = (rl.data && rl.data[0] && rl.data[0].assinatura) ? rl.data[0] : null;
+        }
+      } catch (e) {
+        estourar(ErroBanco("Não deu para conferir a assinatura deste pedido antes de salvar. " +
+          "Tente de novo.", "gravar pedidos/" + idFinal, e));
+      }
+      var volta;
+      if (atual && atual.assinaturaImg) {
+        volta = { assinaturaImg: atual.assinaturaImg, assinado: true };
+        if (atual.assinaturaLink && !corpo.assinaturaLink) volta.assinaturaLink = atual.assinaturaLink;
+        if (atual.alteradaAposAssinatura && !corpo.alteradaAposAssinatura) volta.alteradaAposAssinatura = atual.alteradaAposAssinatura;
+      } else if (link) {
+        volta = { assinaturaImg: link.assinatura, assinado: true,
+          assinaturaLink: { quando: link.assinado_em, nome: link.assinante_nome || "", doc: link.assinante_doc || "", token: link.token } };
+      } else return;
+      /* a tela velha mudou o VALOR de um pedido já assinado: a assinatura fica, e o pedido sai
+         marcado para recoletar, como na edição normal (alteradaAposAssinatura) */
+      if (atual && !volta.alteradaAposAssinatura && !corpo.alteradaAposAssinatura &&
+          Math.round((+atual.total || 0) * 100) !== Math.round((+corpo.total || 0) * 100)) {
+        volta.alteradaAposAssinatura = { quando: new Date().toISOString(), por: "", de: +atual.total || 0,
+          para: +corpo.total || 0, motivo: "valor mudado numa tela aberta antes da assinatura" };
+      }
+      Object.keys(volta).forEach(function (k) {
+        corpo[k] = volta[k];
+        /* a tela que salvou fica igual ao banco (senão a próxima gravação teria de ler de novo) */
+        if (obj && typeof obj === "object") { try { obj[k] = volta[k]; } catch (e2) {} }
+      });
+      try { console.warn("pedido " + (corpo.numero || idFinal) + ": a cópia salva não tinha a assinatura — mantida a do banco"); } catch (e3) {}
+    }
+
     /* -------------------- grava (upsert integral, sem merge) ---------------
        ops.upsert === false força INSERT puro (coleção append-only). As coleções
        de COLECOES_SO_INSERIR já são insert por padrão. */
@@ -926,6 +988,7 @@
             "Tente de novo.", "gravar clientes/" + idFinal, e));
         }
       }
+      if (colecao === "pedidos") await protegerAssinaturaPedido(corpo, obj, idFinal);
 
       var campo = campoLojaDe(colecao);
       var loja = null;
@@ -1733,6 +1796,15 @@
     adapter.gravarJuntos = async function (lista) {
       if (!Array.isArray(lista) || !lista.length) throw new Error("gravarJuntos(): lista vazia.");
       if (lista.length > 1000) throw new Error("gravarJuntos(): no máximo 1.000 registros de uma vez.");
+      /* v674: a mesma trava da assinatura do pedido (protegerAssinaturaPedido) */
+      for (var ip = 0; ip < lista.length; ip++) {
+        var xp = lista[ip];
+        if (xp && xp.colecao === "pedidos" && xp.obj && typeof xp.obj === "object" && ehTexto(xp.obj.id)) {
+          var cp = {};
+          Object.keys(xp.obj).forEach(function (k) { if (xp.obj[k] !== undefined) cp[k] = xp.obj[k]; });
+          await protegerAssinaturaPedido(cp, xp.obj, xp.obj.id);
+        }
+      }
       var vistos = {};
       var linhas = lista.map(function (x) {
         var colecao = x && x.colecao, obj = x && x.obj;

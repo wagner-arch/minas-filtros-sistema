@@ -10794,7 +10794,7 @@ img{max-width:100%}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <!-- banco de dados do teste real (v133, 17/09): Supabase + adaptador que imita o banco antigo -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0/dist/umd/supabase.js"></script>
-<script src="supabase/adapter.js?v=628"></script>
+<script src="supabase/adapter.js?v=674"></script>
 <script>
 (function(){
 "use strict";
@@ -25623,6 +25623,10 @@ function renderAnexosCli(c,rotAba){
 
 /* assinatura */
 var assinaturaFeita=false;
+/* v674: o quadro só tem a assinatura JÁ GUARDADA, redesenhada na edição — ninguém assinou de novo.
+   A edição grava então a imagem original, e não o quadro (que podia ir em branco se a imagem ainda
+   não tivesse carregado). Um traço novo ou o Limpar desligam. */
+var assinaturaSoRedesenhada=false;
 /* a assinatura vai para os documentos da venda: traço escuro sobre fundo transparente
    (no tema escuro o traço sai claro e sumiria no papel) */
 function assinaturaParaDoc(canvasId,feita){
@@ -25639,7 +25643,7 @@ function assinaturaParaDoc(canvasId,feita){
 function limparAssinatura(){
   var c=$("v_sig");if(!c)return;
   var x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);
-  assinaturaFeita=false;$("v_sigStatus").textContent="Assine com o dedo ou com o mouse.";
+  assinaturaFeita=false;assinaturaSoRedesenhada=false;$("v_sigStatus").textContent="Assine com o dedo ou com o mouse.";
 }
 function ligarAssinatura(){
   var c=$("v_sig");if(!c)return;
@@ -25651,6 +25655,7 @@ function ligarAssinatura(){
     return {x:(cx-r.left)*(c.width/r.width),y:(cy-r.top)*(c.height/r.height)};}
   function ini(e){e.preventDefault();cor();desenhando=true;var p=pos(e);x.beginPath();x.moveTo(p.x,p.y);}
   function mov(e){if(!desenhando)return;e.preventDefault();var p=pos(e);x.lineTo(p.x,p.y);x.stroke();
+    assinaturaSoRedesenhada=false;
     if(!assinaturaFeita){assinaturaFeita=true;try{atualizarEtapas();}catch(er){}$("v_sigStatus").textContent="Assinado — será replicado no Pedido, na Garantia Fiduciária e na Declaração.";}}
   function fim(){desenhando=false;}
   c.addEventListener("mousedown",ini);c.addEventListener("mousemove",mov);
@@ -58604,7 +58609,7 @@ function desenharAssinaturaSalva(src){
   var im=new Image();
   im.onload=function(){try{x.drawImage(im,0,0,c.width,c.height);}catch(e){}};
   im.src=src;
-  assinaturaFeita=true;
+  assinaturaFeita=true;assinaturaSoRedesenhada=true;
   var st=$("v_sigStatus");
   if(st)st.textContent="Assinatura do cliente já coletada nesta venda. Para trocar, toque em Limpar e assine de novo.";
   return true;
@@ -58628,7 +58633,7 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   }
   var descAut0=descontoDaAutorizacao(p);   /* antes de trocar os itens (v532) */
   var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
-  var assNova=assinaturaParaDoc();
+  var assNova=assinaturaSoRedesenhada?"":assinaturaParaDoc();
   p.historico=(p.historico||[]);
   p.historico.push({quando:agoraCarimbo(),por:usuarioAtual,
     de:{total:p.total,base:p.base},para:{total:r.total,base:r.base},
@@ -74721,19 +74726,48 @@ function textoLinkAssinatura(p){
   return textoZap("linkass",varsBaseZap({nome:(p&&p.cliente)||""},{numero:p?p.numero:"",link:lkUrl}),arguments[1]);
 }
 /* o cliente assinou? a assinatura entra no pedido e vale em todos os De Acordo */
-async function aplicarAssinaturasRecebidas(avisar){
+/* v674 (11/12, regra dele: a assinatura do link nunca pode se perder). Antes: partia da cópia da
+   MEMÓRIA (podia estar velha e regravava o pedido inteiro por cima), não ligava "assinado",
+   gravava com a grava() que engole o erro — e marcava o link como recebido mesmo com a gravação
+   recusada, ou com o pedido fora da memória do aparelho: a assinatura nunca mais entrava.
+   Agora: o pedido é LIDO DO BANCO na hora; imagem, dados do link e assinado=true vão numa
+   gravação só, conferida (gravaConf); o link só é marcado como recebido depois de o pedido
+   estar gravado. Não leu ou não gravou: o link fica para a próxima vez. Uma rodada por vez. */
+var aplicandoAssLink=null;
+function aplicarAssinaturasRecebidas(avisar){
+  if(aplicandoAssLink)return aplicandoAssLink;
+  aplicandoAssLink=aplicarAssinaturasRecebidas__corpo(avisar);
+  aplicandoAssLink.then(function(){aplicandoAssLink=null;},function(){aplicandoAssLink=null;});
+  return aplicandoAssLink;
+}
+async function aplicarAssinaturasRecebidas__corpo(avisar){
   if(!modoBanco()||!db||!db.assinaturasNovas)return 0;
   var n=0;
   try{
     var lista=await db.assinaturasNovas();
     for(var i=0;i<lista.length;i++){
-      var a=lista[i],p=pedPorId(a.pedido_id);
+      var a=lista[i],p=null;
+      try{
+        var g=await col("pedidos").doc(a.pedido_id).get();
+        if(g&&g.exists){p=g.data()||null;if(p)p.id=a.pedido_id;}
+      }catch(eL){console.warn("assinatura do link: não li o pedido",a.pedido_numero,eL);continue;}
+      /* o pedido não existe mais no banco: não há onde aplicar (como antes) */
       if(!p){try{await db.marcarAssinaturaAplicada(a.token);}catch(e0){}continue;}
-      p.assinaturaImg=a.assinatura;
+      /* outro aparelho já aplicou e não chegou a marcar o link: só marca */
+      if(p.assinaturaImg===a.assinatura&&p.assinado===true&&p.assinaturaLink&&p.assinaturaLink.token===a.token){
+        try{await db.marcarAssinaturaAplicada(a.token);}catch(e0b){}continue;}
+      p.assinaturaImg=a.assinatura;p.assinado=true;
       p.assinaturaLink={quando:a.assinado_em,nome:a.assinante_nome||"",doc:a.assinante_doc||"",token:a.token};
       if(p.alteradaAposAssinatura)delete p.alteradaAposAssinatura;
       registrarEvento(p,"Cliente assinou pelo link enviado"+(a.assinante_nome?" ("+a.assinante_nome+")":""));
-      try{await grava("pedidos",p);await db.marcarAssinaturaAplicada(a.token);n++;}catch(e1){}
+      try{await gravaConf("pedidos",p);}
+      catch(eG){console.warn("assinatura do link: o pedido não foi gravado — fica para a próxima vez",a.pedido_numero,eG);continue;}
+      /* a memória do aparelho fica igual ao banco — no MESMO objeto, para a tela aberta com ele
+         também ter a assinatura */
+      var mem=pedPorId(a.pedido_id);
+      if(mem&&mem!==p)Object.keys(p).forEach(function(k){mem[k]=p[k];});
+      try{await db.marcarAssinaturaAplicada(a.token);}catch(e1){}
+      n++;
     }
   }catch(e){return 0;}
   if(n){
