@@ -4843,6 +4843,7 @@ img{max-width:100%}
         </div>
         <!-- faixa fixa do cliente de teste (21/10) -->
         <div id="pd_testeFaixa"></div>
+        <div id="pd_estPend"></div>
 
         <!-- remuneração: só aparece enquanto o pedido está sendo EDITADO (regra dele, 24/09).
              Na consulta do pedido em aprovação ou fechado fica escondida — o lugar dela é
@@ -5749,6 +5750,8 @@ img{max-width:100%}
         <button class="btn" type="button" id="afRequisitar">+ Requisitar produtos</button>
         <button class="btn ghost" type="button" id="afSeries" hidden>Informar séries do estoque</button>
       </div>
+      <!-- v678: vendas aprovadas com a baixa do estoque pendente (almoxarifado e Administrador) -->
+      <div id="afEstPend"></div>
       <!-- 09/11 (pedido dele): filtros com número, data, ordem, busca, por pessoa e impressão -->
       <div class="afx-chips" id="afFiltros" role="tablist" aria-label="Tipo de demanda"></div>
       <div class="afx-ctrl">
@@ -23925,6 +23928,8 @@ async function gravacaoSeguraCorpo(nome,opc,fn,ctx,args,bt,antes){
       var hm=hmDoInstanteMF(instanteDoRegistro(rep));
       faixaMF("Você já lançou isso"+(hm?" às "+hm:"")+". Confira se ele não foi gravado antes de "+
         "lançar de novo.","ruim",0,
+        /* v678: quem chama pode trocar o botão (ex.: "Lançar mesmo assim", no movimento de caixa) */
+        (opc.acaoRepetido&&typeof opc.acaoRepetido.fn==="function")?{rotulo:opc.acaoRepetido.rotulo,fn:function(){opc.acaoRepetido.fn(rep);}}:
         (typeof opc.ver==="function")?{rotulo:"Ver o lançamento",fn:function(){opc.ver(rep);}}:null);
       return undefined;
     }
@@ -40855,7 +40860,9 @@ window.__confCxMF={casos:ccCasos,marcados:ccMarcados,render:renderConfCx,
   efeito:ccEfeito};
 
 function movExcluido(m){return !!(m&&m.excluido);}
-function movAtivoCx(m){return !!m&&!m.excluido;}
+/* v678: a baixa ESTORNADA também não conta (regra dele): o lançamento fica, marcado, e aparece só no
+   histórico do título — fora do extrato, do saldo, do fluxo e dos relatórios */
+function movAtivoCx(m){return !!m&&!m.excluido&&!m.baixaEstornada;}
 function podeExcluirLancCaixa(quem){
   var pf=perfilDe(quem||usuarioAtual);
   return pf==="Financeiro"||pf==="Administrador";
@@ -42610,10 +42617,12 @@ function linhaTitulo(t,especie){
       /* v604: a nota fiscal (da nota de entrada, da venda ou a desta linha) com o lápis */
       "<td>"+celulaNF(t,null,"titulo")+"</td>"+
       "<td>"+esc(t.centros&&t.centros.length>1?nomeCentrosLanc(t):(ct?ct.nome:"—"))+"</td>";
-  var vh=(t.vencHist||[]).slice(-1)[0];
+  var vh=(t.vencHist||[]).slice(-1)[0],ue=(t.estornos||[]).slice(-1)[0];
   return "<tr><td><div class=\"t-main\">"+esc(dataBR(t.vencimento))+"</div>"+
     (t.status==="pago"?'<div class="t-sub">baixado '+esc(dataBR(t.pagoEm||""))+"</div>":"")+
-    (vh?'<div class="t-sub" data-venchist="'+t.id+'">vencimento mudado de '+esc(dataBR(vh.de))+" por "+esc(vh.por||"")+" em "+esc(vh.quando||"")+"</div>":"")+"</td>"+
+    (vh?'<div class="t-sub" data-venchist="'+t.id+'">vencimento mudado de '+esc(dataBR(vh.de))+" por "+esc(vh.por||"")+" em "+esc(vh.quando||"")+"</div>":"")+
+    /* v678: o histórico do título mostra o último estorno, com quem, quando e o motivo */
+    (ue?'<div class="t-sub tit-estorno">baixa estornada por '+esc(ue.por||"")+" em "+esc(ue.quando||"")+(ue.motivo?": "+esc(ue.motivo):"")+"</div>":"")+"</td>"+
     cols+
     '<td class="num"><b>'+BRL(t.valor)+"</b>"+
       (t.status==="pago"&&Math.abs((+t.valorPago||0)-(+t.valor||0))>=0.01
@@ -42666,26 +42675,66 @@ async function cancelarTituloFin__corpo(id){
   try{await gravaConf("titulos",t);}catch(e){voltarReg(t,antes);toast("Não foi cancelado: "+motivoBanco(e));return false;}
   toast("Título cancelado.");renderReceber();renderPagar();renderFluxo();return true;
 }
-/* estornar: some com os movimentos da baixa (principal, taxa e juros); o restante de um
-   pagamento parcial, ainda em aberto, é cancelado e a parcela volta ao valor de antes */
-function estornarTituloFin(){return travaSalvar("estornarTituloFin",estornarTituloFin__corpo,this,arguments);}
-async function estornarTituloFin__corpo(id){
+/* ---------- 2) ESTORNAR BAIXA (v678, regra dele) ----------
+   · motivo OBRIGATÓRIO, que fica no histórico do título com quem estornou e quando;
+   · NADA é apagado: os lançamentos DA PRÓPRIA BAIXA ficam marcados `baixaEstornada` e saem do extrato,
+     do saldo, do fluxo e dos relatórios (movAtivoCx);
+   · o recebimento feito NA APROVAÇÃO não se estorna aqui (Excluir lançamento ou Devolver ao cliente);
+   · tudo junto ou nada, relendo o título no banco; baixa feita pela Conciliação volta a "não conciliada". */
+var MSG_EST_APROV="Este recebimento entrou no caixa na aprovação da venda e não se estorna por aqui. "+
+  "Se o lançamento está errado ou repetido, use \"Excluir lançamento\" no caixa; se o dinheiro voltou para o cliente, use \"Devolver ao cliente\".";
+function movsDaBaixa(t){
+  return movs.filter(function(x){
+    return x.tituloId===t.id&&movAtivoCx(x)&&!x.recebidoNaAprovacao&&!x.estornoRecebimento;});
+}
+function estornarTituloFin(){return gravacaoSegura("estornarTituloFin",{},estornarTituloFin__corpo,this,arguments);}
+async function estornarTituloFin__corpo(id,motivoDado){
   var t=tituloPorId(id);if(!t||!travaTituloFin(t))return false;
   if(t.status!=="pago"){toast("Só título baixado se estorna.");return false;}
   /* v671: o "Descontado na folha" não passou por caixa nenhum — não há o que estornar */
   if(tituloDescFolha(t)){toast("Esta parcela foi descontada na folha, sem caixa: não há baixa para estornar. Para desfazer, cancele o pedido da cobrança.");return false;}
+  if(t.recebidoNaAprovacao){toast(MSG_EST_APROV);faixaMF(MSG_EST_APROV,"ruim",0);return false;}
   var rest=t.parcialRestanteId?tituloPorId(t.parcialRestanteId):null;
   if(rest&&rest.status==="pago"){toast("O restante deste pagamento parcial já foi baixado. Estorne primeiro o restante.");return false;}
-  if(!confirm("Estornar a baixa de "+(t.descricao||"")+"? O título volta para em aberto e o lançamento sai do caixa."))return false;
-  var ms=movs.filter(function(x){return x.tituloId===t.id;});
-  for(var mi=0;mi<ms.length;mi++){movs.splice(movs.indexOf(ms[mi]),1);await apaga("movs",ms[mi].id);}
-  if(rest&&rest.status==="aberto"){rest.status="cancelado";rest.canceladoPor=usuarioAtual;rest.canceladoEm=agoraCarimbo();
-    rest.canceladoMotivo="estorno da baixa parcial";await grava("titulos",rest);}
-  if(t.valorOriginal!=null)t.valor=t.valorOriginal;
-  ["valorOriginal","parcialRestanteId","taxaBaixa","descontoBaixa","jurosBaixa","jurosPerdoado","jurosSugerido","motivoDiferenca","caixas","pagoNaEntradaNota"].forEach(function(k){delete t[k];});
-  t.status="aberto";t.pagoEm="";t.valorPago=0;t.caixaId="";t.conciliado=false;
-  t.estornos=(t.estornos||[]).concat([{por:usuarioAtual,quando:agoraCarimbo()}]);
-  await grava("titulos",t);
+  var mot=motivoDado!=null?String(motivoDado):prompt("Estornar a baixa de "+(t.descricao||"")+" ("+BRL(t.valorPago||t.valor)+")?\n\n"+
+    "O título volta para em aberto e o lançamento sai do caixa (fica no histórico do título).\n\nPor que estornar?");
+  if(mot===null)return false;
+  mot=String(mot||"").trim();
+  if(mot.length<3){toast("Escreva o motivo do estorno — sem motivo nada é gravado.");return false;}
+  /* RELÊ NO BANCO: o título tem de estar baixado, com a mesma baixa */
+  var fr;
+  try{fr=await lerFrescoFin("titulos",t.id,t);}catch(eF){toast(MSG_SEM_CONFERIR);faixaMF(MSG_SEM_CONFERIR,"ruim",0);return false;}
+  if(!fr||fr.status!=="pago"||String(fr.pagoEm||"")!==String(t.pagoEm||"")||Math.abs((+fr.valorPago||0)-(+t.valorPago||0))>0.004){
+    if(fr)voltarReg(t,fr);
+    renderReceber();renderPagar();
+    var mm="Esta baixa mudou no banco (outra pessoa mexeu). A lista foi atualizada — nada foi gravado.";
+    toast(mm);faixaMF(mm,"ruim",0);return false;
+  }
+  var quando=agoraCarimbo(),ms=movsDaBaixa(t),lista=[],depois=[];
+  ms.forEach(function(m){
+    var mc=copiaReg(m);mc.baixaEstornada=true;mc.baixaEstornadaPor=usuarioAtual;mc.baixaEstornadaEm=quando;mc.baixaEstornadaMotivo=mot;
+    lista.push({colecao:"movs",obj:mc});depois.push(function(){voltarReg(m,mc);});});
+  var rc=null;
+  if(rest&&rest.status==="aberto"){
+    rc=copiaReg(rest);rc.status="cancelado";rc.canceladoPor=usuarioAtual;rc.canceladoEm=quando;rc.canceladoMotivo="estorno da baixa parcial: "+mot;
+    lista.push({colecao:"titulos",obj:rc});depois.push(function(){voltarReg(rest,rc);});
+  }
+  var tc=copiaReg(t);
+  if(tc.valorOriginal!=null)tc.valor=tc.valorOriginal;
+  ["valorOriginal","parcialRestanteId","taxaBaixa","descontoBaixa","jurosBaixa","jurosPerdoado","jurosSugerido","motivoDiferenca","caixas","pagoNaEntradaNota","baixaRef","baixadoPor","baixadoEm"].forEach(function(k){delete tc[k];});
+  tc.status="aberto";tc.pagoEm="";tc.valorPago=0;tc.caixaId="";tc.conciliado=false;
+  tc.estornos=(t.estornos||[]).concat([{por:usuarioAtual,quando:quando,motivo:mot,movs:ms.map(function(m){return m.id;}),
+    valor:+t.valorPago||0,pagoEm:t.pagoEm||""}]);
+  /* baixa feita pela Conciliação: a linha do extrato volta a "não conciliada" */
+  if(t.conciliacao){
+    tc.conciliacoesDesfeitas=(t.conciliacoesDesfeitas||[]).concat([Object.assign({},t.conciliacao,{desfeitaPor:usuarioAtual,desfeitaEm:quando,motivo:"estorno da baixa: "+mot})]);
+    tc.conciliacao=null;
+  }
+  lista.unshift({colecao:"titulos",obj:tc});
+  try{await gravaJuntosConf(lista);}
+  catch(e){avisarRecusaBanco("",e,"O estorno não foi gravado — a baixa continua como estava.");faixaMF(RECUSA_BANCO,"ruim",0);return false;}
+  voltarReg(t,tc);depois.forEach(function(f){f();});
+  avisoVerde("Baixa estornada — o título voltou para em aberto.");
   toast("Baixa estornada — o título voltou para em aberto.");
   renderReceber();renderPagar();renderCaixasMov();renderFluxo();return true;
 }
@@ -42966,7 +43015,11 @@ document.addEventListener("click",function(ev){
   if(p)resolverPendencia(p);
 });
 /* toda venda vira parcelas em contas a receber */
-async function gerarReceberDoPedido(p,dataDesc){
+/* v678: com opc.soMontar a aprovação só MONTA as parcelas (número fixo por pedido, rodada, forma e
+   parcela) e grava tudo junto depois; sem opc, continua como sempre */
+async function gerarReceberDoPedido(p,dataDesc,opc){
+  opc=opc||{};var monta=!!opc.soMontar,ciclo=opc.ciclo||0;
+  function idParc(fi,suf){return monta?("rcb-"+p.id+"-c"+ciclo+"-f"+fi+"-"+suf):uid();}
   var gerados=[],ccVenda=await centroFixo("Venda de produto","Receitas","entrada");
   /* crédito do plano não vira título: o dinheiro entrou quando o plano foi vendido.
      Ele vira o custo de entregar o direito (regra do Wagner, 16/09). */
@@ -42979,9 +43032,10 @@ async function gerarReceberDoPedido(p,dataDesc){
         " · "+(p.creditoPlano.itens||[]).map(function(x){return x.qtd+"× "+x.direito;}).join(", "),
       nomePadrao:"Direito do plano utilizado",centroId:ccPl,pedidoId:p.id,
       creditoPlano:true,semCaixa:true,por:usuarioAtual};
-    movs.push(mvPl);await grava("movs",mvPl);
+    if(monta){mvPl.id="cpl-"+p.id+"-c"+ciclo;(opc.extras=opc.extras||[]).push(mvPl);}
+    else{movs.push(mvPl);await grava("movs",mvPl);}
   }
-  (p.formas||[]).forEach(function(f){
+  (p.formas||[]).forEach(function(f,fi){
     var v=+f.valor||0;if(v<=0)return;
     if(f.tipo===FORMA_CREDITO)return;   /* já tratado acima: não gera parcela a receber */
     if(f.tipo===FORMA_CRED_CLI)return;  /* v608: o crédito do cliente é dinheiro que já entrou */
@@ -43003,7 +43057,7 @@ async function gerarReceberDoPedido(p,dataDesc){
         status:"pago",valorPago:centavos(v),pagoEm:dq,
         descontadoFolha:true,semCaixa:true,baixadoPor:usuarioAtual,baixadoEm:agoraCarimbo(),
         criadoEm:hojeISO()};
-      titulos.push(td);gerados.push(td);return;
+      if(!monta)titulos.push(td);gerados.push(td);return;
     }
     var n=f.parc||1,parcela=Math.round(v/n*100)/100;
     var cxF=caixaDaForma(f.tipo),dias=diasCreditoForma(f.tipo);
@@ -43011,7 +43065,7 @@ async function gerarReceberDoPedido(p,dataDesc){
        Um título só, pelo valor cheio (é o que o cliente pagou no cartão); o que o banco
        credita é o depreciado, e a diferença vira a taxa na conciliação. */
     if(ehAntecipada(f.tipo)){
-      var ta={id:uid(),loja:p.loja,especie:"receber",origem:"pedido",
+      var ta={id:idParc(fi,"a"),loja:p.loja,especie:"receber",origem:"pedido",
         pedidoId:p.id,docRef:"Pedido "+p.numero,clienteId:p.clienteId,pessoa:p.cliente,
         descricao:f.tipo+" · crédito antecipado"+(n>1?" ("+n+"× no cartão)":""),formaTipo:f.tipo,
         centroId:ccVenda,caixaId:(cxF||{}).id||"",
@@ -43019,11 +43073,11 @@ async function gerarReceberDoPedido(p,dataDesc){
         valor:Math.round(v*100)/100,
         parcela:1,totalParcelas:n,antecipada:true,
         status:"aberto",valorPago:0,criadoEm:hojeISO()};
-      titulos.push(ta);gerados.push(ta);return;
+      if(!monta)titulos.push(ta);gerados.push(ta);return;
     }
     var pcF=parcelasCalc(f,p.data);   /* v549 */
     for(var i=1;i<=n;i++){
-      var t={id:uid(),loja:p.loja,especie:"receber",origem:"pedido",
+      var t={id:idParc(fi,"p"+i),loja:p.loja,especie:"receber",origem:"pedido",
         pedidoId:p.id,docRef:"Pedido "+p.numero,clienteId:p.clienteId,pessoa:p.cliente,
         descricao:f.tipo,formaTipo:f.tipo,
         centroId:ccVenda,caixaId:(cxF||{}).id||"",
@@ -43032,13 +43086,13 @@ async function gerarReceberDoPedido(p,dataDesc){
         /* v549: nessas formas, o valor de cada parcela é o da venda (digitado ou repartido) */
         valor:(pcF.length?pcF[i-1].valor:(i===n?Math.round((v-parcela*(n-1))*100)/100:parcela)),
         parcela:i,totalParcelas:n,status:"aberto",valorPago:0,criadoEm:hojeISO()};
-      titulos.push(t);gerados.push(t);
+      if(!monta)titulos.push(t);gerados.push(t);
     }
   });
   /* v606: o que falta da venda com sinal vira o "Saldo da encomenda · pedido N" */
-  try{var ts=await criarTituloSaldoEnc(p);if(ts)gerados.push(ts);}
+  try{var ts=await criarTituloSaldoEnc(p);if(ts){gerados.push(ts);if(monta){var kx=titulos.indexOf(ts);if(kx>=0)titulos.splice(kx,1);}}}
   catch(eS){console.warn("saldo da encomenda",eS);}
-  for(var k=0;k<gerados.length;k++)await grava("titulos",gerados[k]);
+  if(!monta)for(var k=0;k<gerados.length;k++)await grava("titulos",gerados[k]);
   return gerados;
 }
 
@@ -43295,12 +43349,40 @@ function perdaoDaBaixa(v){
   var a_mais=Math.max(0,arred(v-(+bxTit.valor||0)));
   return Math.max(0,arred(bxSug.total-a_mais));
 }
-/* toque duplo nunca grava duas vezes (30/10) */
-function confirmarBaixa(){return travaSalvar("confirmarBaixa",confirmarBaixa__corpo,this,arguments);}
+/* ===== ETAPA 2a DA GRAVAÇÃO SEGURA NO FINANCEIRO (v678, 11/12, plano aprovado por ele) =============
+   Dar baixa, Estornar, Lançar movimento/transferência, Aprovar e Devolver venda:
+   · tudo de um clique grava JUNTO OU NADA (gravaJuntosConf: um comando só, o banco grava tudo ou nada);
+   · antes de gravar RELÊ NO BANCO o que vai mudar (título ainda em aberto, venda ainda na mesma etapa);
+   · o botão trava no clique e a faixa verde/vermelha diz se gravou (gravacaoSegura);
+   · cada lançamento e parcela tem NÚMERO FIXO: tentar de novo depois de uma falha nunca cria um segundo;
+   · nenhuma gravação engole a recusa do banco. */
+/* relê UM registro no banco. Nos roteiros, window.__frescoFinMF faz o papel do banco (o outro aparelho). */
+async function lerFrescoFin(colecao,id,mem){
+  var hkF=window.__frescoFinMF;if(typeof hkF==="function"){
+    var r=hkF(colecao,id);
+    if(r!==undefined)return r?JSON.parse(JSON.stringify(r)):null;
+  }
+  if(db&&modoBanco()){
+    var s=await col(colecao).doc(id).get();
+    return (s&&s.exists)?Object.assign({},s.data(),{id:id}):null;
+  }
+  return mem?copiaReg(mem):null;
+}
+var MSG_SEM_CONFERIR="Não deu para conferir no banco antes de gravar. Confira a internet e tente de novo — nada foi gravado.";
+function falhaFin(idAlerta,texto){
+  var al=idAlerta&&$(idAlerta);
+  if(al)al.innerHTML='<div class="note crit"><b>'+esc(texto)+"</b></div>";
+  faixaMF(texto,"ruim",0);
+  return false;
+}
+/* o número fixo da baixa: o mesmo título, na mesma "rodada" (quantos estornos já teve), dá sempre o mesmo */
+function refBaixa(t){return "bx-"+t.id+"-"+((t.estornos||[]).length);}
+
+/* ---------- 1) DAR BAIXA ---------- */
+function confirmarBaixa(){return gravacaoSegura("confirmarBaixa",{},confirmarBaixa__corpo,this,arguments);}
 async function confirmarBaixa__corpo(){
   var t0=bxTit;if(!t0)return;
   if(!travaTituloFin(t0))return false;
-  /* relê a lista: outra pessoa pode ter baixado enquanto a janela estava aberta */
   if(t0.status!=="aberto"){$("bx_alerta").innerHTML='<div class="note crit"><b>Este título já não está em aberto.</b></div>';return false;}
   var data=$("bx_data").value,cx=$("bx_caixa").value,v=arred(numMF($("bx_valor").value)||0);
   if(!data||!cx||!v){$("bx_alerta").innerHTML='<div class="note crit"><b>Data, caixa e valor são obrigatórios.</b></div>';return;}
@@ -43313,59 +43395,80 @@ async function confirmarBaixa__corpo(){
     if(linhasCx.some(function(l){return !(l.valor>0.004);})){$("bx_alerta").innerHTML='<div class="note crit"><b>Cada caixa precisa de um valor maior que zero</b>, e a soma tem que ser o valor da baixa ('+BRL(v)+").</div>";return false;}
     if(d<-0.005&&bxMotivo==="taxa"){$("bx_alerta").innerHTML='<div class="note crit"><b>Com taxa da operadora use um caixa só.</b></div>';return false;}
   }
+  /* RELÊ NO BANCO: outra pessoa (ou outro aparelho) pode ter baixado ou mudado o título */
+  var fr;
+  try{fr=await lerFrescoFin("titulos",t0.id,t0);}catch(eF){return falhaFin("bx_alerta",MSG_SEM_CONFERIR);}
+  if(!fr||fr.status!=="aberto"||Math.abs((+fr.valor||0)-(+t0.valor||0))>0.004){
+    if(fr)voltarReg(t0,fr);
+    renderReceber();renderPagar();
+    return falhaFin("bx_alerta","Este título mudou no banco"+(fr&&fr.baixadoPor?" (baixado por "+fr.baixadoPor+")":"")+". A lista foi atualizada — nada foi gravado.");
+  }
+  var ref=refBaixa(t0);
+  /* o número fixo já está gravado: a baixa anterior chegou ao banco (a tela é que não soube) */
+  if(movs.some(function(m){return m.id===ref&&movAtivoCx(m);}))
+    return falhaFin("bx_alerta","Esta baixa já está gravada. Atualize a tela antes de baixar de novo.");
   var sug=multaJurosSugeridos(t0,data),perd=perdaoDaBaixa(v),obs=$("bx_obs").value.trim(),quando=agoraCarimbo();
-  var antes=copiaReg(t0),novos=[],restante=null;
-  var principal={id:uid(),loja:lojaAtual,caixaId:cx,data:data,tipo:(rec?"entrada":"saida"),valor:v,hora:agoraHM(),
+  var tc=copiaReg(t0),novos=[],restante=null;
+  var principal={id:ref,loja:lojaAtual,caixaId:cx,data:data,tipo:(rec?"entrada":"saida"),valor:v,hora:agoraHM(),
     descricao:(rec?"Recebimento":"Pagamento")+" · "+(t0.pessoa||t0.descricao||""),
-    centroId:t0.centroId||"",tituloId:t0.id,por:usuarioAtual,obs:obs};
-  t0.status="pago";t0.pagoEm=data;t0.valorPago=v;t0.caixaId=cx;t0.baixadoPor=usuarioAtual;t0.baixadoEm=quando;
-  if(sug.total>0)t0.jurosSugerido={multa:sug.multa,juros:sug.juros,total:sug.total,dias:sug.dias};
-  if(perd>0.005)t0.jurosPerdoado={valor:perd,por:usuarioAtual,quando:quando};
+    centroId:t0.centroId||"",tituloId:t0.id,baixaRef:ref,por:usuarioAtual,obs:obs};
+  tc.status="pago";tc.pagoEm=data;tc.valorPago=v;tc.caixaId=cx;tc.baixadoPor=usuarioAtual;tc.baixadoEm=quando;tc.baixaRef=ref;
+  if(sug.total>0)tc.jurosSugerido={multa:sug.multa,juros:sug.juros,total:sug.total,dias:sug.dias};
+  if(perd>0.005)tc.jurosPerdoado={valor:perd,por:usuarioAtual,quando:quando};
   if(d>0.005){
     /* a mais: o principal entra pelo valor da parcela e a diferença é juros, à parte */
     principal.valor=base;
     var cj=rec?await centroFixo("Juros e multas","Receitas","entrada"):await centroFixo("Juros pagos","Impostos e taxas","saida");
-    novos.push({id:uid(),loja:lojaAtual,caixaId:cx,data:data,tipo:(rec?"entrada":"saida"),valor:d,hora:agoraHM(),
+    novos.push({id:ref+"-j",loja:lojaAtual,caixaId:cx,data:data,tipo:(rec?"entrada":"saida"),valor:d,hora:agoraHM(),
       descricao:(rec?"Juros e multa recebidos":"Juros pagos")+" · "+(t0.pessoa||t0.descricao||""),
-      nomePadrao:(rec?"Juros e multa recebidos":"Juros pagos"),centroId:cj,tituloId:t0.id,jurosDe:t0.id,por:usuarioAtual});
-    t0.jurosBaixa=d;t0.motivoDiferenca="juros";
+      nomePadrao:(rec?"Juros e multa recebidos":"Juros pagos"),centroId:cj,tituloId:t0.id,jurosDe:t0.id,baixaRef:ref,por:usuarioAtual});
+    tc.jurosBaixa=d;tc.motivoDiferenca="juros";
   } else if(d<-0.005){
-    var falta=arred(-d);t0.motivoDiferenca=bxMotivo;
+    var falta=arred(-d);tc.motivoDiferenca=bxMotivo;
     if(bxMotivo==="taxa"){
       /* igual à Conciliação: o caixa recebe o BRUTO e a taxa sai como despesa — uma vez só */
-      if(movs.some(function(m){return m.taxaDe===t0.id;})){voltarReg(t0,antes);$("bx_alerta").innerHTML='<div class="note crit"><b>Esta parcela já tem taxa lançada.</b></div>';return false;}
+      if(movs.some(function(m){return m.taxaDe===t0.id&&movAtivoCx(m);})){$("bx_alerta").innerHTML='<div class="note crit"><b>Esta parcela já tem taxa lançada.</b></div>';return false;}
       principal.valor=base;
       var ct=await centroFixo("Taxa de cartão","Impostos e taxas","saida");
-      novos.push({id:uid(),loja:lojaAtual,caixaId:cx,data:data,tipo:"saida",valor:falta,hora:agoraHM(),
+      novos.push({id:ref+"-t",loja:lojaAtual,caixaId:cx,data:data,tipo:"saida",valor:falta,hora:agoraHM(),
         descricao:"Taxa retida · "+(t0.pessoa||t0.descricao||""),nomePadrao:"Taxa de cartão",centroId:ct,
-        tituloId:t0.id,taxaDe:t0.id,taxaEsperada:arred(base-previstoTitulo(t0)),por:usuarioAtual});
-      t0.taxaBaixa=falta;
+        tituloId:t0.id,taxaDe:t0.id,taxaEsperada:arred(base-previstoTitulo(t0)),baixaRef:ref,por:usuarioAtual});
+      tc.taxaBaixa=falta;
     } else if(bxMotivo==="desconto"){
-      t0.descontoBaixa={valor:falta,por:usuarioAtual,quando:quando};
+      tc.descontoBaixa={valor:falta,por:usuarioAtual,quando:quando};
     } else if(bxMotivo==="parcial"){
-      t0.valorOriginal=base;t0.valor=v;
-      restante=JSON.parse(JSON.stringify(antes));
-      restante.id=uid();restante.valor=falta;restante.status="aberto";restante.valorPago=0;
-      ["pagoEm","baixadoPor","baixadoEm","conciliado","jurosSugerido","jurosPerdoado","vencHist","estornos"].forEach(function(k){delete restante[k];});
+      tc.valorOriginal=base;tc.valor=v;
+      restante=copiaReg(t0);
+      restante.id=ref+"-r";restante.valor=falta;restante.status="aberto";restante.valorPago=0;
+      ["pagoEm","baixadoPor","baixadoEm","conciliado","jurosSugerido","jurosPerdoado","vencHist","estornos","caixas","baixaRef","conciliacao"].forEach(function(k){delete restante[k];});
       restante.restanteDe=t0.id;restante.descricao=(t0.descricao||"")+" · restante";restante.criadoEm=hojeISO();restante.criadoPor=usuarioAtual;
-      t0.parcialRestanteId=restante.id;
+      tc.parcialRestanteId=restante.id;
     }
   }
   if(linhasCx.length>1){
     var div=dividirMovsCaixas([principal].concat(novos),linhasCx);
+    /* o número fixo também em cada pedaço dividido entre caixas */
+    /* a divisão mantém o id do primeiro pedaço e dá um novo aos outros, logo em seguida dele */
+    var base=ref,nPed=1;
+    div.forEach(function(m){
+      if(m.id===ref||m.id===ref+"-j"||m.id===ref+"-t"){base=m.id;nPed=1;}
+      else{nPed++;m.id=base+"-c"+nPed;}});
     principal=div[0];novos=div.slice(1);
-    t0.caixas=linhasCx;
+    tc.caixas=linhasCx;
   }
-  try{
-    await gravaConf("titulos",t0);
-    if(restante){delete restante.caixas;titulos.push(restante);await gravaConf("titulos",restante);}
-    movs.push(principal);await gravaConf("movs",principal);
-    for(var i=0;i<novos.length;i++){movs.push(novos[i]);await gravaConf("movs",novos[i]);}
-  }catch(e){
-    voltarReg(t0,antes);
-    $("bx_alerta").innerHTML='<div class="note crit"><b>A baixa não foi gravada:</b> '+esc(motivoBanco(e))+". Confira e tente de novo.</div>";
+  /* TUDO JUNTO OU NADA: o título, o restante e os lançamentos num comando só */
+  var lista=[{colecao:"titulos",obj:tc}];
+  if(restante)lista.push({colecao:"titulos",obj:restante});
+  [principal].concat(novos).forEach(function(m){lista.push({colecao:"movs",obj:m});});
+  try{await gravaJuntosConf(lista);}
+  catch(e){
+    $("bx_alerta").innerHTML='<div class="note crit"><b>A baixa não foi gravada:</b> '+esc(motivoBanco(e))+". Nada mudou — confira e tente de novo.</div>";
+    faixaMF(RECUSA_BANCO,"ruim",0);
     renderReceber();renderPagar();return false;
   }
+  voltarReg(t0,tc);
+  if(restante)titulos.push(restante);
+  [principal].concat(novos).forEach(function(m){movs.push(m);});
   $("baixaModal").hidden=true;bxTit=null;bxCxs=[];
   /* v606: saldo da encomenda pago → o restante da comissão entra no mês deste pagamento */
   var nCom=0;
@@ -43373,8 +43476,9 @@ async function confirmarBaixa__corpo(){
     try{nCom=await comissaoDoSaldoEnc(t0,data);}
     catch(eCm){setTimeout(function(){toast("Atenção: o restante da comissão do saldo não foi lançado ("+motivoBanco(eCm)+"). Lance como ajuste.");},2600);}
   }
-  toast((linhasCx.length>1?"Baixa registrada em "+linhasCx.length+" caixas.":"Baixa registrada e lançada no caixa.")+(restante?" O restante de "+BRL(restante.valor)+" continua em aberto.":"")+
-    (nCom?" O restante da comissão entrou para "+nCom+(nCom===1?" pessoa":" pessoas")+".":""));
+  var txt=(linhasCx.length>1?"Baixa registrada em "+linhasCx.length+" caixas.":"Baixa registrada e lançada no caixa.")+(restante?" O restante de "+BRL(restante.valor)+" continua em aberto.":"")+
+    (nCom?" O restante da comissão entrou para "+nCom+(nCom===1?" pessoa":" pessoas")+".":"");
+  avisoVerde(txt);toast(txt);
   renderReceber();renderPagar();renderCaixasMov();renderCadCaixas();renderFluxo();
   return true;
 }
@@ -43425,33 +43529,55 @@ function abrirMov(modo){
   $("mv_centro").value="";
   $("movModal").hidden=false;
 }
-/* toque duplo nunca grava duas vezes (30/10) */
-function salvarMov(){return travaSalvar("salvarMov",salvarMov__corpo,this,arguments);}
-async function salvarMov__corpo(){
+/* ---------- 3) LANÇAR MOVIMENTO E TRANSFERÊNCIA (v678) ----------
+   Os dois lados da transferência gravam juntos ou nada. Lançamento IGUAL (mesmo caixa, valor, dia e
+   descrição) da mesma pessoa em até 5 minutos é recusado com "Você já lançou isso" — e a faixa tem
+   o botão "Lançar mesmo assim", que pede confirmação (dois pagamentos iguais no mesmo dia podem ser reais). */
+function chaveMovForm(){
+  var cx=$("mv_caixa").value,data=$("mv_data").value,v=numMF($("mv_valor").value)||0,desc=$("mv_desc").value.trim();
+  if(!cx||!data||!v||!desc)return null;
+  var tipo=mvModo==="transf"?"transf>"+($("mv_dest").value||""):$("mv_tipo").value;
+  return [cx,tipo,centavos(v),data,semAcento(desc).toLowerCase().replace(/\s+/g," ")].join("|");
+}
+function salvarMov(forcar){
+  var ch=forcar===true?null:chaveMovForm();
+  return gravacaoSegura("salvarMov",{colecao:"movs",lista:movs,chave:ch,
+    chaveDe:function(d){return d.chaveLanc||"";},ativo:movAtivoCx,
+    acaoRepetido:{rotulo:"Lançar mesmo assim",fn:function(){
+      if(confirm("Lançar de novo, mesmo igual ao que você acabou de lançar?\n\nDois pagamentos iguais no mesmo dia podem ser reais."))salvarMov(true);}}},
+    salvarMov__corpo,this,[forcar===true]);
+}
+async function salvarMov__corpo(forcar){
   var cx=$("mv_caixa").value,data=$("mv_data").value,v=numMF($("mv_valor").value)||0,desc=$("mv_desc").value.trim();
   if(!cx||!data||!v||!desc){$("mv_alerta").innerHTML='<div class="note crit"><b>Caixa, data, valor e descrição são obrigatórios.</b></div>';return;}
+  var ch=chaveMovForm(),lista=[];
   if(mvModo==="transf"){
     var dest=$("mv_dest").value;
     if(!dest||dest===cx){$("mv_alerta").innerHTML='<div class="note crit"><b>Escolha um caixa de destino diferente.</b></div>';return;}
     var par=uid();
     var s={id:uid(),loja:lojaAtual,caixaId:cx,data:data,tipo:"saida",valor:v,hora:agoraHM(),
-      descricao:"Transferência para "+(caixaPor(dest)||{}).nome+" · "+desc,transfId:par,por:usuarioAtual};
+      descricao:"Transferência para "+(caixaPor(dest)||{}).nome+" · "+desc,transfId:par,chaveLanc:ch,por:usuarioAtual};
     var e={id:uid(),loja:lojaAtual,caixaId:dest,data:data,tipo:"entrada",valor:v,hora:agoraHM(),
-      descricao:"Transferência de "+(caixaPor(cx)||{}).nome+" · "+desc,transfId:par,por:usuarioAtual};
-    movs.push(s);movs.push(e);await grava("movs",s);await grava("movs",e);
-    toast("Transferência de "+BRL(v)+" registrada.");
+      descricao:"Transferência de "+(caixaPor(cx)||{}).nome+" · "+desc,transfId:par,chaveLanc:ch,por:usuarioAtual};
+    lista=[s,e];
   } else {
     if(!$("mv_centro").value){
       $("mv_alerta").innerHTML='<div class="note crit"><b>Escolha o centro de custo.</b> Todo movimento precisa de um — é ele que classifica o valor no fluxo de caixa e na DRE.</div>';
       $("mv_centro").focus();return;}
-    var m={id:uid(),loja:lojaAtual,caixaId:cx,data:data,tipo:$("mv_tipo").value,valor:v,hora:agoraHM(),
+    lista=[{id:uid(),loja:lojaAtual,caixaId:cx,data:data,tipo:$("mv_tipo").value,valor:v,hora:agoraHM(),
       descricao:desc,nomePadrao:($("mv_alerta").__padronizado||""),
-      centroId:$("mv_centro").value,por:usuarioAtual};
-    movs.push(m);await grava("movs",m);
-    toast("Movimento lançado.");
+      centroId:$("mv_centro").value,chaveLanc:ch,por:usuarioAtual}];
   }
+  if(forcar)lista.forEach(function(m){m.lancadoMesmoIgual=true;});
+  /* os dois lados da transferência: juntos ou nada */
+  try{await gravaJuntosConf(lista.map(function(m){return {colecao:"movs",obj:m};}));}
+  catch(eG){return avisarRecusaBanco("mv_alerta",eG,"Nada foi lançado"+(lista.length>1?" (nem a saída nem a entrada)":"")+".");}
+  lista.forEach(function(m){movs.push(m);});
+  var txt=lista.length>1?"Transferência de "+BRL(v)+" registrada.":"Movimento lançado.";
+  avisoVerde(txt);toast(txt);
   $("movModal").hidden=true;
   renderCaixasMov();renderCadCaixas();renderFluxo();
+  return true;
 }
 /* =============== v579 (18/11, regra dele): ABRIR, SANGRIA E FECHAR O CAIXA ===============
    Quem pode: o perfil Financeiro, o Administrador e quem está marcado como responsável por aquele
@@ -50801,9 +50927,19 @@ async function carregarSocios(forca){
 }
 function sociosAtivos(){return (SOCIOS_CFG.lista||[]).filter(function(s){return s&&s.ativo!==false;});}
 /* quem é "da casa" na linha: a própria empresa (CNPJ do cadastro) ou alguém da lista */
+/* v678: com quem foi o lançamento, para achar pelo NOME. Na saída o banco escreve no fim
+   "Transferência Pix <quem pagou>" — e quem pagou somos nós; esse pedaço não é a outra parte. */
+function contraparteDaLinha(l){
+  var d=String((l&&l.desc)||"");
+  return l&&l.valor<0?d.replace(/\bTransfer[eê]ncia\s+Pix\b.*$/i,""):d;
+}
 function internoDaLinha(l){
   var cnpj=String((EMPRESA&&EMPRESA.cnpj)||"").replace(/\D/g,"");
   if(l.doc&&cnpj&&docCasa(l.doc,cnpj))return {nome:(EMPRESA.razao||"a própria empresa"),por:"CNPJ da própria empresa"};
+  var outra=contraparteDaLinha(l);
+  /* sem documento na linha, o nome INTEIRO da própria empresa (razão social do cadastro) também vale
+     (v678: na simulação de novembro o PIX da própria empresa veio só com o nome) */
+  if(!l.doc&&EMPRESA&&EMPRESA.razao&&nomeInteiroNaLinha(outra,EMPRESA.razao))return {nome:EMPRESA.razao,por:"nome da própria empresa"};
   var ss=sociosAtivos();
   for(var i=0;i<ss.length;i++){
     var s=ss[i],rot=(s.tipo==="empresa"?"empresa do grupo":"sócio");
@@ -50812,7 +50948,7 @@ function internoDaLinha(l){
   if(!l.doc){
     /* sem documento na linha, o nome do sócio só vale INTEIRO (as três primeiras palavras dele):
        duas palavras parecidas não bastam para tirar uma linha das vendas */
-    for(var j=0;j<ss.length;j++){if(nomeInteiroNaLinha(l.desc,ss[j].nome))return {nome:ss[j].nome,por:(ss[j].tipo==="empresa"?"empresa do grupo":"sócio")+" (nome)"};}
+    for(var j=0;j<ss.length;j++){if(nomeInteiroNaLinha(outra,ss[j].nome))return {nome:ss[j].nome,por:(ss[j].tipo==="empresa"?"empresa do grupo":"sócio")+" (nome)"};}
   }
   return null;
 }
@@ -50900,7 +51036,7 @@ function pessoaDoMovConcil(m,mapa){
 }
 function pagadorCasa(l,nome,doc){
   if(l.doc&&doc)return docCasa(l.doc,doc);
-  return !!nome&&nomeCasa(l.desc,nome);
+  return !!nome&&nomeCasa(contraparteDaLinha(l),nome);
 }
 function conciliar(){
   var cx=$("cl_caixa").value,tol=Math.max(0,parseInt($("cl_tol").value,10)||0);
@@ -51067,6 +51203,8 @@ function conciliar(){
     var pe=pessoaDoMovConcil(m,mapaCli),forma=(pe.titulo&&pe.titulo.formaTipo)||"";
     if(!cxBanco&&(/dinheiro|esp[eé]cie/i.test(forma)||(!forma&&/dinheiro/i.test(m.descricao||""))))return false;
     if(pe.titulo&&pe.titulo.conciliado)return false;   /* baixado por uma conciliação antiga: o banco já confirmou */
+    /* v678: a entrada que já tem o estorno lançado (o par entrada + estorno se anula) não é sobra */
+    if(m.tituloId&&movs.some(function(x){return x!==m&&x.tituloId===m.tituloId&&movAtivoCx(x)&&x.estornoRecebimento&&x.tipo==="saida";}))return false;
     return true;
   }).sort(function(a,b){return String(a.data).localeCompare(String(b.data));})
     .map(function(m){return {m:m,pe:pessoaDoMovConcil(m,mapaCli),data:m.data,valor:+m.valor||0};});
@@ -51110,7 +51248,7 @@ function casouComConcil(l){
     '<div class="t-sub">'+l.titulos.map(function(t){return esc((t.pessoa||"")+" · "+BRL(t.valor)+" · "+(t.formaTipo||""));}).join("<br>")+"</div>";
   if(l.acao==="titulo")return descTituloConcil(l.match);
   if(l.acao==="jaNoCaixa"){var p=l.pessoa||{};
-    return "Entrada já no caixa · "+esc(dataCurta(l.mov.data))+" · "+BRL(l.mov.valor)+'<div class="t-sub">'+esc(p.nome||l.mov.descricao||"")+
+    return (l.mov.tipo==="saida"?"Saída já no caixa · ":"Entrada já no caixa · ")+esc(dataCurta(l.mov.data))+" · "+BRL(l.mov.valor)+'<div class="t-sub">'+esc(p.nome||l.mov.descricao||"")+
       (p.pedido?" · pedido "+esc(p.pedido.numero):"")+" · lançado por "+esc(l.mov.por||"")+"</div>";}
   if(l.sit==="ja"){var f=l.feita||{titulos:[],movs:[]},c=(f.titulos[0]&&f.titulos[0].conciliacao)||(f.movs[0]&&f.movs[0].conciliadoExtrato)||{};
     return "Já conciliada em "+esc(c.em||"")+" por "+esc(c.por||"")+'<div class="t-sub">'+
@@ -69718,6 +69856,7 @@ function renderPedDet(){
     pedRasc={id:p.id,versao:versaoPedRasc(p),sujo:false,
       itens:JSON.parse(JSON.stringify(p.itens||[])),formas:JSON.parse(JSON.stringify(p.formas||[]))};
   try{faixaTeste("pd_testeFaixa",p,"esta venda");}catch(eT){}   /* v376 */
+  try{avisoEstoquePendentePed(p);}catch(eEp){}   /* v678 */
   var ed=editavel(p),r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);
   /* regra dele (22/09): a ficha do pedido salvo é SÓ LEITURA. Quem quer mudar toca em
      "Editar o pedido" e o pedido volta às sete etapas, com tudo preenchido. O ajuste solto
@@ -70369,7 +70508,7 @@ function htmlCaixasDaVenda(fs){
          :"")+"</div>";
 }
 /* trava contra toque duplo (04/11): gravação em lote, um toque só por vez */
-function aprovarVenda(){return travaSalvar("aprovarVenda",aprovarVenda__corpo,this,arguments);}
+function aprovarVenda(){return gravacaoSegura("aprovarVenda",{},aprovarVenda__corpo,this,arguments);}
 async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
   if(!pode("aprovarFinanceiro")){toast("Só quem tem a permissão de aprovar no financeiro aprova o recebimento.");return false;}
   /* 09/11: a data em que o cliente pagou é obrigatória na aprovação; reaberto, a primeira fica */
@@ -70428,114 +70567,287 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
   if(aprovandoVenda[p.id])return false;
   aprovandoVenda[p.id]=true;
   try{
-    var quem=responsavelVenda(p),loc=localDaVenda(p);
-    /* 1 e 2. baixa no estoque e reposição — v567: só quando a instalação já foi concluída.
-       Com instalação ainda pendente a venda é aprovada normalmente e a baixa fica para a
-       conclusão da instalação (o que vier por último). */
-    var baixou=[];
-    if(podeBaixarPedido(p))baixou=await baixarEstoqueDoPedido(p);
-    else registrarEvento(p,"Recebimento aprovado antes da instalação: o estoque baixa quando a instalação for concluída.");
-    /* 3. parcelas no Contas a Receber, com o caixa de destino (venda antiga já tinha) */
-    var parcelas=titulos.filter(function(t){return t.pedidoId===p.id&&t.status!=="cancelado";});
-    if(!parcelas.length)parcelas=await gerarReceberDoPedido(p,pagoEm||p.pagoEm);
-    for(var i=0;i<parcelas.length;i++){
-      /* v671: a parcela descontada na folha NUNCA recebe caixa (nem o padrão) */
-      if(parcelas[i].descontadoFolha)continue;
-      if(caixaId&&parcelas[i].status==="aberto"&&!parcelas[i].caixaId){
-        parcelas[i].caixaId=caixaId;await grava("titulos",parcelas[i]);}
+    var quem=responsavelVenda(p),loc=localDaVenda(p),dataRec=pagoEm||p.pagoEm||hojeISO();
+    /* v678 — 1) RELÊ NO BANCO o pedido e as parcelas dele. Venda reaberta em outro aparelho: as
+       parcelas saem DO BANCO, nunca da memória da tela (foi o que deixou venda aprovada sem parcela). */
+    var frP,frT;
+    try{frP=await lerFrescoFin("pedidos",p.id,p);frT=await lerTitulosPedidoFresco(p);}
+    catch(eFr){toast(MSG_SEM_CONFERIR);faixaMF(MSG_SEM_CONFERIR,"ruim",0);return false;}
+    if(!frP){toast("O pedido "+p.numero+" não foi achado no banco. Nada foi gravado.");return false;}
+    if(pedidoMudouNoBanco(p,frP)){
+      voltarReg(p,frP);try{render();}catch(eR){}
+      var mP=frP.status==="Aprovada"||frP.aprovado&&!vendaPendente(frP)
+        ?"O pedido "+p.numero+" já foi aprovado"+(frP.aprovadoPor?" por "+frP.aprovadoPor:"")+". A tela foi atualizada — nada foi gravado."
+        :"O pedido "+p.numero+" mudou em outro aparelho. A tela foi atualizada — confira e aprove de novo.";
+      toast(mP);faixaMF(mP,"ruim",0);return false;
     }
-    /* v577: PIX e dinheiro já nascem recebidos, no caixa que o Financeiro escolheu */
-    var nRec=0;
+    /* as decisões sobre o que já estava no caixa (venda reaberta): cada uma com a sua gravação */
     try{await aplicarDecisoesRecebimentos(p,decRec);}catch(eDr){console.warn("decisões dos recebimentos",eDr);}
-    try{nRec=await receberFormasNaAprovacao(p,cxFormas,pagoEm||p.pagoEm||hojeISO());}
-    catch(eRc){console.warn("recebimento no caixa",eRc);}
+    /* 2) MONTA o financeiro inteiro: parcelas (número fixo por pedido, rodada, forma e parcela),
+       caixa de cada parcela, PIX/dinheiro que entra no caixa e o pedido aprovado */
+    var ativos=titulos.filter(function(t){return t.pedidoId===p.id&&t.status!=="cancelado";});
+    var ciclo=frT.filter(function(t){return t.status==="cancelado";}).length,opcG={soMontar:true,ciclo:ciclo};
+    var novas=ativos.length?[]:await gerarReceberDoPedido(p,dataRec,opcG);
+    var copias=ativos.map(copiaReg).concat(novas);
+    copias.forEach(function(t){
+      /* v671: a parcela descontada na folha NUNCA recebe caixa (nem o padrão) */
+      if(t.descontadoFolha)return;
+      if(caixaId&&t.status==="aberto"&&!t.caixaId)t.caixaId=caixaId;});
+    var rec=montarRecebimentosAprovacao(p,copias,cxFormas,dataRec);
+    var pc=copiaReg(p);
+    if(rec.movs.length)registrarEvento(pc,rec.movs.length+" recebimento(s) de PIX/dinheiro lançado(s) no caixa na aprovação");
     /* 4. comissão: entra no mês da primeira aprovação */
-    p.aprovado=true;if(!p.aprovadoEm)p.aprovadoEm=hojeISO();
+    pc.aprovado=true;if(!pc.aprovadoEm)pc.aprovadoEm=hojeISO();
     /* o mês em que a venda conta: o do pagamento, ou o primeiro aberto se aquele já fechou (09/11) */
-    if(!p.pagoEm&&pagoEm){
-      p.pagoEm=pagoEm;p.compConta=mesQueConta(p.loja,comp(pagoEm));
-      registrarEvento(p,"Cliente pagou em "+dataCurta(pagoEm)+" · "+textoMesQueConta(p.loja,pagoEm));
+    if(!pc.pagoEm&&pagoEm){
+      pc.pagoEm=pagoEm;pc.compConta=mesQueConta(pc.loja,comp(pagoEm));
+      registrarEvento(pc,"Cliente pagou em "+dataCurta(pagoEm)+" · "+textoMesQueConta(pc.loja,pagoEm));
     }
-    p.aprovadoPor=usuarioAtual;p.caixaDestino=caixaId||"";
+    pc.aprovadoPor=usuarioAtual;pc.caixaDestino=caixaId||"";
     /* cheque e boleto: quem liberou o crédito fica registrado no pedido */
-    if(vendaPedeCredito(p)&&!p.creditoAprovadoEm){
-      p.creditoAprovadoPor=usuarioAtual;
-      p.creditoAprovadoEm=hojeISO();
-      p.creditoAprovadoHora=agoraHM();
-      p.creditoFormas=formasCreditoDaVenda(p);
-      registrarEvento(p,"Crédito aprovado por "+usuarioAtual+" · "+p.creditoFormas.join(" e "));
+    if(vendaPedeCredito(pc)&&!pc.creditoAprovadoEm){
+      pc.creditoAprovadoPor=usuarioAtual;pc.creditoAprovadoEm=hojeISO();pc.creditoAprovadoHora=agoraHM();
+      pc.creditoFormas=formasCreditoDaVenda(pc);
+      registrarEvento(pc,"Crédito aprovado por "+usuarioAtual+" · "+pc.creditoFormas.join(" e "));
     }
-    /* v606: venda com sinal — a proporção paga fica gravada e vale para comissão, meta e
-       faturamento; o restante entra no mês em que o saldo for pago */
-    if(p.encProporcao==null){
-      var sldE=saldoEncomendaDe(p),totE=+p.total||0;
+    /* v606: venda com sinal — a proporção paga fica gravada e vale para comissão, meta e faturamento */
+    if(pc.encProporcao==null){
+      var sldE=saldoEncomendaDe(pc),totE=+pc.total||0;
       if(sldE>0.009&&totE>0){
-        p.encProporcao=Math.max(0,Math.min(1,centavos(totE-sldE)/totE));
-        registrarEvento(p,"Aprovada com SINAL de "+BRL(centavos(totE-sldE))+" · saldo de "+BRL(sldE)+
+        pc.encProporcao=Math.max(0,Math.min(1,centavos(totE-sldE)/totE));
+        registrarEvento(pc,"Aprovada com SINAL de "+BRL(centavos(totE-sldE))+" · saldo de "+BRL(sldE)+
           " no Contas a Receber · comissão, meta e faturamento entram proporcionais ("+
-          (Math.round(p.encProporcao*1000)/10).toString().replace(".",",")+"%)");
+          (Math.round(pc.encProporcao*1000)/10).toString().replace(".",",")+"%)");
       }
     }
-    p.encerrada=true;p.status="Aprovada";p.devolucaoFin=null;
+    pc.encerrada=true;pc.status="Aprovada";pc.devolucaoFin=null;
+    /* 3) GRAVA TUDO JUNTO OU NADA: parcelas, caixa, PIX/dinheiro e o pedido aprovado */
+    var lista=copias.map(function(t){return {colecao:"titulos",obj:t};})
+      .concat(rec.movs.concat(opcG.extras||[]).map(function(m){return {colecao:"movs",obj:m};}))
+      .concat([{colecao:"pedidos",obj:pc}]);
+    try{await gravaJuntosConf(lista);}
+    catch(eG){
+      var mG="A aprovação do pedido "+p.numero+" NÃO foi gravada ("+motivoBanco(eG)+"). Nada mudou: nem parcelas, nem caixa, nem estoque. Tente de novo.";
+      toast(mG);faixaMF(mG,"ruim",0);return false;
+    }
+    /* na memória, só depois que o banco confirmou */
+    copias.forEach(function(t){var x=tituloPorId(t.id);if(x)voltarReg(x,t);else titulos.push(t);});
+    rec.movs.concat(opcG.extras||[]).forEach(function(m){if(!movs.some(function(y){return y.id===m.id;}))movs.push(m);});
+    voltarReg(p,pc);
+    rec.pix.forEach(function(cx){try{guardarCaixaPix(cx);}catch(eGp){}});
+    var parcelas=copias,nRec=rec.movs.length;
+    /* 4) DEPOIS do financeiro: o estoque (nunca desfaz o financeiro) e as outras rotinas, cada uma
+       com o seu aviso se falhar */
+    var baixou=[],estPend=null;
+    if(podeBaixarPedido(p)){
+      var be=await baixarEstoqueAprovacao(p);baixou=be.baixou||[];
+      if(be.falhou){estPend=be.motivo||"o banco não respondeu";
+        p.estoquePendente={em:agoraCarimbo(),por:usuarioAtual,motivo:estPend};
+        registrarEvento(p,"Estoque pendente: a baixa do estoque falhou na aprovação ("+estPend+"). O financeiro ficou gravado; "+
+          "o almoxarifado ou o Administrador tenta baixar de novo em Demandas do Estoque.");}
+    }
+    else registrarEvento(p,"Recebimento aprovado antes da instalação: o estoque baixa quando a instalação for concluída.");
+    var avisos=[];
+    function aviso(t){avisos.push(t);}
     /* v584: aprovado, o direito é baixado de vez */
-    try{await mudarStatusIndicacoes(p,"usada","indicações baixadas na aprovação");}catch(eMi){console.warn("indicações",eMi);}
+    try{await mudarStatusIndicacoes(p,"usada","indicações baixadas na aprovação");}
+    catch(eMi){aviso("as indicações do pedido "+p.numero+" não foram baixadas ("+motivoBanco(eMi)+")");}
     /* v610: o pedido de acerto abate a dívida do empréstimo */
     try{if(p.entreEmpresas)await abaterAcertoEmprestimo(p);}
-    catch(eAe){console.warn("acerto do empréstimo",eAe);}
+    catch(eAe){aviso("o acerto do empréstimo entre as empresas não foi abatido ("+motivoBanco(eAe)+")");}
     /* v608: o crédito do cliente é baixado na aprovação */
     try{await usarCreditoCliente(p);}
-    catch(eCc){setTimeout(function(){toast("Atenção: o crédito do cliente do pedido "+p.numero+" não foi baixado ("+motivoBanco(eCc)+").");},2600);}
+    catch(eCc){aviso("o crédito do cliente do pedido "+p.numero+" não foi baixado ("+motivoBanco(eCc)+")");}
     /* 05/11: o texto diz de onde a baixa saiu DE VERDADE, e não o estoque do instalador */
     var locsB={};baixou.forEach(function(b){locsB[b.local]=1;});
-    registrarEvento(p,"Recebimento aprovado · "+BRL(p.total)+" · baixa no estoque de "+
-      (baixou.length?Object.keys(locsB).map(nomeLocal).join(", "):textoLocaisBaixa(p)+" (já estava baixado)"));
-    await gravarPedido(p);
+    registrarEvento(p,"Recebimento aprovado · "+BRL(p.total)+" · "+(estPend?"estoque PENDENTE":"baixa no estoque de "+
+      (baixou.length?Object.keys(locsB).map(nomeLocal).join(", "):textoLocaisBaixa(p)+" (já estava baixado)")));
+    try{await gravaConf("pedidos",p);}
+    catch(ePd){aviso("o histórico do pedido "+p.numero+" não foi atualizado ("+motivoBanco(ePd)+") — a aprovação já está gravada");}
     /* v517: frete por conta da loja vira a conta a pagar "Frete do pedido N" */
     try{if(freteLojaDe(p)>0||titulos.some(function(t){return t.freteDoPedidoId===p.id;}))await gerarPagarFreteLoja(p);}
-    catch(eFr){console.warn("frete da loja",eFr);setTimeout(function(){toast("Atenção: a conta a pagar do frete do pedido "+p.numero+" não foi criada ("+motivoBanco(eFr)+"). Lance no Contas a Pagar.");},2500);}
-    /* 5. manutenção periódica: só agora a venda de produto com "Manutenção (dias)" dá baixa na manutenção do aparelho
-       e o aparelho novo entra na lista (regra do Wagner, 14/09) */
+    catch(eFr){aviso("a conta a pagar do frete do pedido "+p.numero+" não foi criada ("+motivoBanco(eFr)+") — lance no Contas a Pagar");}
+    /* 5. manutenção periódica (regra do Wagner, 14/09) */
     var rman={baixadas:0,trocas:0};
-    try{rman=await manutencaoPelaVenda(p);}catch(eM){console.warn(eM);}
+    try{rman=await manutencaoPelaVenda(p);}
+    catch(eM){aviso("a manutenção periódica do pedido "+p.numero+" não foi atualizada ("+motivoBanco(eM)+")");}
     /* antecipadas: dizer em quanto e em que conta o dinheiro cai (regra do Wagner, 18/09) */
     var ants=parcelas.filter(function(t){return t.antecipada;});
     var txtAnt=ants.length?(" · crédito antecipado de "+BRL(ants.reduce(function(a,t){return a+liquidoEsperado(t);},0))+
       " em "+(ants.map(function(t){return (caixas.filter(function(z){return z.id===t.caixaId;})[0]||{}).nome||"conta não informada";})
         .filter(function(v,i,l){return l.indexOf(v)===i;}).join(", "))):"";
-    toast("Pedido "+p.numero+" aprovado · estoque de "+nomeLocal(loc)+" baixado · "+
+    var txtOk="Pedido "+p.numero+" aprovado · "+(estPend?"ESTOQUE PENDENTE":"estoque de "+nomeLocal(loc)+" baixado")+" · "+
       (pedidoDescontoFolha(p)
         ? "desconto de "+BRL(p.total)+" no salário de "+(p.vendedor||"—")+" em "+rotuloComp(comp(p.aprovadoEm||hojeISO()))+" (sem caixa)"
         : parcelas.length+" parcela(s) no Contas a Receber")+txtAnt+
       (nRec?" · "+nRec+" recebimento(s) de PIX/dinheiro já no caixa":"")+
       (rman.trocas?" · manutenção periódica baixada em "+rman.trocas+" aparelho"+(rman.trocas===1?"":"s"):"")+
-      /* resultado da troca de aparelho com plano (regra do Wagner, 16/09) */
       (rman.plano&&rman.plano.para?" · plano "+rman.plano.para.plano+" migrado de "+(rman.plano.de.serie||rman.plano.de.produto||"")+
         " para "+(rman.plano.para.serie||rman.plano.para.produto||"o aparelho novo")+", vigente até "+dataCurta(rman.plano.fim):"")+
-      (rman.plano&&rman.plano.motivo?" · plano não migrado: "+rman.plano.motivo:"")+".");
+      (rman.plano&&rman.plano.motivo?" · plano não migrado: "+rman.plano.motivo:"")+".";
+    if(estPend){
+      var mE="Venda aprovada, mas a baixa do ESTOQUE falhou ("+estPend+"). O financeiro está gravado; o pedido ficou como \"estoque pendente\" "+
+        "e o almoxarifado tenta baixar de novo em Demandas do Estoque.";
+      faixaMF(mE,"ruim",0);toast(mE);
+    } else {avisoVerde(txtOk);toast(txtOk);}
+    avisos.forEach(function(a,i){setTimeout(function(){toast("Atenção: "+a+".");},2600*(i+1));});
+    window.__avisosAprovMF=avisos.slice();
     return true;
   } finally {
     delete aprovandoVenda[p.id];
   }
 }
-async function devolverVenda(p,opc){
+/* o pedido mudou no banco desde que a tela o leu? (aprovado por outro, reaberto, valor ou formas) */
+function pedidoMudouNoBanco(p,fr){
+  if(!fr)return true;
+  if(String(fr.status||"")!==String(p.status||""))return true;
+  if(!!fr.aprovado!==!!p.aprovado&&fr.status==="Aprovada")return true;
+  if(Math.abs((+fr.total||0)-(+p.total||0))>0.004)return true;
+  try{if(JSON.stringify(fr.formas||[])!==JSON.stringify(p.formas||[]))return true;}catch(e){}
+  return false;
+}
+/* as parcelas do pedido, lidas do banco; a memória é atualizada com o que veio */
+async function lerTitulosPedidoFresco(p){
+  var lista=null;
+  var hkT=window.__frescoFinMF;if(typeof hkT==="function"){var r=hkT("titulos?pedido",p.id);if(r!==undefined)lista=JSON.parse(JSON.stringify(r||[]));}
+  if(!lista&&db&&modoBanco()&&typeof db.mudancas==="function"){
+    var desde=somaDias(String(p.data||hojeISO()).slice(0,10),-3)+"T00:00:00";
+    var s=await db.mudancas("titulos",desde,{});
+    lista=((s&&s.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;}).filter(function(t){return t.pedidoId===p.id;});
+  }
+  if(!lista)return titulos.filter(function(t){return t.pedidoId===p.id;}).map(copiaReg);
+  lista.forEach(function(t){var x=tituloPorId(t.id);if(x)voltarReg(x,t);else titulos.push(copiaReg(t));});
+  return lista;
+}
+/* o PIX e o dinheiro que entram no caixa na aprovação — só MONTA (a gravação é a do pedido inteiro).
+   Número fixo: pva-<pedido>-<parcela>-<estornos>, nunca duplica e a reaprovação entra de novo. */
+function montarRecebimentosAprovacao(p,parcelas,cxForm,data){
+  var out={movs:[],pix:[]};if(!cxForm)return out;
+  parcelas.forEach(function(t){
+    var cx=cxForm[t.formaTipo];
+    if(!cx||!ehFormaCaixaNaAprovacao(t.formaTipo))return;
+    if(t.status!=="aberto"||+t.valorPago>0)return;            /* já recebido: nunca duplica */
+    var idMv="pva-"+p.id+"-"+t.id+"-"+((t.estornos||[]).length);
+    if(movs.some(function(m){return m.id===idMv&&movAtivoCx(m);}))return;
+    var quando=agoraCarimbo();
+    t.status="pago";t.pagoEm=data;t.valorPago=arred(+t.valor||0);t.caixaId=cx;
+    t.baixadoPor=usuarioAtual;t.baixadoEm=quando;t.recebidoNaAprovacao=true;
+    out.movs.push({id:idMv,loja:p.loja,caixaId:cx,data:data,tipo:"entrada",valor:arred(+t.valor||0),hora:agoraHM(),
+      descricao:"Recebimento · "+(p.cliente||"")+" · pedido "+p.numero+" · "+t.formaTipo,
+      centroId:t.centroId||"",tituloId:t.id,pedidoId:p.id,recebidoNaAprovacao:true,por:usuarioAtual});
+    if(ehFormaCaixaNaAprovacao(t.formaTipo)==="pix"&&out.pix.indexOf(cx)<0)out.pix.push(cx);
+  });
+  return out;
+}
+/* a baixa do estoque da aprovação: a função de sempre (que já evita baixar duas vezes), contando
+   a falha — `grava` guarda a última recusa em ultimaFalhaGrava */
+async function baixarEstoqueAprovacao(p){
+  var marca=ultimaFalhaGrava;
+  try{
+    if(window.__falhaEstoqueMF)throw new Error("o estoque não respondeu (teste)");
+    var b=await baixarEstoqueDoPedido(p);
+    if(ultimaFalhaGrava&&ultimaFalhaGrava!==marca&&/movest|requisic|serie|equip|custodia/.test(String(ultimaFalhaGrava.colecao||"")))
+      return {baixou:b||[],falhou:true,motivo:ultimaFalhaGrava.motivo||"o banco recusou"};
+    return {baixou:b||[],falhou:false};
+  }catch(e){return {baixou:[],falhou:true,motivo:motivoBanco(e)};}
+}
+/* ---------- "ESTOQUE PENDENTE" (v678, regra dele) ----------
+   A venda fica aprovada; o aviso aparece no pedido e na lista de Demandas do Estoque, para o
+   almoxarifado e o Administrador, com "Tentar baixar de novo" (a mesma baixa, que não baixa duas vezes). */
+function podeResolverEstPend(){var pf=perfilDe(usuarioAtual);return pf==="Administrador"||pf==="Almoxarifado";}
+function pedidosEstoquePendente(){return (pedidos||[]).filter(function(p){return p.loja===lojaAtual&&p.estoquePendente;});}
+function avisoEstoquePendentePed(p){
+  var el=$("pd_estPend");if(!el)return;
+  if(!p||!p.estoquePendente){el.innerHTML="";return;}
+  var e=p.estoquePendente;
+  el.innerHTML='<div class="note crit"><b>Estoque pendente.</b> A venda foi aprovada em '+esc(e.em||"")+" por "+esc(e.por||"")+
+    ", mas a baixa do estoque falhou ("+esc(e.motivo||"")+"). O financeiro está gravado."+
+    (podeResolverEstPend()?' <button class="btn sm" type="button" id="pd_estPendBt">Tentar baixar de novo</button>':" O almoxarifado tenta baixar de novo em Demandas do Estoque.")+"</div>";
+  var bt=$("pd_estPendBt");if(bt)bt.onclick=function(){tentarBaixarEstoquePendente(p.id);};
+}
+function renderEstoquePendente(){
+  var el=$("afEstPend");if(!el)return;
+  var ls=podeResolverEstPend()?pedidosEstoquePendente():[];
+  el.innerHTML=ls.length?'<div class="card"><p class="sect-t">Estoque pendente</p><div class="tw"><table><thead><tr><th>Pedido</th><th>Cliente</th><th>Aprovado</th><th>Motivo</th><th></th></tr></thead><tbody>'+
+    ls.map(function(p){var e=p.estoquePendente;
+      return "<tr><td>"+esc(p.numero)+"</td><td>"+esc(p.cliente||"")+"</td><td>"+esc(e.em||"")+'<div class="t-sub">'+esc(e.por||"")+"</div></td><td>"+esc(e.motivo||"")+"</td>"+
+        '<td class="num"><button class="btn sm" type="button" data-estpend="'+esc(p.id)+'">Tentar baixar de novo</button></td></tr>';}).join("")+
+    "</tbody></table></div></div>":"";
+  Array.prototype.forEach.call(el.querySelectorAll("[data-estpend]"),function(bt){
+    bt.onclick=function(){tentarBaixarEstoquePendente(bt.getAttribute("data-estpend"));};});
+}
+function tentarBaixarEstoquePendente(id){return gravacaoSegura("tentarBaixarEstoquePendente",{},tentarBaixarEstoquePendente__corpo,this,[id]);}
+async function tentarBaixarEstoquePendente__corpo(id){
+  if(!podeResolverEstPend()){toast("Só o almoxarifado ou o Administrador baixa o estoque pendente.");return false;}
+  var p=(pedidos||[]).filter(function(x){return x.id===id;})[0];
+  if(!p||!p.estoquePendente){toast("Este pedido não tem estoque pendente.");return false;}
+  var be=await baixarEstoqueAprovacao(p);
+  if(be.falhou){
+    var m="A baixa do estoque falhou de novo ("+(be.motivo||"")+"). Confira a internet e tente mais tarde.";
+    toast(m);faixaMF(m,"ruim",0);return false;
+  }
+  var antes=copiaReg(p),q=agoraCarimbo();
+  p.estoquePendenteHist=(p.estoquePendenteHist||[]).concat([Object.assign({},p.estoquePendente,{resolvidoPor:usuarioAtual,resolvidoEm:q})]);
+  delete p.estoquePendente;
+  registrarEvento(p,"Estoque pendente resolvido por "+usuarioAtual+": a baixa do estoque foi feita.");
+  try{await gravaConf("pedidos",p);}
+  catch(e){voltarReg(p,antes);toast("O estoque baixou, mas o pedido não foi atualizado ("+motivoBanco(e)+"). Tente de novo: a baixa não se repete.");return false;}
+  avisoVerde("Estoque do pedido "+p.numero+" baixado.");toast("Estoque do pedido "+p.numero+" baixado.");
+  try{renderEstoquePendente();}catch(eR){}
+  try{if(pedAberto===p)renderPedDet();}catch(eD){}
+  return true;
+}
+window.__estPendMF={lista:pedidosEstoquePendente,tentar:function(id){return tentarBaixarEstoquePendente__corpo(id);},render:renderEstoquePendente};
+
+/* ---------- 5) DEVOLVER VENDA (v678, regra dele) ----------
+   Trava o botão, relê o pedido no banco (ainda aguardando aprovação) e grava o pedido e o estorno
+   do recebimento JUNTOS OU NADA. O estorno segue a REGRA NOVA: o lançamento original fica marcado
+   `baixaEstornada` (fora do extrato, do saldo, do fluxo e dos relatórios), com quem, quando e o motivo,
+   e aparece só no histórico do pedido e do título. Nada é apagado. Aprovada de novo, a entrada volta
+   pelo caminho normal da aprovação, com número fixo novo (o título guarda mais um estorno). */
+function devolverVenda(p,opc){return gravacaoSegura("devolverVenda",{},devolverVenda__corpo,this,[p,opc]);}
+async function devolverVenda__corpo(p,opc){
   opc=opc||{};
   if(!pode("aprovarFinanceiro")){toast("Só o financeiro devolve a venda.");return false;}
   /* v539: "Recusar crédito" é este mesmo devolver, com o motivo do crédito no histórico */
   if(opc.credito&&!podeAprovarCredito()){toast("Quem recusa o crédito é o departamento financeiro.");return false;}
-  var m=prompt(opc.credito
+  var m=opc.motivo!=null?String(opc.motivo):prompt(opc.credito
     ? "Recusar o crédito do pedido "+p.numero+" ("+formasCreditoDaVenda(p).join(" e ")+") e devolver para "+(responsavelVenda(p)||"o responsável")+".\n\nPor que o crédito foi recusado?"
     : "Devolver o pedido "+p.numero+" para "+(responsavelVenda(p)||"o responsável")+
     ".\n\nO que faltou? (valor, comprovante, assinatura…)");
   if(m===null)return false;
-  if(!m.trim()){toast(opc.credito?"Escreva por que o crédito foi recusado — é o que o colaborador vai ler.":"Escreva o que faltou — é o que o colaborador vai ler.");return false;}
-  p.devolucaoFin={motivo:(opc.credito?"Crédito recusado: ":"")+m.trim(),por:usuarioAtual,quando:iso(new Date())};
-  if(opc.credito){p.devolucaoFin.credito=true;p.creditoRecusadoPor=usuarioAtual;p.creditoRecusadoEm=hojeISO();p.creditoRecusadoHora=agoraHM();}
-  registrarEvento(p,(opc.credito?"Crédito recusado pelo financeiro ("+formasCreditoDaVenda(p).join(" e ")+"): ":"Devolvido pelo financeiro: ")+m.trim());
-  /* v577: venda reprovada depois de ter entrado no caixa → estorna o recebimento (nada se apaga) */
-  try{await estornarRecebimentoAprovacao(p,"pedido "+p.numero+" devolvido pelo financeiro: "+m.trim());}
-  catch(eEd){console.warn("estorno do recebimento",eEd);}
-  await gravarPedido(p);
-  toast("Pedido "+p.numero+" devolvido para "+(responsavelVenda(p)||"o responsável")+".");
+  if(!String(m).trim()){toast(opc.credito?"Escreva por que o crédito foi recusado — é o que o colaborador vai ler.":"Escreva o que faltou — é o que o colaborador vai ler.");return false;}
+  m=String(m).trim();
+  var frP;
+  try{frP=await lerFrescoFin("pedidos",p.id,p);}catch(eF){toast(MSG_SEM_CONFERIR);faixaMF(MSG_SEM_CONFERIR,"ruim",0);return false;}
+  if(!frP||pedidoMudouNoBanco(p,frP)||!vendaPendente(frP)){
+    if(frP)voltarReg(p,frP);try{render();}catch(eR){}
+    var mm="O pedido "+p.numero+" mudou no banco"+(frP&&frP.status?" (agora: "+frP.status+")":"")+". A tela foi atualizada — nada foi gravado.";
+    toast(mm);faixaMF(mm,"ruim",0);return false;
+  }
+  var quando=agoraCarimbo(),pc=copiaReg(p),lista=[],depois=[];
+  pc.devolucaoFin={motivo:(opc.credito?"Crédito recusado: ":"")+m,por:usuarioAtual,quando:iso(new Date())};
+  if(opc.credito){pc.devolucaoFin.credito=true;pc.creditoRecusadoPor=usuarioAtual;pc.creditoRecusadoEm=hojeISO();pc.creditoRecusadoHora=agoraHM();}
+  registrarEvento(pc,(opc.credito?"Crédito recusado pelo financeiro ("+formasCreditoDaVenda(p).join(" e ")+"): ":"Devolvido pelo financeiro: ")+m);
+  /* o recebimento que entrou na aprovação: marcado como estornado (regra nova), nada apagado */
+  var motE="pedido "+p.numero+" devolvido pelo financeiro: "+m;
+  titulos.filter(function(t){return t.pedidoId===p.id&&t.recebidoNaAprovacao&&t.status==="pago";}).forEach(function(t){
+    var ms=movs.filter(function(x){return x.tituloId===t.id&&x.recebidoNaAprovacao&&movAtivoCx(x);});
+    ms.forEach(function(mv){var mc=copiaReg(mv);mc.baixaEstornada=true;mc.baixaEstornadaPor=usuarioAtual;mc.baixaEstornadaEm=quando;mc.baixaEstornadaMotivo=motE;
+      lista.push({colecao:"movs",obj:mc});depois.push(function(){voltarReg(mv,mc);});});
+    var tc=copiaReg(t);
+    tc.status="aberto";tc.pagoEm="";tc.valorPago=0;tc.caixaId="";tc.conciliado=false;
+    delete tc.recebidoNaAprovacao;delete tc.baixadoPor;delete tc.baixadoEm;
+    tc.estornos=(t.estornos||[]).concat([{por:usuarioAtual,quando:quando,motivo:motE,naDevolucao:true,movs:ms.map(function(x){return x.id;}),valor:+t.valorPago||0}]);
+    lista.push({colecao:"titulos",obj:tc});depois.push(function(){voltarReg(t,tc);});
+    registrarEvento(pc,"Recebimento de "+BRL(t.valorPago||t.valor)+" ("+(t.formaTipo||"")+") estornado na devolução — fica só no histórico, fora do extrato do caixa");
+  });
+  lista.push({colecao:"pedidos",obj:pc});
+  try{await gravaJuntosConf(lista);}
+  catch(eG){var mG="A devolução do pedido "+p.numero+" NÃO foi gravada ("+motivoBanco(eG)+"). Nada mudou.";toast(mG);faixaMF(mG,"ruim",0);return false;}
+  voltarReg(p,pc);depois.forEach(function(f){f();});
+  var txt="Pedido "+p.numero+" devolvido para "+(responsavelVenda(p)||"o responsável")+".";
+  avisoVerde(txt);toast(txt);
   render();return true;
 }
 /* ---------- venda abaixo da tabela (regra do Wagner, 16/09) ----------
@@ -85644,7 +85956,7 @@ function render(){
     desenhaTela("concil",function(){var b=$("cl_baixar");if(b)b.hidden=!podeBaixarTitulos();});
     desenhaTela("rastreio",renderRastreio);
     desenhaTela("estEmpresa",renderEstEmpresa);desenhaTela("estColab",renderEstColab);
-    desenhaTela("estSerie",renderPendSerie);desenhaTela("estAfazer",renderEstAfazer);desenhaTela("estSaldo",renderEstSaldo);desenhaTela("estHist",renderEstHist);
+    desenhaTela("estSerie",renderPendSerie);desenhaTela("estAfazer",function(){renderEstAfazer();try{renderEstoquePendente();}catch(eEp){}});desenhaTela("estSaldo",renderEstSaldo);desenhaTela("estHist",renderEstHist);
   desenhaTela("estTransicao",renderTransicao);
   desenhaTela("estInstalado",renderPecaInstalada);
   desenhaTela("estAguardando",renderPecasAguardando);
