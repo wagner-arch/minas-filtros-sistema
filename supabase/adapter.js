@@ -930,14 +930,26 @@
       if (atual && atual.assinaturaImg) {
         volta = { assinaturaImg: atual.assinaturaImg, assinado: true };
         if (atual.assinaturaLink && !corpo.assinaturaLink) volta.assinaturaLink = atual.assinaturaLink;
+        /* v684: quando e quem assinou voltam junto com a imagem */
+        if (atual.assinadoEm && !corpo.assinadoEm) volta.assinadoEm = atual.assinadoEm;
+        if (atual.assinadoPor && !corpo.assinadoPor) volta.assinadoPor = atual.assinadoPor;
         if (atual.alteradaAposAssinatura && !corpo.alteradaAposAssinatura) volta.alteradaAposAssinatura = atual.alteradaAposAssinatura;
       } else if (link) {
         volta = { assinaturaImg: link.assinatura, assinado: true,
-          assinaturaLink: { quando: link.assinado_em, nome: link.assinante_nome || "", doc: link.assinante_doc || "", token: link.token } };
+          assinaturaLink: { quando: link.assinado_em, nome: link.assinante_nome || "", doc: link.assinante_doc || "", token: link.token },
+          assinadoEm: link.assinado_em || new Date().toISOString(), assinadoPor: "link: " + (link.assinante_nome || "cliente") };
+      } else if (atual && atual.assinado === true && corpo.assinado !== true) {
+        /* v684: a MARCA também não se desliga (regra dele: "proteger a marca como a imagem").
+           O pedido do banco está assinado sem a imagem (pedido antigo, ou só a marca): a cópia
+           que chega com "assinado" desligado não passa por cima. */
+        volta = { assinado: true };
+        if (atual.assinadoEm && !corpo.assinadoEm) volta.assinadoEm = atual.assinadoEm;
+        if (atual.assinadoPor && !corpo.assinadoPor) volta.assinadoPor = atual.assinadoPor;
+        if (atual.assinaturaLink && !corpo.assinaturaLink) volta.assinaturaLink = atual.assinaturaLink;
       } else return;
       /* a tela velha mudou o VALOR de um pedido já assinado: a assinatura fica, e o pedido sai
          marcado para recoletar, como na edição normal (alteradaAposAssinatura) */
-      if (atual && !volta.alteradaAposAssinatura && !corpo.alteradaAposAssinatura &&
+      if (atual && volta.assinaturaImg && !volta.alteradaAposAssinatura && !corpo.alteradaAposAssinatura &&
           Math.round((+atual.total || 0) * 100) !== Math.round((+corpo.total || 0) * 100)) {
         volta.alteradaAposAssinatura = { quando: new Date().toISOString(), por: "", de: +atual.total || 0,
           para: +corpo.total || 0, motivo: "valor mudado numa tela aberta antes da assinatura" };

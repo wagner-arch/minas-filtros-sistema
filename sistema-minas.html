@@ -10954,7 +10954,7 @@ img{max-width:100%}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <!-- banco de dados do teste real (v133, 17/09): Supabase + adaptador que imita o banco antigo -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0/dist/umd/supabase.js"></script>
-<script src="supabase/adapter.js?v=674"></script>
+<script src="supabase/adapter.js?v=684"></script>
 <script>
 (function(){
 "use strict";
@@ -24486,7 +24486,8 @@ async function salvarPedidoAgora(){
     creditoPlano:(credV>0?montarCreditoPlano(cliSel.id,credV):null)};
   /* v606: venda sob encomenda paga com sinal — o que falta vira o saldo da encomenda */
   ped.sinalEnc=!!(sinalLigadoVenda()&&r.dif>0.009);
-  ped.assinado=!!ped.assinaturaImg;
+  /* v684: imagem, marca, quando e quem gravados juntos */
+  if(!marcarAssinaturaPedido(ped,ped.assinaturaImg,usuarioAtual)){ped.assinaturaImg="";ped.assinado=false;}
   /* v517: quem pagou o frete (o pedido antigo, sem o campo, vale como "cliente") e, a partir de
      hoje, o frete fica fora da meta de faturamento (freteForaMeta) */
   ped.fretePagoPor=freteLojaVenda()>0?"loja":((+ped.frete||0)>0?"cliente":"");
@@ -31476,6 +31477,26 @@ function localDaVenda(p){
 /* venda de treinamento NÃO é venda pendente: não reserva estoque e não entra na fila do
    financeiro (v376) */
 function vendaPendente(p){return !ehTeste(p)&&p.status!=="Cancelada"&&!p.aprovado&&!(p.aprovado===undefined&&p.encerrada);}
+/* ===== v684 (regra dele, 14/12): O PEDIDO ESTÁ ASSINADO? — UMA PERGUNTA SÓ, PARA O SISTEMA TODO =====
+   Assinado = a marca "assinado" ligada, OU uma imagem de assinatura de verdade, OU assinado pelo link.
+   A imagem vazia ("") não é assinatura. Dashboard, Modo apresentação, metas, campeão, lista de Pedidos,
+   aprovação financeira e os avisos de "falta assinatura" perguntam AQUI — ninguém confere campo solto. */
+function imgAssinaturaValida(img){
+  return typeof img==="string"&&img.trim()!=="";   /* a regra dele: imagem NÃO VAZIA; "" não é assinatura */
+}
+function pedidoAssinado(p){
+  if(!p||typeof p!=="object")return false;
+  if(p.assinado===true)return true;
+  if(imgAssinaturaValida(p.assinaturaImg))return true;
+  return !!(p.assinadoPeloLink||(p.assinaturaLink&&(p.assinaturaLink.token||p.assinaturaLink.quando)));
+}
+/* toda gravação de assinatura passa aqui: a imagem, a marca, quando e quem — sempre JUNTOS */
+function marcarAssinaturaPedido(p,img,por,quando){
+  if(!p||!imgAssinaturaValida(img))return false;
+  p.assinaturaImg=img;p.assinado=true;
+  p.assinadoEm=quando||agoraCarimbo();p.assinadoPor=por||usuarioAtual||"";
+  return true;
+}
 /* as formas que sao RISCO DE CREDITO: o dinheiro entra depois e pode nao entrar.
    Cartao nao entra aqui — a operadora garante o recebimento. */
 function ehFormaCredito(tipo){
@@ -57355,7 +57376,7 @@ function dadosDash(quem,jFora){
     return p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&vendaContaNoMes(p)&&!!dataContaVenda(p)&&noPeriodo(p.data,j)&&
       (!quem||entraNaVenda(p,quem));});
   var assinPer=vendasPendentes(quem).filter(function(p){
-    return !!(p.assinaturaImg||p.assinadoPeloLink)&&p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&noPeriodo(p.data,j);});
+    return pedidoAssinado(p)&&p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&noPeriodo(p.data,j);});
   var prevIds={};aprovPer.forEach(function(p){prevIds[p.id]=1;});
   assinPer=assinPer.filter(function(p){if(prevIds[p.id])return false;prevIds[p.id]=1;return true;});
   var prevPed=aprovPer.concat(assinPer);
@@ -58048,7 +58069,7 @@ function apVendedores(){
 }
 /* venda com desconto recusado não é venda "a aprovar" (o cancelado já sai pelo ehCanceladaPed) */
 function apNaoRecusado(p){return !(p&&p.abaixoTabela&&p.descontoRecusado&&!p.descontoAutorizado);}
-function apAssinado(p){return !!(p&&(p.assinaturaImg||p.assinadoPeloLink));}
+function apAssinado(p){return pedidoAssinado(p);}   /* v684 */
 function apValor(p){return valorComissaoPedido(p);}
 /* v681 (14/12, regra dele): com UM vendedor, o valor é SÓ A PARTE DELE em cada venda — a mesma conta
    da comissão e do Dashboard (posicoesNaVenda sobre o depreciado sem o frete da loja, pela
@@ -60640,8 +60661,9 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
     if(p.troca.viaItem){p.troca.viaItem=false;p.troca.qtd=1;}}
   else if(!trocaE)p.troca=null;
   /* a assinatura nunca se perde: sem traço novo, vale a que já estava */
-  if(assNova)p.assinaturaImg=assNova;
-  if(p.assinaturaImg)p.assinado=true;
+  if(assNova)marcarAssinaturaPedido(p,assNova,usuarioAtual);
+  /* v684: editar, trocar forma, trocar instalador ou reabrir nunca desliga a marca */
+  if(pedidoAssinado(p))p.assinado=true;
   if(p.assinaturaImg&&Math.round((antes.total||0)*100)!==Math.round((r.total||0)*100))
     p.alteradaAposAssinatura={quando:agoraCarimbo(),por:usuarioAtual,de:antes.total,para:r.total,
       motivo:"pedido editado antes da aprovação"};
@@ -71361,10 +71383,10 @@ function renderPedDet(){
         (verRemun&&textoComissaoEnc(p)?"<br>"+esc(textoComissaoEnc(p)):"")+"</div>";
     }
   }catch(eSf){}
-  if(p.assinaturaImg)
+  if(pedidoAssinado(p))   /* v684: a pergunta única */
     av+='<div class="note'+(p.alteradaAposAssinatura?" warn":" ok")+'"><b>Assinatura do cliente guardada.</b>'+
-      '<div style="margin:8px 0"><img src="'+p.assinaturaImg+'" alt="Assinatura do cliente" '+
-      'style="max-height:56px;background:#fff;border:1px solid var(--line);border-radius:8px;padding:4px"></div>'+
+      (imgAssinaturaValida(p.assinaturaImg)?'<div style="margin:8px 0"><img src="'+p.assinaturaImg+'" alt="Assinatura do cliente" '+
+      'style="max-height:56px;background:#fff;border:1px solid var(--line);border-radius:8px;padding:4px"></div>':"")+
       (p.alteradaAposAssinatura
         ? "A venda foi alterada depois de assinada ("+esc(dataBR(p.alteradaAposAssinatura.quando))+
           ", de "+BRL(p.alteradaAposAssinatura.de)+" para "+BRL(p.alteradaAposAssinatura.para)+
@@ -71653,9 +71675,10 @@ function ligarPedDet(){
       else p.troca=null;
     }
     p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;marcarDepRecalc(p);
-    if(assGuardada){p.assinaturaImg=assGuardada;p.assinado=true;}
-    /* v514: sem imagem da assinatura não há assinatura (o "assinado" antigo ia true sempre) */
-    else p.assinado=false;
+    if(assGuardada)p.assinaturaImg=assGuardada;
+    /* v684: a alteração NUNCA desliga a marca. Antes, sem a imagem na memória, ia "assinado:false"
+       por cima de um pedido assinado (a trava do banco devolvia a imagem, mas não a marca). */
+    if(pedidoAssinado(p))p.assinado=true;
     /* mudou o conteúdo depois de assinado: o documento continua com a assinatura, mas a venda
        que o cliente assinou não é mais a mesma — fica marcado para recoletar se ele quiser */
     var mudouValor=(Math.round((+antes.total||0)*100)!==Math.round((+r.total||0)*100));
@@ -72464,7 +72487,7 @@ function renderInstalacao(){
   if(modoVenda){
     $("ins_venda").innerHTML+=
       '<div class="t-sub" style="margin-top:8px">Anexos: '+((p.arquivos||[]).length?"toque para ver":esc((p.anexos||[]).join(", ")||"nenhum anexo"))+
-        " · assinatura do cliente: "+((p.assinaturaImg||p.assinadoPeloLink)?"sim":"não")+(p.usoImagem?" · uso de imagem: "+esc(p.usoImagem):"")+"</div>"+
+        " · assinatura do cliente: "+(pedidoAssinado(p)?"sim":"não")+(p.usoImagem?" · uso de imagem: "+esc(p.usoImagem):"")+"</div>"+
       htmlAnexosMini(p)+
       ((p.eventos||[]).length?'<div style="margin-top:8px"><div class="t-sub"><b>Histórico</b></div>'+
         p.eventos.slice(-12).map(function(e){
@@ -76693,7 +76716,7 @@ function abrirVendaOk(p){
   /* O LINK DE ASSINATURA SÓ APARECE SEM ASSINATURA (21/10, regra dele): "o pedido assinado
      pelo cliente na tela NÃO pode oferecer Link para o cliente assinar". O link existe para
      a venda por telefone, em que o cliente está longe. Assinado, a janela diz isso. */
-  var assinado=!!p.assinaturaImg;
+  var assinado=pedidoAssinado(p);   /* v684 */
   if($("vok_link"))$("vok_link").hidden=assinado;
   if($("vok_assinado")){
     $("vok_assinado").hidden=!assinado;
@@ -76877,7 +76900,8 @@ async function aplicarAssinaturasRecebidas__corpo(avisar){
       /* outro aparelho já aplicou e não chegou a marcar o link: só marca */
       if(p.assinaturaImg===a.assinatura&&p.assinado===true&&p.assinaturaLink&&p.assinaturaLink.token===a.token){
         try{await db.marcarAssinaturaAplicada(a.token);}catch(e0b){}continue;}
-      p.assinaturaImg=a.assinatura;p.assinado=true;
+      if(!marcarAssinaturaPedido(p,a.assinatura,"link: "+(a.assinante_nome||"cliente"),a.assinado_em||agoraCarimbo())){
+        p.assinaturaImg=a.assinatura;p.assinado=true;p.assinadoEm=a.assinado_em||agoraCarimbo();p.assinadoPor="link: "+(a.assinante_nome||"cliente");}
       p.assinaturaLink={quando:a.assinado_em,nome:a.assinante_nome||"",doc:a.assinante_doc||"",token:a.token};
       if(p.alteradaAposAssinatura)delete p.alteradaAposAssinatura;
       registrarEvento(p,"Cliente assinou pelo link enviado"+(a.assinante_nome?" ("+a.assinante_nome+")":""));
@@ -89204,7 +89228,7 @@ function ligar(){
   $("docv_sigSalvar").onclick=async function(){
     var p=docVendaAberta;if(!p)return;
     if(!docSigFeita){toast("O cliente precisa assinar no espaço em branco.");return;}
-    p.assinaturaImg=assinaturaParaDoc("docv_sig",true);p.assinado=true;
+    if(!marcarAssinaturaPedido(p,assinaturaParaDoc("docv_sig",true),usuarioAtual)){toast("Não deu para ler a assinatura. Peça para o cliente assinar de novo.");return;}
     if(p.alteradaAposAssinatura)p.alteradaAposAssinatura=null;
     registrarEvento(p,"Assinatura do cliente coletada no documento da venda");
     await gravarPedido(p);
