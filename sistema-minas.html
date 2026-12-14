@@ -57656,50 +57656,70 @@ function cvInstantePedido(p){
   if(/^[0-9]{2}:[0-9]{2}$/.test(h)&&/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(d)){var t2=new Date(d+"T"+h+":00").getTime();if(t2)return t2;}
   return 0;
 }
-var __cvDono=null;
-function cvDonoDasVendas(){
-  var fv=cvIndiceFalados().ver;   /* 29/11: refaz quando a conta dos falados mudar */
-  if(__cvDono&&__cvDono.loja===lojaAtual&&__cvDono.na===atendimentos.length&&__cvDono.np===pedidos.length&&__cvDono.fv===fv)
-    return __cvDono.mapa;
+/* ===== v682 — A VENDA LIGADA AO CONTATO, POR GRUPO (regra dele, 14/12) =====================
+   Nos 30 dias antes da venda, ela vai para o GRUPO pela ordem aniversariante, ativo, passivo; dentro
+   do grupo, o contato mais recente; uma venda conta em um grupo só. Quem pode receber a venda:
+   · passivo e aniversariante/ativo COM conversa de verdade (cvTeveConversa, a regra de sempre);
+   · QUALQUER contato ativo (ligação, WhatsApp manual ou o WhatsApp aberto pelo sistema), mesmo sem
+     resposta, feito por quem ESTÁ NA VENDA (vendedor ou prospector) — a venda prova a conversa;
+   · contato ativo de OUTRA pessoa: só na visão da EMPRESA ("Todos"); no painel individual a venda só
+     entra pelos contatos da própria pessoa.
+   O contato que recebeu a venda conta como FALADO (as vendas nunca passam dos contatos). O ativo sem
+   venda segue a regra de hoje para "falado". SÓ LÊ: nada é gravado. */
+function cvEstaNaVenda(p,nome){return !!nome&&(p.vendedor===nome||p.prospector===nome);}
+function cvGrupoDoContato(a){if(cvEhAniver(a))return "aniver";var i=cvIni(a);return i==="ativo"?"ativo":(i==="passivo"?"passivo":"");}
+var CV_ORDEM_GRUPO={aniver:0,ativo:1,passivo:2};
+var __cvDonoM={};
+function cvDonoDasVendas(quem){
+  quem=quem||"";
+  var fv=cvIndiceFalados().ver,k=lojaAtual+"|"+quem;
+  var c=__cvDonoM[k];
+  if(c&&c.na===atendimentos.length&&c.np===pedidos.length&&c.fv===fv)return c.mapa;
   var porCli={};
   atendimentos.forEach(function(a){
     if(!a||!a.clienteId||a.loja!==lojaAtual||a.natureza!=="atendimento"||ehTeste(a)||!atendimentoConta(a))return;
+    if(quem&&a.colaborador!==quem)return;   /* painel individual: só os contatos da própria pessoa */
     (porCli[a.clienteId]=porCli[a.clienteId]||[]).push(a);});
-  Object.keys(porCli).forEach(function(cid){
-    porCli[cid].sort(function(x,y){
-      var dx=diaDe(x.data),dy=diaDe(y.data);
-      if(dx!==dy)return dx.localeCompare(dy);
-      return instanteDoRegistro(x)-instanteDoRegistro(y);});});
   var mapa={};
   pedidos.forEach(function(p){
     if(!cvEhVenda(p)||!p.clienteId)return;
-    var dp=diaDe(p.data),ini=diasAntesISO(dp,CV_DIAS),L=porCli[p.clienteId]||[],dono=null,tp=cvInstantePedido(p);
-    /* do mais novo para o mais antigo: o primeiro com conversa de verdade e que não seja DEPOIS do pedido */
-    for(var i=L.length-1;i>=0;i--){
-      var dx=diaDe(L[i].data);
-      if(dx>dp)continue;
-      if(dx<ini)break;
-      if(dx===dp&&tp&&instanteDoRegistro(L[i])>tp)continue;
-      if(!cvTeveConversa(L[i]))continue;
-      dono=L[i];break;
-    }
-    if(dono)mapa[p.id]=dono.id;});
-  __cvDono={loja:lojaAtual,na:atendimentos.length,np:pedidos.length,fv:fv,mapa:mapa};
+    var dp=diaDe(p.data),ini=diasAntesISO(dp,CV_DIAS),L=porCli[p.clienteId]||[],tp=cvInstantePedido(p),melhor=null;
+    L.forEach(function(a){
+      var dx=diaDe(a.data);
+      if(dx>dp||dx<ini)return;
+      if(dx===dp&&tp&&instanteDoRegistro(a)>tp)return;   /* nunca registrado DEPOIS do pedido */
+      var g=cvGrupoDoContato(a);if(!g)return;
+      var pode=cvTeveConversa(a);
+      if(!pode&&g!=="passivo"&&cvIni(a)==="ativo")pode=cvEstaNaVenda(p,a.colaborador)||!quem;
+      if(!pode)return;
+      if(!melhor||CV_ORDEM_GRUPO[g]<CV_ORDEM_GRUPO[melhor.g]||
+        (CV_ORDEM_GRUPO[g]===CV_ORDEM_GRUPO[melhor.g]&&(dx>melhor.d||(dx===melhor.d&&instanteDoRegistro(a)>instanteDoRegistro(melhor.a)))))
+        melhor={a:a,g:g,d:dx};
+    });
+    if(melhor)mapa[p.id]=melhor.a.id;
+  });
+  __cvDonoM[k]={na:atendimentos.length,np:pedidos.length,fv:fv,mapa:mapa};
   return mapa;
 }
-/* as vendas de cada atendimento, já sem repetir */
-function cvVendasPorAtend(){
-  var mapa=cvDonoDasVendas(),out={};
-  pedidos.forEach(function(p){
-    var aid=mapa[p.id];
-    if(aid)(out[aid]=out[aid]||[]).push(p);});
+function cvVendasPorAtend(quem){
+  var mapa=cvDonoDasVendas(quem),out={};
+  pedidos.forEach(function(p){var aid=mapa[p.id];if(aid)(out[aid]=out[aid]||[]).push(p);});
   return out;
+}
+/* a taxa de cada grupo: vendas ÷ falados (ativos e aniversariantes) ou ÷ recebidos (passivos) */
+function cvTaxaInfo(aba,L,equipe){
+  var den=aba==="passivos"?L.reg.length:L.ok.length,n=L.vds.length;
+  var conta="vendas ÷ "+(aba==="passivos"?"contatos recebidos":"contatos falados")+(equipe?" · contatos de toda a equipe":"");
+  if(!den)return {txt:"—",pct:null,conta:conta,aviso:""};
+  var p=Math.round(n/den*100),aviso="";
+  if(p>100){p=100;aviso="conferir: há mais vendas do que contatos";}
+  return {txt:p+"%",pct:p,conta:conta,aviso:aviso};
 }
 /* ---------- os números de uma aba ---------- */
 function cvLinhaVazia(){return {reg:[],ok:[],vds:[],valor:0};}
 function cvDados(jFora,quemFora){
   /* v676: o Modo apresentação passa período e pessoa; sem eles, os filtros do painel, como sempre */
-  var j=jFora||cvJanela(),quem=(quemFora!==undefined)?quemFora:cvQuemSel(),porA=cvVendasPorAtend();
+  var j=jFora||cvJanela(),quem=(quemFora!==undefined)?quemFora:cvQuemSel(),porA=cvVendasPorAtend(quem);
   var base=atendimentos.filter(function(a){
     return a&&!ehTeste(a)&&atendimentoConta(a)&&a.loja===lojaAtual&&a.natureza==="atendimento"&&
       noPeriodo(diaDe(a.data),j)&&(!quem||a.colaborador===quem);});
@@ -57718,7 +57738,8 @@ function cvDados(jFora,quemFora){
     if(c==="outros")cvTiposDe(a).forEach(function(t){tiposOutros[aba][t]=1;});
     var L=abas[aba][c];
     L.reg.push(a);
-    if(aba==="passivos"?cvVoltou(a):cvFalou(a))L.ok.push(a);
+    /* v682: o contato que recebeu a venda conta como falado (as vendas nunca passam dos contatos) */
+    if(aba==="passivos"?cvVoltou(a):(cvFalou(a)||(porA[a.id]||[]).length>0))L.ok.push(a);
     (porA[a.id]||[]).forEach(function(p){L.vds.push({p:p,a:a});L.valor+=valorDepreciadoPedido(p);});
   });
   var outros={};
@@ -57790,9 +57811,9 @@ function renderCV(){
     cvKpi(cvAba,"Contatos realizados",tot.reg.length,"atendimentos do período","reg|")+
     cvKpi(cvAba,rotOk,tot.ok.length,cvAba==="passivos"?"o cliente voltou a falar em até 30 dias":"houve conversa de verdade","ok|")+
     cvKpi(cvAba,"Vendas",tot.vds.length,BRL(tot.valor)+" nessas vendas","vds|")+
-    '<div class="ind forte"><div class="l">Taxa de conversão</div><div class="v">'+
-      cvPct(tot.vds.length,tot.ok.length)+'%</div><div class="s">sobre '+rotOk.toLowerCase()+
-      " · "+cvPct(tot.vds.length,tot.reg.length)+"% sobre os realizados</div></div>";
+    (function(){var tx=cvTaxaInfo(cvAba,tot,!d.quem);
+      return '<div class="ind forte"><div class="l">Taxa de conversão</div><div class="v">'+tx.txt+'</div><div class="s">'+esc(tx.conta)+
+        (tx.aviso?'<br><b class="cv-aviso">'+esc(tx.aviso)+"</b>":"")+"</div></div>";})();
 
   var canais=(cvAba==="aniver")?["mensagem","ligacao","presencial","outros"]
                                :["mensagem","ligacao","presencial","outros"];
@@ -57804,19 +57825,19 @@ function renderCV(){
       '</td><td class="num"><b class="cv-n" data-cvl="reg|'+c+'" role="button" tabindex="0">'+L.reg.length+"</b></td>"+
       '<td class="num"><b class="cv-n" data-cvl="ok|'+c+'" role="button" tabindex="0">'+L.ok.length+"</b></td>"+
       '<td class="num"><b class="cv-n" data-cvl="vds|'+c+'" role="button" tabindex="0">'+L.vds.length+"</b></td>"+
-      '<td class="num">'+cvPct(L.vds.length,L.ok.length)+"%</td>"+
+      '<td class="num">'+(function(){var tx=cvTaxaInfo(cvAba,L,!d.quem);return tx.txt+(tx.aviso?' <span class="pill p-warn" title="'+esc(tx.aviso)+'">conferir</span>':"");})()+"</td>"+
       '<td class="num">'+cvPct(L.vds.length,L.reg.length)+"%</td>"+
       '<td class="num">'+BRL(L.valor)+"</td></tr>";
   }).join("");
   $("cvTabW").innerHTML='<table class="t-escura"><thead><tr><th>Canal</th>'+
     '<th class="num">Realizados</th><th class="num">'+esc(cvAba==="passivos"?"Retornaram":"Falados")+"</th>"+
-    '<th class="num">Vendas</th><th class="num">Conv.</th><th class="num">Conv. s/ realizados</th>'+
+    '<th class="num">Vendas</th><th class="num">'+(cvAba==="passivos"?"Conv. (÷ recebidos)":"Conv. (÷ falados)")+'</th><th class="num">Conv. s/ realizados</th>'+
     '<th class="num">Valor</th></tr></thead><tbody>'+
     (linhas||'<tr><td colspan="7"><div class="empty"><div class="big">Nada no período</div>'+
       "Mude o período ou o colaborador no alto do bloco.</div></td></tr>")+
     (linhas?'<tr><td><b>Total</b></td><td class="num"><b>'+tot.reg.length+"</b></td>"+
       '<td class="num"><b>'+tot.ok.length+"</b></td><td class=\"num\"><b>"+tot.vds.length+"</b></td>"+
-      '<td class="num"><b>'+cvPct(tot.vds.length,tot.ok.length)+"%</b></td>"+
+      '<td class="num"><b>'+cvTaxaInfo(cvAba,tot,!d.quem).txt+"</b></td>"+
       '<td class="num"><b>'+cvPct(tot.vds.length,tot.reg.length)+"%</b></td>"+
       '<td class="num"><b>'+BRL(tot.valor)+"</b></td></tr>":"")+"</tbody></table>";
 
@@ -58099,6 +58120,8 @@ function apEtapas(lista,cor){
         :'<span class="ap-bar ap-bar-vazia"></span><b class="ap-et-v ap-nm">ainda não medido</b>')+"</div>";
   }).join("");
 }
+/* v682: a taxa nova (cvTaxaInfo): "—" sem contatos, nunca acima de 100%, com a conta usada embaixo */
+function apTaxaInfo(i){return '<div class="ap-taxa"><span>Taxa de conversão</span><b>'+esc(i.txt)+'</b><small>'+esc(i.conta)+(i.aviso?' · '+esc(i.aviso):"")+"</small></div>";}
 function apTaxa(v,sub){return '<div class="ap-taxa"><span>Taxa de conversão</span><b>'+v+'%</b><small>'+esc(sub)+"</small></div>";}
 function apSelosHtml(m){
   if(!m)return "";
@@ -58181,15 +58204,15 @@ function apCorpoHtml(d){
     (c.semIni?'<p class="ap-nota">'+apPl(c.semIni,"atendimento","atendimentos")+' sem "quem procurou quem" ficaram fora de ativos e passivos.</p>':"")+
     '<div class="ap-tres">'+
     '<div class="ap-sub"><h4>Ativos <small>nós procuramos o cliente</small></h4>'+apEtapas(ativos,"#2f62d8")+
-      apTaxa(apPct(c.tAt.vds.length,c.tAt.ok.length),"vendas ÷ contatos falados · "+apPct(c.tAt.vds.length,c.tAt.reg.length)+"% sobre os "+apNum(c.tAt.reg.length)+" contatos")+"</div>"+
+      apTaxaInfo(cvTaxaInfo("ativos",c.tAt,!d.quem))+"</div>"+
     '<div class="ap-sub"><h4>Passivos <small>o cliente nos procurou</small></h4>'+apEtapas([
       {n:"Contatos recebidos",v:c.tPs.reg.length},{n:"Voltaram a falar depois da nossa resposta",v:c.tPs.ok.length},
       {n:"Vendas desses contatos",v:c.tPs.vds.length}],"#1a8f55")+
-      apTaxa(apPct(c.tPs.vds.length,c.tPs.ok.length),"vendas ÷ quem voltou a falar · "+apPct(c.tPs.vds.length,c.tPs.reg.length)+"% sobre os recebidos")+"</div>"+
+      apTaxaInfo(cvTaxaInfo("passivos",c.tPs,!d.quem))+"</div>"+
     '<div class="ap-sub"><h4>Aniversariantes <small>contados à parte</small></h4>'+apEtapas([
       {n:"Contatos de aniversário",v:c.tAn.reg.length},{n:"Falados",v:c.tAn.ok.length},
       {n:"Vendas desses contatos",v:c.tAn.vds.length}],"#8a4fd0")+
-      apTaxa(apPct(c.tAn.vds.length,c.tAn.ok.length),"vendas ÷ contatos falados")+"</div>"+
+      apTaxaInfo(cvTaxaInfo("aniver",c.tAn,!d.quem))+"</div>"+
     "</div></div>";
   var tk=n2?Math.round(d.v2/n2*100)/100:0,ppv=n2?Math.round(d.itensQ2/n2*10)/10:0;
   function ind(t,v,fr){return '<div class="ap-ind"><span>'+esc(t)+"</span><b>"+v+'</b><p class="ap-frase">'+esc(fr)+"</p></div>";}
@@ -58248,6 +58271,8 @@ function apGarantirTela(){
         return '<button type="button" data-app="'+p[0]+'">'+p[1]+"</button>";}).join("")+"</div>"+
       '<div class="ap-datas" id="aprDatas"></div><div id="aprQuemW"></div>'+
       '<span class="ap-esp"></span>'+
+      '<button type="button" class="ap-bt" id="aprCampSem" hidden>'+CMP_ICO_TROFEU+"Campeão da semana</button>"+
+      '<button type="button" class="ap-bt" id="aprCampMes" hidden>'+CMP_ICO_TROFEU+"Campeão do mês</button>"+
       '<button type="button" class="ap-bt" id="aprPdf">'+AP_ICO.pdf+"PDF do relatório</button>"+
       '<button type="button" class="ap-bt ap-bt-forte" id="aprVoltar">'+AP_ICO.olho+"Voltar ao painel</button></div>"+
     '<div id="aprAviso"></div>'+
@@ -58265,6 +58290,9 @@ function apGarantirTela(){
       apDesenhar();};});
   $("aprVoltar").onclick=apSair;
   $("aprPdf").onclick=apBaixarPdf;
+  /* v682: Campeão da semana e do mês — só o Administrador (a função confere de novo) */
+  $("aprCampSem").onclick=function(){abrirCampeao("semana");};
+  $("aprCampMes").onclick=function(){abrirCampeao("mes");};
   $("aprBalX").onclick=apFecharBalao;
   $("aprBalao").addEventListener("click",function(ev){if(ev.target===$("aprBalao"))apFecharBalao();});
   $("aprCorpo").addEventListener("click",function(ev){
@@ -58301,6 +58329,7 @@ function apAtualizarSeMudou(){
 }
 function apEntrar(){
   if(!apGarantirTela())return;
+  if($("aprCampSem"))$("aprCampSem").hidden=$("aprCampMes").hidden=!ehAdministrador();   /* v682 */
   if(!apRef){apRef=dashRef||hojeISO();apFim=apRef;}
   if(!ehGestor())apQuem=usuarioAtual;
   apOn=true;
@@ -58391,6 +58420,241 @@ function apHtmlPdf(){
     (d.quem&&d.metasUm&&(d.metasUm.fat||d.metasUm.cont)?'<div class="ap-selos">'+apSelosHtml(d.metasUm)+"</div>":"")+
     (d.semNet?'<div class="ap-aviso">Sem internet na hora do relatório: os números podem estar desatualizados.</div>':"")+
     apCorpoHtml(d).replace(/<span class="ap-q-ver">[^<]*<\/span>/g,"")+"</div>";
+}
+/* ===== CAMPEÃO DA SEMANA E DO MÊS (Modo apresentação; pedido dele, 14/12) =====================
+   SÓ o Administrador (botão e função). Concorrem os vendedores ativos das DUAS empresas, cada um com
+   a sua loja; quem não tem venda no período não concorre. Ganha o MAIOR FATURADO pela PARTE DE CADA UM
+   — a mesma conta e o mesmo critério de data da meta de faturamento (realizadoMetas: dataContaVenda,
+   vendaContaNoMes, posicoesNaVenda). Empate: mais vendas; empatou de novo, os dois são campeões.
+   A outra empresa é lida UMA vez por clique, com a leitura de sempre e a permissão de sempre (o
+   Administrador com acesso às duas); sem permissão, a tela diz e mostra só a empresa aberta. A empresa
+   aberta NÃO muda e NADA é gravado (nem o campeão, nem a animação, nem o config/celebracoes). */
+var CMP_SOM_CHAVE="mf_campeaoSom";
+var CMP_ICO_TROFEU='<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M7 4h10v5a5 5 0 0 1-10 0z"/><path d="M7 6H4a3 3 0 0 0 3 4M17 6h3a3 3 0 0 1-3 4M12 14v4M8 20h8"/></svg>';
+function campeaoJanela(tipo){
+  var ref=String(apRef||dashRef||hojeISO()).slice(0,10);
+  if(tipo==="mes"){var de=ref.slice(0,8)+"01",x=new Date(de+"T12:00:00");x.setMonth(x.getMonth()+1);x.setDate(0);return {de:de,ate:iso(x)};}
+  var d=new Date(ref+"T12:00:00");d.setDate(d.getDate()-d.getDay());var ini=iso(d);d.setDate(d.getDate()+6);
+  return {de:ini,ate:iso(d)};   /* semana de DOMINGO a SÁBADO */
+}
+/* o faturado da pessoa numa lista de pedidos de UMA loja: a conta do realizadoMetas, sem gravar nada */
+function campeaoDaLista(lista,loja,quem,j){
+  var fat=0,n=0;
+  lista.forEach(function(p){
+    if(!p||p.loja!==loja||ehTeste(p)||pedidoNaoEhVenda(p)||!vendaContaNoMes(p))return;
+    var dc=dataContaVenda(p);if(!dc||dc<j.de||dc>j.ate)return;
+    var pos=posicoesNaVenda(p,quem);if(!pos.length)return;
+    var v=pos.reduce(function(t,x){return t+x.v;},0);if(!(v>0))return;
+    fat+=v;n++;});
+  return {fat:Math.round(fat*100)/100,n:n};
+}
+/* os pedidos da outra empresa: a leitura de sempre (o banco só entrega se o Administrador puder) */
+async function campeaoPedidosOutra(loja,j){
+  if(typeof window.__campeaoOutraMF==="function")return window.__campeaoOutraMF(loja,j)||[];
+  if(!db||!modoBanco())return [];
+  var de=diasAntesISO(j.de,120);
+  var s=await db.col("pedidos").get({loja:loja,lojaEstrita:true,de:de,ate:j.ate,campoData:"data"});
+  return ((s&&s.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;});
+}
+async function campeaoRanking(tipo){
+  if(!ehAdministrador())throw new Error("Só o Administrador vê o campeão.");
+  var j=campeaoJanela(tipo),outra=outraLojaDe(lojaAtual),aviso="",listaOutra=[];
+  try{listaOutra=await campeaoPedidosOutra(outra,j);}
+  catch(e){aviso="Não deu para ler as vendas da "+nomeLojaId(outra)+" ("+motivoBanco(e)+"): o ranking mostra só a "+nomeLojaId(lojaAtual)+".";}
+  var pessoas=(USUARIOS||[]).concat(USUARIOS_OUTRAS||[]).filter(function(u){return u&&u.nome&&u.ativo!==false&&!u.prestador&&!u.teste;});
+  var vistos={},conc=[];
+  pessoas.forEach(function(u){
+    if(vistos[u.nome])return;vistos[u.nome]=1;
+    var loja=u.loja||lojaAtual;
+    var lista=loja===lojaAtual?pedidos:listaOutra;
+    var r=campeaoDaLista(lista,loja,u.nome,j);
+    if(r.n>0)conc.push({nome:u.nome,loja:loja,lojaNome:CMP_LOJA_NOME[loja]||nomeLojaId(loja),fat:r.fat,n:r.n,foto:u.facial||""});
+  });
+  conc.sort(function(a,b){return b.fat-a.fat||b.n-a.n||ordAZ(a.nome,b.nome);});
+  var campeoes=conc.length?conc.filter(function(c){return c.fat===conc[0].fat&&c.n===conc[0].n;}):[];
+  return {tipo:tipo,j:j,conc:conc,campeoes:campeoes,podio:conc.slice(0,3),aviso:aviso};
+}
+var CMP_LOJA_NOME={mf:"Minas Filtros · Pará de Minas",wf:"WF · Nova Serrana"};
+window.__campeaoMF={ranking:campeaoRanking,janela:campeaoJanela,abrir:function(t){return abrirCampeao(t);},fechar:function(){fecharCampeao();}};
+/* ---------- a festa do campeão: tela cheia, sorteio com tambor, campeão com fogos e balões, pódio ----------
+   Som feito pelo próprio navegador (WebAudio), só depois do clique; o "sem som" fica só neste aparelho.
+   Ícones e desenhos em SVG e canvas, sem emoji. Nada é gravado no banco. */
+var CMP={on:false,timers:[],raf:0,ctx:null,dados:null};
+function cmpSomLigado(){try{return localStorage.getItem(CMP_SOM_CHAVE)!=="0";}catch(e){return true;}}
+function cmpSomGuardar(lig){try{localStorage.setItem(CMP_SOM_CHAVE,lig?"1":"0");}catch(e){}}
+function cmpAudio(){
+  if(!cmpSomLigado())return null;
+  try{if(!CMP.ctx){var AC=window.AudioContext||window.webkitAudioContext;if(!AC)return null;CMP.ctx=new AC();}
+    if(CMP.ctx.state==="suspended")CMP.ctx.resume();return CMP.ctx;}catch(e){return null;}
+}
+/* uma batida de tambor: ruído curto com envelope */
+function cmpTambor(forca){
+  var c=cmpAudio();if(!c)return;
+  try{var n=Math.floor(c.sampleRate*0.09),b=c.createBuffer(1,n,c.sampleRate),d=b.getChannelData(0);
+    for(var i=0;i<n;i++)d[i]=(Math.random()*2-1)*Math.pow(1-i/n,2);
+    var s=c.createBufferSource();s.buffer=b;var f=c.createBiquadFilter();f.type="lowpass";f.frequency.value=900;
+    var g=c.createGain();g.gain.value=0.35*(forca||1);s.connect(f);f.connect(g);g.connect(c.destination);s.start();}catch(e){}
+}
+/* comemoração: um acorde subindo e um "brilho" de notas */
+function cmpFanfarra(){
+  var c=cmpAudio();if(!c)return;
+  try{var t=c.currentTime;[523.25,659.25,783.99,1046.5].forEach(function(fr,i){
+      var o=c.createOscillator(),g=c.createGain();o.type="triangle";o.frequency.value=fr;
+      g.gain.setValueAtTime(0,t+i*0.12);g.gain.linearRampToValueAtTime(0.18,t+i*0.12+0.03);g.gain.exponentialRampToValueAtTime(0.001,t+i*0.12+1.4);
+      o.connect(g);g.connect(c.destination);o.start(t+i*0.12);o.stop(t+i*0.12+1.5);});
+    for(var k=0;k<10;k++){var o2=c.createOscillator(),g2=c.createGain(),tk=t+0.6+k*0.09;o2.type="sine";o2.frequency.value=1200+Math.random()*900;
+      g2.gain.setValueAtTime(0.06,tk);g2.gain.exponentialRampToValueAtTime(0.001,tk+0.25);o2.connect(g2);g2.connect(c.destination);o2.start(tk);o2.stop(tk+0.3);}
+  }catch(e){}
+}
+function cmpCss(){
+  if(document.getElementById("cmpCss"))return;
+  var s=document.createElement("style");s.id="cmpCss";
+  s.textContent=
+    "#cmpTela{position:fixed;inset:0;z-index:9800;background:radial-gradient(circle at 50% 35%,#1d2b6b,#070b22 70%);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;overflow:hidden;font-family:inherit;text-align:center;padding:16px}"+
+    "#cmpTela[hidden]{display:none}"+
+    "#cmpTela canvas{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}"+
+    ".cmp-som{position:absolute;top:14px;right:14px;z-index:3;background:rgba(255,255,255,.12);border:1px solid rgba(255,255,255,.3);color:#fff;border-radius:999px;padding:8px 12px;display:flex;gap:6px;align-items:center;cursor:pointer;font:inherit}"+
+    ".cmp-tit{position:relative;z-index:2;font-size:clamp(18px,3vw,34px);letter-spacing:.06em;text-transform:uppercase;opacity:.85;margin:0 0 8px}"+
+    ".cmp-roleta{position:relative;z-index:2;font-size:clamp(30px,7vw,84px);font-weight:800;min-height:1.3em;text-shadow:0 4px 30px rgba(120,160,255,.6)}"+
+    ".cmp-sub{position:relative;z-index:2;font-size:clamp(14px,2.2vw,24px);opacity:.85;margin-top:6px}"+
+    ".cmp-foto{position:relative;z-index:2;width:clamp(90px,16vw,170px);height:clamp(90px,16vw,170px);border-radius:50%;object-fit:cover;border:5px solid #ffd34d;box-shadow:0 0 40px rgba(255,211,77,.6);margin-bottom:10px}"+
+    ".cmp-trofeu{position:relative;z-index:2;width:clamp(70px,12vw,130px);height:auto;margin-bottom:6px}"+
+    ".cmp-nome{position:relative;z-index:2;font-size:clamp(32px,7.5vw,92px);font-weight:900;color:#ffd34d;line-height:1.05;animation:cmpPop .6s ease-out}"+
+    ".cmp-para{position:relative;z-index:2;font-size:clamp(22px,4vw,48px);font-weight:800;margin-top:6px}"+
+    ".cmp-valor{position:relative;z-index:2;font-size:clamp(18px,3vw,34px);margin-top:4px;opacity:.95}"+
+    ".cmp-podio{position:relative;z-index:2;display:flex;gap:clamp(8px,2vw,24px);align-items:flex-end;justify-content:center;margin-top:clamp(12px,3vh,28px);flex-wrap:nowrap;max-width:100%}"+
+    ".cmp-deg{background:rgba(255,255,255,.1);border:1px solid rgba(255,255,255,.25);border-radius:12px 12px 4px 4px;padding:10px clamp(8px,1.6vw,18px);min-width:0;width:clamp(96px,24vw,240px);animation:cmpSobe .7s ease-out both}"+
+    ".cmp-deg b{display:block;font-size:clamp(20px,3.6vw,40px);color:#ffd34d}.cmp-deg .n{font-weight:800;font-size:clamp(13px,1.9vw,22px);overflow-wrap:anywhere}.cmp-deg .l{font-size:clamp(11px,1.4vw,15px);opacity:.8}.cmp-deg .v{font-size:clamp(12px,1.6vw,18px);margin-top:4px}"+
+    ".cmp-deg.p1{height:auto;padding-top:28px}.cmp-deg.p2{padding-top:16px}.cmp-deg.p3{padding-top:8px}"+
+    ".cmp-bts{position:relative;z-index:2;display:flex;gap:12px;margin-top:clamp(12px,3vh,26px);flex-wrap:wrap;justify-content:center}"+
+    ".cmp-bt{background:#ffd34d;color:#1a1a1a;border:0;border-radius:999px;padding:12px 22px;font:inherit;font-weight:800;cursor:pointer}.cmp-bt.sec{background:rgba(255,255,255,.15);color:#fff;border:1px solid rgba(255,255,255,.35)}"+
+    ".cmp-aviso{position:relative;z-index:2;background:rgba(255,190,60,.18);border:1px solid rgba(255,190,60,.5);border-radius:10px;padding:8px 12px;margin-top:10px;font-size:14px;max-width:640px}"+
+    ".cmp-balao{position:absolute;bottom:-140px;z-index:1;animation:cmpBalao linear forwards}"+
+    "@keyframes cmpBalao{to{transform:translateY(-130vh) rotate(8deg)}}"+
+    "@keyframes cmpPop{0%{transform:scale(.3);opacity:0}70%{transform:scale(1.08);opacity:1}100%{transform:scale(1)}}"+
+    "@keyframes cmpSobe{from{transform:translateY(40px);opacity:0}to{transform:none;opacity:1}}";
+  document.head.appendChild(s);
+}
+var CMP_SVG={
+  somOn:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12"/></svg>',
+  somOff:'<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 9v6h4l5 4V5L8 9H4z"/><path d="M17 9l5 6M22 9l-5 6"/></svg>',
+  trofeu:'<svg class="cmp-trofeu" viewBox="0 0 64 64"><path d="M18 6h28v14a14 14 0 0 1-28 0z" fill="#ffd34d"/><path d="M18 10H8a10 10 0 0 0 10 12M46 10h10a10 10 0 0 1-10 12" fill="none" stroke="#ffd34d" stroke-width="4"/><rect x="28" y="34" width="8" height="12" fill="#e6b62c"/><rect x="18" y="46" width="28" height="8" rx="2" fill="#ffd34d"/></svg>'
+};
+function cmpLimpar(){
+  CMP.timers.forEach(function(t){clearTimeout(t);});CMP.timers=[];
+  if(CMP.raf)cancelAnimationFrame(CMP.raf);CMP.raf=0;
+}
+function cmpDepois(ms,fn){CMP.timers.push(setTimeout(function(){if(CMP.on)fn();},ms));}
+function cmpTela(){
+  cmpCss();
+  var t=document.getElementById("cmpTela");
+  if(!t){t=document.createElement("div");t.id="cmpTela";t.setAttribute("role","dialog");t.setAttribute("aria-modal","true");t.hidden=true;document.body.appendChild(t);
+    document.addEventListener("keydown",function(ev){if(ev.key==="Escape"&&CMP.on){fecharCampeao();ev.preventDefault();}});}
+  return t;
+}
+function cmpBotaoSom(){
+  var on=cmpSomLigado();
+  return '<button type="button" class="cmp-som" id="cmpSom" aria-label="'+(on?"Desligar o som":"Ligar o som")+'">'+(on?CMP_SVG.somOn:CMP_SVG.somOff)+(on?"Som":"Sem som")+"</button>";
+}
+function cmpLigarSom(){
+  var b=document.getElementById("cmpSom");if(!b)return;
+  b.onclick=function(){var on=!cmpSomLigado();cmpSomGuardar(on);if(on)cmpAudio();b.outerHTML=cmpBotaoSom();cmpLigarSom();};
+}
+function fecharCampeao(){
+  CMP.on=false;cmpLimpar();
+  var t=document.getElementById("cmpTela");if(t){t.hidden=true;t.innerHTML="";}
+}
+async function abrirCampeao(tipo){
+  if(!ehAdministrador()){toast("Só o Administrador vê o campeão.");return false;}
+  var R;
+  try{R=await campeaoRanking(tipo);}catch(e){toast(motivoBanco(e));return false;}
+  CMP.dados=R;CMP.on=true;cmpAudio();
+  cmpSorteio();
+  return true;
+}
+function cmpSorteio(){
+  var R=CMP.dados,t=cmpTela();cmpLimpar();t.hidden=false;
+  var rot=R.tipo==="mes"?"Campeão do mês":"Campeão da semana";
+  t.setAttribute("data-fase","sorteio");
+  if(!R.conc.length){
+    t.innerHTML=cmpBotaoSom()+'<p class="cmp-tit">'+esc(rot)+'</p><div class="cmp-roleta">Ninguém vendeu no período</div>'+
+      '<div class="cmp-sub">'+esc(dataCurta(R.j.de))+" a "+esc(dataCurta(R.j.ate))+"</div>"+(R.aviso?'<div class="cmp-aviso">'+esc(R.aviso)+"</div>":"")+
+      '<div class="cmp-bts"><button type="button" class="cmp-bt" id="cmpFecharV">Fechar</button></div>';
+    cmpLigarSom();document.getElementById("cmpFecharV").onclick=fecharCampeao;t.setAttribute("data-fase","vazio");return;
+  }
+  t.innerHTML=cmpBotaoSom()+'<p class="cmp-tit">'+esc(rot)+'</p><div class="cmp-roleta" id="cmpRoleta"></div>'+
+    '<div class="cmp-sub">'+esc(dataCurta(R.j.de))+" a "+esc(dataCurta(R.j.ate))+" · "+R.conc.length+" concorrente"+(R.conc.length===1?"":"s")+"</div>"+
+    (R.aviso?'<div class="cmp-aviso">'+esc(R.aviso)+"</div>":"");
+  cmpLigarSom();
+  /* uns 4 segundos: os nomes passam rápido e vão desacelerando até parar no campeão */
+  var nomes=R.conc.map(function(c){return c.nome;}),i=0,dt=55,tot=0,el=document.getElementById("cmpRoleta");
+  (function gira(){
+    if(!CMP.on)return;
+    el.textContent=nomes[i%nomes.length];i++;cmpTambor(0.6+Math.min(0.6,tot/4000));
+    tot+=dt;dt=Math.round(dt*1.09);
+    if(tot<4000)CMP.timers.push(setTimeout(gira,dt));
+    else cmpDepois(250,cmpMostrarCampeao);
+  })();
+}
+function cmpMostrarCampeao(){
+  var R=CMP.dados,t=cmpTela(),c=R.campeoes;
+  t.setAttribute("data-fase","campeao");
+  var rot=R.tipo==="mes"?"Campeão do mês!":"Campeão da semana!";
+  if(c.length>1)rot=R.tipo==="mes"?"Campeões do mês!":"Campeões da semana!";
+  var um=c[0];
+  t.innerHTML=cmpBotaoSom()+'<canvas id="cmpFogos"></canvas>'+
+    (c.length===1&&um.foto?'<img class="cmp-foto" alt="" src="'+esc(um.foto)+'">':CMP_SVG.trofeu)+
+    '<div class="cmp-nome" id="cmpNome">'+c.map(function(x){return esc(x.nome);}).join(" e ")+"</div>"+
+    '<div class="cmp-sub">'+c.map(function(x){return esc(x.lojaNome);}).filter(function(v,i,l){return l.indexOf(v)===i;}).join(" · ")+"</div>"+
+    '<div class="cmp-para">'+esc(rot)+" Parabéns!</div>"+
+    '<div class="cmp-valor" id="cmpValor">'+BRL(um.fat)+" faturado · "+um.n+" venda"+(um.n===1?"":"s")+"</div>"+
+    '<div id="cmpPodioW"></div>'+(R.aviso?'<div class="cmp-aviso">'+esc(R.aviso)+"</div>":"");
+  cmpLigarSom();cmpFanfarra();cmpFogos();cmpBaloes(t);
+  cmpDepois(3200,cmpMostrarPodio);
+}
+function cmpMostrarPodio(){
+  var R=CMP.dados,w=document.getElementById("cmpPodioW");if(!w)return;
+  var t=cmpTela();t.setAttribute("data-fase","podio");
+  var ord=[1,0,2].filter(function(k){return R.podio[k];});   /* 2º, 1º, 3º, como num pódio */
+  w.innerHTML='<div class="cmp-podio" id="cmpPodio">'+ord.map(function(k){var x=R.podio[k];
+      return '<div class="cmp-deg p'+(k+1)+'" style="animation-delay:'+(k*0.15)+'s"><b>'+(k+1)+'º</b><div class="n">'+esc(x.nome)+'</div><div class="l">'+esc(x.lojaNome)+'</div><div class="v">'+BRL(x.fat)+"</div></div>";}).join("")+"</div>"+
+    '<div class="cmp-bts"><button type="button" class="cmp-bt" id="cmpDeNovo">Ver de novo</button><button type="button" class="cmp-bt sec" id="cmpFechar">Fechar</button></div>';
+  document.getElementById("cmpDeNovo").onclick=function(){cmpAudio();cmpSorteio();};
+  document.getElementById("cmpFechar").onclick=fecharCampeao;
+}
+/* fogos de artifício em canvas: poucas partículas, para não travar na TV nem no celular */
+function cmpFogos(){
+  var cv=document.getElementById("cmpFogos");if(!cv)return;
+  var ctx=cv.getContext&&cv.getContext("2d");if(!ctx)return;
+  function tam(){cv.width=cv.clientWidth||window.innerWidth;cv.height=cv.clientHeight||window.innerHeight;}tam();
+  var ps=[],cores=["#ffd34d","#ff5d73","#58c4ff","#7dff9a","#ffffff","#c08bff"],ini=performance.now(),ult=0;
+  function estoura(){
+    var x=cv.width*(0.15+Math.random()*0.7),y=cv.height*(0.12+Math.random()*0.35),cor=cores[Math.floor(Math.random()*cores.length)];
+    for(var k=0;k<46;k++){var a=Math.PI*2*k/46,v=2+Math.random()*3.2;ps.push({x:x,y:y,vx:Math.cos(a)*v,vy:Math.sin(a)*v,vida:1,cor:cor});}
+    if(Math.random()<0.6)cmpTambor(0.4);
+  }
+  function quadro(now){
+    if(!CMP.on||!document.getElementById("cmpFogos"))return;
+    if(now-ult>520&&now-ini<9000){estoura();ult=now;}
+    ctx.clearRect(0,0,cv.width,cv.height);
+    for(var i=ps.length-1;i>=0;i--){var p=ps[i];p.x+=p.vx;p.y+=p.vy;p.vy+=0.05;p.vx*=0.985;p.vida-=0.012;
+      if(p.vida<=0){ps.splice(i,1);continue;}
+      ctx.globalAlpha=Math.max(0,p.vida);ctx.fillStyle=p.cor;ctx.beginPath();ctx.arc(p.x,p.y,2.4,0,Math.PI*2);ctx.fill();}
+    ctx.globalAlpha=1;
+    if(now-ini<11000||ps.length)CMP.raf=requestAnimationFrame(quadro);
+  }
+  CMP.raf=requestAnimationFrame(quadro);
+}
+/* balões subindo: desenhados em SVG, cada um com cor, lugar e velocidade próprios */
+function cmpBaloes(t){
+  var cores=["#ff5d73","#58c4ff","#ffd34d","#7dff9a","#c08bff","#ff9f43"];
+  for(var i=0;i<14;i++){
+    var b=document.createElement("div");b.className="cmp-balao";
+    var cor=cores[i%cores.length],w=40+Math.round(Math.random()*30);
+    b.style.left=(Math.random()*92)+"%";b.style.animationDuration=(6+Math.random()*4)+"s";b.style.animationDelay=(Math.random()*1.8)+"s";
+    b.innerHTML='<svg width="'+w+'" height="'+Math.round(w*1.9)+'" viewBox="0 0 40 76"><ellipse cx="20" cy="22" rx="17" ry="21" fill="'+cor+'"/><ellipse cx="13" cy="14" rx="4" ry="6" fill="#fff" opacity=".35"/><path d="M18 43l2 3 2-3z" fill="'+cor+'"/><path d="M20 46c-4 8 4 14 0 22" stroke="#fff" stroke-width="1" fill="none" opacity=".6"/></svg>';
+    t.appendChild(b);
+  }
 }
 async function apBaixarPdf(){
   if(!podeExportar())return recusaExport();
