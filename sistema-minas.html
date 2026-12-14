@@ -7128,7 +7128,7 @@ img{max-width:100%}
           <div class="grid g4" style="margin-top:16px">
             <div class="fld"><label for="u_tolerancia">Tolerância de atraso (min)</label><input id="u_tolerancia" type="number" min="0" step="1" value="2"></div>
             <div class="fld"><label for="u_bateponto">Bate ponto?</label>
-              <select id="u_bateponto"><option value="sim">Sim</option><option value="nao">Não</option></select></div>
+              <select id="u_bateponto"><option value="">— escolha —</option><option value="sim">Sim</option><option value="nao">Não</option></select></div>
             <div class="fld" style="align-self:end"><button class="btn mut" type="button" id="u_zerarSenha">Zerar senha de acesso</button></div>
             <div class="fld" style="grid-column:span 2"><label>Carga horária diária</label><input id="u_carga" readonly></div>
           </div>
@@ -12749,8 +12749,8 @@ async function carregar(){
     var pt=await jaPedido("col:pontos",function(){return col("pontos").limit(tetoBoot("pontos")).get();});
     pontos=pt.docs.map(function(d){var o=d.data()||{};o.id=d.id;return o;});
     var us=await jaPedido("cfg:usuarios",function(){return db.doc("config/usuarios").get();});
-    if(us.exists&&us.data()&&us.data().lista&&us.data().lista.length){USUARIOS=us.data().lista;}
-    else{await gravarUsuarios();}
+    if(us.exists&&us.data()&&us.data().lista&&us.data().lista.length){USUARIOS=us.data().lista;guardarBaseUsuarios(USUARIOS);}
+    else{USUARIOS_BASE={};await gravarUsuarios("primeira gravação");}
     await mesclarPerfisBanco();
     normalizarNomeAlmox();
     sincronizarEquipe();
@@ -16086,7 +16086,7 @@ async function migrarRespEstoques(){
   try{doc=await db.doc("config/importacoes").get();}catch(e){return 0;}
   if(doc&&doc.exists&&doc.data()){antes=doc.data();if(antes.respEstoques)return 0;}
   var r=aplicarRespEstoques();
-  if(r.mud)await gravarUsuarios();
+  if(r.mud)await gravarUsuarios("responsáveis dos estoques (automático)");
   antes.respEstoques={quando:hojeISO(),por:usuarioAtual,marcados:r.marcados};
   try{await db.doc("config/importacoes").set(antes);}catch(e){console.warn("marcador dos responsaveis",e);}
   if(r.mud){
@@ -39654,7 +39654,181 @@ function listaUsuariosParaGravar(){
      a trava fica aqui, na raiz, porque qualquer gravação de outra coisa o levaria junto */
   return USUARIOS.filter(function(u){return u!==usNovoPendente;}).concat(fora);
 }
-async function gravarUsuarios(){if(!db)return;try{await db.doc("config/usuarios").set({lista:listaUsuariosParaGravar()});}catch(e){console.warn(e);}}
+/* v687 (14/12): A FICHA NUNCA É REGRAVADA DO ZERO NEM POR UMA CÓPIA VELHA.
+   A lista de usuários é UM documento só. Antes, cada gravação mandava a lista inteira que estava
+   na memória deste aparelho: uma aba aberta há horas apagava o que outro aparelho tinha gravado, e
+   uma ficha montada do zero (o "Adicionar" na empresa errada, que não enxergava o colaborador da
+   outra) tomava o lugar da ficha verdadeira — foi o caso de 14/12 (data de cadastro nova, e-mails,
+   função, estoques e marcas sumidos). Agora toda gravação RELÊ a lista no banco na hora, compara
+   cada ficha com a que este aparelho leu (USUARIOS_BASE) e leva ao banco SÓ os campos que mudaram
+   aqui. Se outro aparelho mudou o mesmo campo depois da leitura, nada é gravado e a ficha volta
+   como está no banco ("abra de novo"). Campos protegidos não somem numa edição; os históricos
+   (…Hist) só crescem; cada gravação deixa na ficha quem, quando e por qual tela (gravHist). */
+var USUARIOS_BASE=null,USUARIOS_APAGAR=[],FICHAS_NOVAS=[],ultimoConflitoUsuarios=[];
+var FICHA_PROTEGIDA=["cadastradoEm","emailAcesso","email","funcao","perfil","estoques","loja","ambas","facial","bateponto"];
+/* o que o próprio cadastro pode esvaziar de propósito (o campo está na tela dele) */
+var FICHA_ESVAZIA_CADASTRO=["email","funcao","estoques","facial"];
+function copiaFicha(o){return o==null?o:JSON.parse(JSON.stringify(o));}
+function txtFicha(v){
+  if(v===undefined||v===null)return "null";
+  if(Array.isArray(v))return "["+v.map(txtFicha).join(",")+"]";
+  if(typeof v==="object")return "{"+Object.keys(v).sort().filter(function(k){return v[k]!==undefined;})
+    .map(function(k){return JSON.stringify(k)+":"+txtFicha(v[k]);}).join(",")+"}";
+  return JSON.stringify(v);
+}
+function vazioFicha(v){return v==null||v===""||(Array.isArray(v)&&!v.length);}
+function guardarBaseUsuarios(lista,soNomes){
+  if(!USUARIOS_BASE||!soNomes)USUARIOS_BASE={};
+  (lista||[]).forEach(function(u){if(u&&u.nome&&(!soNomes||soNomes.indexOf(u.nome)>=0))USUARIOS_BASE[u.nome]=copiaFicha(u);});
+  if(soNomes)soNomes.forEach(function(n){if(!(lista||[]).some(function(u){return u&&u.nome===n;}))delete USUARIOS_BASE[n];});
+}
+function fichaNova(u){return FICHAS_NOVAS.indexOf(u)>=0;}
+/* a conta, sem banco: parte da lista que está no banco AGORA e aplica só o que este aparelho mudou */
+function mesclarListaUsuarios(banco,base,mem,apagar,tela,quem,quando,ehNova){
+  var saida=(banco||[]).map(copiaFicha),porNome={},conflitos=[],mudadas=[],apagadas=[];
+  saida.forEach(function(d){if(d&&d.nome)porNome[d.nome]=d;});
+  base=base||{};
+  (apagar||[]).forEach(function(n){
+    var d=porNome[n];if(!d)return;
+    if(base[n]&&txtFicha(d)!==txtFicha(base[n])){conflitos.push({nome:n,motivo:"mudou"});return;}
+    saida=saida.filter(function(x){return x!==d;});delete porNome[n];apagadas.push(n);
+  });
+  (mem||[]).forEach(function(u){
+    if(!u||!u.nome)return;
+    var d=porNome[u.nome],b=base[u.nome];
+    var nova=(ehNova&&ehNova(u))||(b&&!vazioFicha(b.cadastradoEm)&&!vazioFicha(u.cadastradoEm)&&b.cadastradoEm!==u.cadastradoEm);
+    if(nova&&d){conflitos.push({nome:u.nome,motivo:"existe"});return;}
+    if(!d){
+      if(b&&!nova){
+        /* estava no banco quando este aparelho leu e alguém tirou: só é problema se mudou algo aqui */
+        var mexeu=Object.keys(u).some(function(k){return k!=="gravHist"&&txtFicha(u[k])!==txtFicha(b[k]);});
+        if(mexeu)conflitos.push({nome:u.nome,motivo:"saiu"});
+        return;
+      }
+      var novo=copiaFicha(u);
+      novo.gravHist=[{quando:quando,por:quem,tela:tela,campos:["ficha nova"]}];
+      saida.push(novo);porNome[u.nome]=novo;mudadas.push(u.nome);return;
+    }
+    if(!b)b=copiaFicha(d);   /* veio dos perfis do banco sem estar na leitura: entra só o que difere */
+    var ks={};Object.keys(u).forEach(function(k){ks[k]=1;});Object.keys(b).forEach(function(k){ks[k]=1;});
+    var campos=Object.keys(ks).filter(function(k){return k!=="gravHist"&&txtFicha(u[k])!==txtFicha(b[k]);});
+    if(!campos.length)return;
+    var bateu=[],aplicou=[];
+    campos.forEach(function(k){
+      var mv=u[k],bv=b[k],dv=d[k];
+      if(/Hist$/.test(k)&&(mv==null||Array.isArray(mv))&&(dv==null||Array.isArray(dv))){
+        /* histórico só cresce: junta o que é novo daqui com o que já está no banco */
+        var ja={};(dv||[]).forEach(function(x){ja[txtFicha(x)]=1;});
+        var mais=(mv||[]).filter(function(x){return !ja[txtFicha(x)];});
+        if(mais.length){d[k]=(dv||[]).concat(copiaFicha(mais));aplicou.push(k);}
+        return;
+      }
+      if(txtFicha(dv)===txtFicha(mv))return;
+      if(txtFicha(dv)!==txtFicha(bv)){bateu.push(k);return;}   /* outro aparelho mudou o mesmo campo */
+      if(k==="cadastradoEm"&&!vazioFicha(dv))return;           /* a data de cadastro é só da criação */
+      if(vazioFicha(mv)&&!vazioFicha(dv)&&FICHA_PROTEGIDA.indexOf(k)>=0&&
+         !(tela==="cadastro"&&FICHA_ESVAZIA_CADASTRO.indexOf(k)>=0))return;
+      if(mv===undefined)delete d[k];else d[k]=copiaFicha(mv);
+      aplicou.push(k);
+    });
+    if(bateu.length){conflitos.push({nome:u.nome,motivo:"mudou",campos:bateu});return;}
+    if(aplicou.length){
+      d.gravHist=(d.gravHist||[]).concat([{quando:quando,por:quem,tela:tela,campos:aplicou.slice(0,15)}]).slice(-20);
+      mudadas.push(u.nome);
+    }
+  });
+  return {lista:saida,conflitos:conflitos,mudadas:mudadas,apagadas:apagadas};
+}
+/* a memória acompanha o banco sem trocar os objetos (a ficha aberta continua ligada à lista) */
+function atualizarUsuariosDoBanco(lista,soNomes){
+  var porNome={};(lista||[]).forEach(function(d){if(d&&d.nome)porNome[d.nome]=d;});
+  function copia(u,d){
+    Object.keys(u).forEach(function(k){if(!(k in d))delete u[k];});
+    var c=copiaFicha(d);Object.keys(c).forEach(function(k){u[k]=c[k];});
+  }
+  var vistos={};
+  [USUARIOS,USUARIOS_OUTRAS].forEach(function(L){
+    for(var i=L.length-1;i>=0;i--){
+      var u=L[i];if(!u||u===usNovoPendente)continue;
+      if(soNomes&&soNomes.indexOf(u.nome)<0){vistos[u.nome]=1;continue;}
+      var d=porNome[u.nome];
+      if(fichaNova(u)){
+        /* nasceu aqui com o nome de quem já existe: sai da lista, a ficha verdadeira fica */
+        if(d&&soNomes){L.splice(i,1);FICHAS_NOVAS=FICHAS_NOVAS.filter(function(x){return x!==u;});}
+        else vistos[u.nome]=1;
+        continue;
+      }
+      if(d){copia(u,d);vistos[u.nome]=1;}
+      else if(USUARIOS_BASE&&USUARIOS_BASE[u.nome])L.splice(i,1);   /* alguém tirou do banco */
+      else vistos[u.nome]=1;
+    }
+  });
+  if(!soNomes)(lista||[]).forEach(function(d){
+    if(!d||!d.nome||vistos[d.nome])return;
+    var u=copiaFicha(d);
+    if(!u.loja||u.loja===lojaAtual||u.ambas)USUARIOS.push(u);else USUARIOS_OUTRAS.push(u);
+  });
+  guardarBaseUsuarios(lista,soNomes||null);
+}
+function textoConflitoUsuarios(cs){
+  return cs.map(function(c){
+    if(c.motivo==="existe")return "Já existe colaborador com o nome "+c.nome+" — a ficha nova não foi gravada por cima dela.";
+    if(c.motivo==="saiu")return "A ficha de "+c.nome+" saiu da lista em outro aparelho.";
+    return "A ficha de "+c.nome+" mudou desde que você abriu"+(c.campos&&c.campos.length?" ("+c.campos.join(", ")+")":"")+".";
+  }).join(" ")+" Nada foi gravado: abra a ficha de novo e refaça a mudança.";
+}
+/* v687: CONFERÊNCIA SÓ DE LEITURA — fichas com sinais de terem sido regravadas como novas.
+   Não grava nada. Os registros (vendas, atendimentos, ponto) são só os da empresa aberta. */
+window.__fichasSuspeitasMF=function(){
+  var prim={};
+  function marca(n,d){if(!n||!d)return;d=String(d).slice(0,10);if(!prim[n]||d<prim[n])prim[n]=d;}
+  (pedidos||[]).forEach(function(p){[p.vendedor,p.prospector,p.instalador].forEach(function(n){marca(n,p.data);});});
+  (atendimentos||[]).forEach(function(a){marca(a.colaborador,a.data);});
+  (pontos||[]).forEach(function(p){marca(p.colaborador,p.data);});
+  var todos=USUARIOS.concat(USUARIOS_OUTRAS||[]).filter(function(u){return u&&u.nome&&u!==usNovoPendente;});
+  var fichas=todos.map(function(u){
+    var s=[];
+    if(u.cadastradoEm&&prim[u.nome]&&String(u.cadastradoEm).slice(0,10)>prim[u.nome])
+      s.push("cadastro em "+u.cadastradoEm+", mas já tem registro em "+prim[u.nome]);
+    if(u.temLogin&&vazioFicha(u.emailAcesso))s.push("tem login e está sem e-mail de acesso");
+    if(vazioFicha(u.email)&&vazioFicha(u.emailAcesso))s.push("sem e-mail nenhum");
+    if(vazioFicha(u.perfil))s.push("sem função");
+    if(vazioFicha(u.estoques)&&(u.estoquesHist||[]).some(function(h){return h&&h.entrou&&h.entrou.length;}))
+      s.push("sem estoques, mas o histórico mostra estoque marcado antes");
+    if(vazioFicha(u.loja)&&!u.ambas)s.push("sem empresa");
+    if(u.bateponto!=="sim"&&u.bateponto!=="nao")s.push("bate ponto vazio");
+    var ph=(u.permHist||[])[0];
+    if(ph&&u.cadastradoEm&&String(ph.quando||"").slice(0,10)===String(u.cadastradoEm).slice(0,10)&&prim[u.nome]&&prim[u.nome]<String(u.cadastradoEm).slice(0,10))
+      s.push("o histórico de permissões começa no dia do cadastro novo");
+    return {nome:u.nome,loja:u.loja||"",ativo:u.ativo!==false,cadastradoEm:u.cadastradoEm||"",sinais:s};
+  }).filter(function(x){return x.sinais.length;});
+  return {empresaAberta:lojaAtual,quando:iso(new Date()),fichas:fichas};
+};
+/* tela: qual tela está gravando (vai no histórico da ficha). Devolve true quando o banco aceitou. */
+async function gravarUsuarios(tela){
+  if(!db)return true;
+  var t=tela||"sistema";
+  try{
+    var snap=await db.doc("config/usuarios").get();
+    var dados=snap&&snap.exists&&snap.data();
+    var banco=(dados&&dados.lista)||[];
+    var r=mesclarListaUsuarios(banco,USUARIOS_BASE,listaUsuariosParaGravar(),USUARIOS_APAGAR,t,
+      usuarioAtual||"sistema",iso(new Date()),fichaNova);
+    if(r.conflitos.length){
+      ultimoConflitoUsuarios=r.conflitos;
+      atualizarUsuariosDoBanco(banco,r.conflitos.map(function(c){return c.nome;}));
+      var msg=textoConflitoUsuarios(r.conflitos);
+      console.warn("usuarios: gravação recusada",r.conflitos);
+      try{toast(msg);}catch(e){}
+      return false;
+    }
+    if(r.mudadas.length||r.apagadas.length)await db.doc("config/usuarios").set({lista:r.lista});
+    USUARIOS_APAGAR=[];
+    FICHAS_NOVAS=FICHAS_NOVAS.filter(function(u){return r.mudadas.indexOf(u.nome)<0;});
+    atualizarUsuariosDoBanco(r.lista);
+    return true;
+  }catch(e){console.warn("gravar usuarios",e);return false;}
+}
 async function gravarOrigens(){if(!db)return;try{await db.doc("config/origens").set({lista:ORIGENS});}catch(e){console.warn(e);}}
 function daLoja(lista){return lista.filter(function(x){return !x.loja||x.loja===lojaAtual;});}
 function caixaPor(id){return caixas.filter(function(c){return c.id===id;})[0]||null;}
@@ -40275,7 +40449,7 @@ async function desativarColaborador(){
     (ligar?"Ele volta para as listas de responsável e volta a entrar no sistema."
          :"Ele sai do menu de responsáveis e das listas, e não consegue mais entrar no sistema. O histórico dele continua inteiro.")))return;
   u.ativo=ligar;$("u_ativo").value=ligar?"sim":"nao";
-  await gravarUsuarios();sincronizarEquipe();
+  await gravarUsuarios(ligar?"reativar":"desativar");sincronizarEquipe();
   if(!ligar)desligarZapDe(u.nome);   /* 06/11: inativado não envia mais pelo WhatsApp do sistema */
   var aviso="";
   if(modoBanco()&&u.temLogin){
@@ -40343,7 +40517,7 @@ async function desconectarAcessoColaborador(){
   if(voltar){delete u.desconectadoEm;delete u.desconectadoPor;u.ativo=true;}
   else{u.desconectadoEm=hojeISO()+" "+agoraHM();u.desconectadoPor=usuarioAtual;u.ativo=false;}
   $("u_ativo").value=u.ativo===false?"nao":"sim";
-  await gravarUsuarios();sincronizarEquipe();
+  await gravarUsuarios("desconectar acesso");sincronizarEquipe();
   if(u.ativo===false)desligarZapDe(u.nome);   /* 06/11: acesso desconectado desliga o WhatsApp do sistema */
   var agora=!!(r&&r.sessoesEncerradas);
   avisoUsuario(voltar
@@ -40375,12 +40549,17 @@ async function apagarColaborador(){
   if(ix>=0)USUARIOS.splice(ix,1);
   /* a gravação normal engole erro do banco: aqui não pode, senão o cadastro some da tela
      e volta no próximo carregamento. Recusando, o colaborador é devolvido à lista com o motivo */
+  /* v687: sai da lista relida no banco, pelo nome — nunca regravando a lista inteira da memória */
   if(db){
-    try{await db.doc("config/usuarios").set({lista:listaUsuariosParaGravar()});}
-    catch(e){
-      if(ix>=0)USUARIOS.splice(ix,0,u);
+    USUARIOS_APAGAR.push(u.nome);
+    var okAp=await gravarUsuarios("apagar colaborador");
+    if(!okAp){
+      USUARIOS_APAGAR=USUARIOS_APAGAR.filter(function(n){return n!==u.nome;});
+      if(ix>=0&&USUARIOS.indexOf(u)<0)USUARIOS.splice(ix,0,u);
       avisoUsuario('<div class="note crit"><b>O banco não aceitou apagar '+esc(u.nome)+":</b> "+
-        esc((e&&e.message)||String(e))+" <br>O cadastro continua como estava.</div>");
+        esc(ultimoConflitoUsuarios.length?textoConflitoUsuarios(ultimoConflitoUsuarios):"a gravação foi recusada.")+
+        " <br>O cadastro continua como estava.</div>");
+      ultimoConflitoUsuarios=[];
       renderUsuarios();return;
     }
   }
@@ -40684,7 +40863,8 @@ function abrirUsuario(i){
   $("u_entrada").value=u.entrada||j.entrada;$("u_almocoIni").value=u.almocoIni||j.almocoIni;
   $("u_almocoFim").value=u.almocoFim||j.almocoFim;$("u_saida").value=u.saida||j.saida;
   $("u_tolerancia").value=(u.tolerancia==null?2:u.tolerancia);
-  $("u_bateponto").value=u.bateponto||"sim";
+  /* v687: vazio fica vazio (antes virava "Sim" na tela e ia ao banco no próximo Salvar) */
+  $("u_bateponto").value=(u.bateponto==="sim"||u.bateponto==="nao")?u.bateponto:"";
   $("u_telasNovas").value=(u.telasNovas===true)?"sim":"nao";$("u_telasNovas").disabled=!ehAdministrador();
   try{$("u_testeTrafego").value=(u.testeTrafego===true)?"sim":"nao";$("u_testeTrafego").disabled=!ehAdministrador();}catch(eTT){}
   $("u_zapConectar").value=(u.zapConectar===true)?"sim":"nao";$("u_zapConectar").disabled=true;
@@ -52608,7 +52788,7 @@ async function gerarDemo(){
   });
   /* um colaborador inativo, para as autorizações e as listas mostrarem a diferença */
   var inativo={nome:"Jaqueline Nunes",perfil:"Prospector"};
-  await gravarUsuarios();sincronizarEquipe();
+  await gravarUsuarios("demonstração");sincronizarEquipe();
   log.push("remuneração, jornada, endereço e dados pessoais dos 7 colaboradores");
 
   /* --- fornecedores --- */
@@ -53155,7 +53335,7 @@ async function gerarDemo(){
     vB.guardaGeo="-19.858900, -44.607200";vB.guardaValor=180;
     if(!EMPRESA.geo){EMPRESA.geo="-19.860300, -44.608700";try{await gravarEmpresa();}catch(eE){}}
     var uG=usuarioPor("Guilherme Guimarães");
-    if(uG&&!uG.geo){uG.geo="-19.872400, -44.596100";try{await gravarUsuarios();}catch(eU){}}
+    if(uG&&!uG.geo){uG.geo="-19.872400, -44.596100";try{await gravarUsuarios("demonstração");}catch(eU){}}
     /* cliente sem ponto no mapa não tem como ter deslocamento calculado */
     var pts=["-19.851200, -44.601900","-19.866700, -44.619500","-19.845300, -44.588400"];
     var cds=clientes.filter(function(c){return c.demo;}).slice(0,3);
@@ -55856,7 +56036,7 @@ async function responderConsentimento(aceitou){
     /* o consentimento é da pessoa: vai no documento dela (config/usuarios só o Administrador grava) */
     try{await salvarFacialDoc(u.nome||usuarioAtual,aceitou?{consentiuEm:carimbo}:{recusouEm:carimbo});}catch(e){console.warn("consentimento",e);}
     if(aceitou&&db&&typeof db.registrarConsentimentoFacial==="function"){try{await db.registrarConsentimentoFacial();}catch(e){}}
-    if(!modoBanco()||(perfilBanco&&perfilBanco.funcao==="Administrador")){try{await gravarUsuarios();}catch(e){console.warn(e);}}
+    if(!modoBanco()||(perfilBanco&&perfilBanco.funcao==="Administrador")){try{await gravarUsuarios("consentimento facial");}catch(e){console.warn(e);}}
   }
   if(cb)cb(aceitou);
 }
@@ -74362,7 +74542,7 @@ async function atualizarFuncaoBanco(){
     await chamarFuncaoBanco("criar-acesso",{email:em,nome:u.nome,funcao:u.perfil||"Vendedor",
       loja:empresaDaFicha(u),somenteFuncao:true});
     u.funcaoBanco=u.perfil||"Vendedor";
-    await gravarUsuarios();
+    await gravarUsuarios("função no banco");
     try{await mesclarPerfisBanco();sincronizarEquipe();}catch(e){}
     al.innerHTML='<div class="note ok"><b>Função atualizada para '+esc(u.perfil||"Vendedor")+".</b> Ela vale no próximo login dele.</div>";
     renderUsuarios();ajustarAcessoUsuario();
@@ -74459,7 +74639,7 @@ async function cadastrarAcessoUsuario(){
       jornada:{entrada:u.entrada||"08:00",almocoIni:u.almocoIni||"12:00",almocoFim:u.almocoFim||"13:30",saida:u.saida||"18:00",
         tolerancia:(u.tolerancia==null?2:u.tolerancia),bateponto:u.bateponto||"sim"}});
     u.emailAcesso=em;u.loja=loja;u.temLogin=true;u.ativo=true;
-    await gravarUsuarios();
+    await gravarUsuarios("criar acesso");
     try{await mesclarPerfisBanco();sincronizarEquipe();}catch(e){}
     $("u_acSenha").value="";$("u_acSenha2").value="";
     al.innerHTML='<div class="note ok"><b>'+(r.criado?"Acesso criado":"Senha atualizada")+" para "+esc(u.nome)+".</b> "+
@@ -89979,11 +90159,16 @@ function ligar(){
     var n=$("usNome").value.trim();
     if(!n){toast("Escreva o nome.");return;}
     if(USUARIOS.some(function(u){return u.nome===n;})){toast("Esse usuário já existe.");return;}
+    /* v687: o colaborador da OUTRA empresa não aparece nesta lista, mas existe — o "Adicionar" com o
+       nome dele montava uma ficha do zero que, salva, tomava o lugar da verdadeira (caso de 14/12) */
+    var naOutra=(USUARIOS_OUTRAS||[]).filter(function(u){return u.nome===n;})[0];
+    if(naOutra){toast("Esse colaborador já existe na "+nomeLojaId(naOutra.loja)+". Para mexer na ficha dele, entre nessa empresa.");return;}
     /* O CADASTRO NÃO É MAIS GRAVADO AQUI (26/10). Ele nascia SEM EMPRESA e ia direto para o
        banco, antes de a ficha abrir — foi assim que o Erico (19/10), a Flavia e o Gustavo
        (20/09) ficaram sem empresa nenhuma. Agora ele é montado na memória, a ficha abre
        pedindo a empresa, e quem grava é o "Salvar colaborador". Desistindo, ele sai da lista. */
     usNovoPendente={nome:n,perfil:$("usPerfil").value,ativo:true,cadastradoEm:hojeISO()};
+    FICHAS_NOVAS.push(usNovoPendente);
     USUARIOS.push(usNovoPendente);
     sincronizarEquipe();$("usNome").value="";
     renderUsuarios();abrirUsuario(USUARIOS.length-1);
@@ -90007,7 +90192,7 @@ function ligar(){
   $("u_temfilhos").onchange=toggleFilhos;
   $("u_zerarSenha").onclick=async function(){
     if(!editandoUs){toast("Salve o colaborador primeiro.");return;}
-    delete editandoUs.senha;await gravarUsuarios();
+    delete editandoUs.senha;await gravarUsuarios("zerar senha");
     toast("Senha zerada. No próximo acesso "+editandoUs.nome+" cria uma nova.");};
   $("lg_user").onchange=ajustarLogin;
   $("lg_entrar").onclick=entrarSistema;
@@ -90059,9 +90244,15 @@ function ligar(){
   $("usSalvar").onclick=function(){return travaSalvar("usSalvar",async function(){
     var n=$("u_nome").value.trim();
     if(!n){$("u_alerta").innerHTML='<div class="note crit"><b>O nome é obrigatório.</b></div>';return;}
-    var dup=USUARIOS.filter(function(u){return u.nome===n&&u!==editandoUs;})[0];
-    if(dup){$("u_alerta").innerHTML='<div class="note crit"><b>Já existe colaborador com este nome.</b></div>';return;}
+    /* v687: o nome repetido é procurado nas DUAS empresas — a lista da outra fica fora da tela */
+    var dup=USUARIOS.concat(USUARIOS_OUTRAS||[]).filter(function(u){return u.nome===n&&u!==editandoUs;})[0];
+    if(dup){$("u_alerta").innerHTML='<div class="note crit"><b>Já existe colaborador com este nome'+
+      (USUARIOS.indexOf(dup)<0?" na "+esc(nomeLojaId(dup.loja))+". Para mexer na ficha dele, entre nessa empresa":"")+".</b></div>";return;}
+    /* v687: "Bate ponto" não é mais preenchido sozinho com "Sim" — vazio, a pessoa escolhe */
+    if(!$("u_bateponto").value){$("u_alerta").innerHTML='<div class="note crit"><b>Escolha se este colaborador bate ponto.</b></div>';
+      try{$("u_bateponto").focus();}catch(e){}return;}
     var u=editandoUs||{ativo:true,cadastradoEm:hojeISO()};
+    if(!editandoUs)FICHAS_NOVAS.push(u);
     var nomeAntigo=u.nome;
     u.nome=n;u.perfil=$("u_perfil").value;u.ativo=($("u_ativo").value==="sim");
     /* A EMPRESA É OBRIGATÓRIA (26/10): sem ela o colaborador não entra na lista de nenhuma
@@ -90124,8 +90315,17 @@ function ligar(){
       pontos.forEach(function(p){if(p.colaborador===nomeAntigo)p.colaborador=n;});
       if(metas[nomeAntigo]){metas[n]=metas[nomeAntigo];delete metas[nomeAntigo];await gravarMetas();}
       if(usuarioAtual===nomeAntigo)usuarioAtual=n;
+      if(!fichaNova(u))USUARIOS_APAGAR.push(nomeAntigo);   /* v687: o nome antigo sai da lista relida */
     }
-    await gravarUsuarios();sincronizarEquipe();aplicarPerfil();
+    /* v687: a gravação parte da ficha relida no banco e leva só os campos mudados; recusada, avisa */
+    var okUs=await gravarUsuarios("cadastro");
+    if(!okUs){
+      USUARIOS_APAGAR=USUARIOS_APAGAR.filter(function(x){return x!==nomeAntigo;});
+      avisoUsuario('<div class="note crit"><b>A ficha não foi gravada.</b> '+
+        esc(ultimoConflitoUsuarios.length?textoConflitoUsuarios(ultimoConflitoUsuarios):"O banco recusou a gravação; tente de novo.")+"</div>");
+      ultimoConflitoUsuarios=[];sincronizarEquipe();renderUsuarios();return;
+    }
+    sincronizarEquipe();aplicarPerfil();
     if(dPerm){try{await registrarLogPerm(Object.assign({alvo:"usuario",nome:n},dPerm,{quando:undefined}));}catch(eLg){console.warn("permlog",eLg);}}
     editandoUs=null;$("usForm").hidden=true;$("usLista").hidden=false;
     renderUsuarios();render();toast("Colaborador salvo.");},this,arguments);};
@@ -90156,7 +90356,7 @@ function ligar(){
       funcoes.push(f);
     }
     if(antigo&&antigo!==n)USUARIOS.forEach(function(u){if(u.perfil===antigo)u.perfil=n;});
-    await gravarFuncoes();await gravarUsuarios();
+    await gravarFuncoes();await gravarUsuarios("funções");
     editandoFc=null;$("fcForm").hidden=true;$("fcLista").hidden=false;
     aplicarPerfil();renderFuncoes();renderPermissoes();renderUsuarios();
     toast(nova?"Função criada. Ajuste as permissões na aba Permissões.":"Função salva.");};
@@ -92530,7 +92730,7 @@ async function entrarSistema(){
     if(s1.length<4){$("lg_alerta").innerHTML='<div class="note crit"><b>A senha precisa de ao menos 4 caracteres.</b></div>';return;}
     if(s1!==$("lg_senha2").value){$("lg_alerta").innerHTML='<div class="note crit"><b>As duas senhas não são iguais.</b></div>';return;}
     u.senha=hashSenha(s1);
-    await gravarUsuarios();
+    await gravarUsuarios("entrada (senha)");
   } else if(hashSenha(s1)!==u.senha){
     $("lg_alerta").innerHTML='<div class="note crit"><b>Senha incorreta.</b></div>';
     $("lg_senha").value="";$("lg_senha").focus();return;
@@ -92539,7 +92739,7 @@ async function entrarSistema(){
   try{$("usuario").value=nome;}catch(e){}
   try{$("loja").value=lojaAtual;}catch(e){}
   u.ultimoAcesso=new Date().toISOString();
-  await gravarUsuarios();
+  await gravarUsuarios("entrada");
   $("login").hidden=true;
   alertados={};
   aplicarPerfil();render();
@@ -92838,7 +93038,10 @@ async function mesclarPerfisBanco(){
      A limpeza é da lista GLOBAL, feita antes do filtro de empresa — é ela que vai ao banco. */
   var comLogin={};ps.forEach(function(p){comLogin[p.nome]=1;});
   var antes=USUARIOS.length;
-  USUARIOS=USUARIOS.filter(function(u){return comLogin[u.nome]||u.cadastradoEm||NOMES_USUARIOS_EXEMPLO.indexOf(u.nome)<0;});
+  USUARIOS=USUARIOS.filter(function(u){
+    var fica=comLogin[u.nome]||u.cadastradoEm||NOMES_USUARIOS_EXEMPLO.indexOf(u.nome)<0;
+    if(!fica)USUARIOS_APAGAR.push(u.nome);   /* v687: a gravação relê o banco — o que sai é dito pelo nome */
+    return fica;});
   var mudou=(USUARIOS.length!==antes);
   /* só a equipe DESTA empresa entra nas listas de trabalho (23/10), mais quem vê as duas.
      Quem fica de fora é GUARDADO: `config/usuarios` é global, e a gravação devolve as duas
@@ -92846,7 +93049,7 @@ async function mesclarPerfisBanco(){
   var todos=USUARIOS;
   USUARIOS=todos.filter(function(u){return !u.loja||u.loja===lojaAtual||u.ambas;});
   USUARIOS_OUTRAS=todos.filter(function(u){return USUARIOS.indexOf(u)<0;});
-  if(mudou)await gravarUsuarios();
+  if(mudou)await gravarUsuarios("perfis do banco");
 }
 /* QUANTO CADA PARTE DA ENTRADA LEVOU (14/10). Medido no computador dele: o banco terminava
    de responder aos 16,4 s e a tela só liberava aos 34,2 s — 18,9 SEGUNDOS de conta rodando no
