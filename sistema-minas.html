@@ -56439,6 +56439,22 @@ function realizadoMetas(quem,de,ate){
     return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
       (!quem||p.vendedor===quem||p.prospector===quem||p.instalador===quem);});
   var lAniv=listaMetaAniv(),lPos=metaTipos.posvenda||[];
+  /* ===== FATURAMENTO DA META = A CONTA DA COMISSÃO (14/12, v682, decisão dele) =====
+     (1) a parte sai do depreciado SEM o frete pago pela loja (valorComissaoPedido) — frete nunca
+     entra na meta; (2) entra quem tem parte pela divisaoDaVenda (a mesma da comissão), também quem
+     só tem parte pela divisão da OS (a manutenção na OS externa); a parte que na OS não vai para
+     ninguém (prestador) continua sem dono, e a bancada continua sem parte. A quantidade de
+     "Vendas fechadas" (vds) NÃO muda. MÊS FECHADO NÃO MUDA: o fechamento não guarda valor (o prêmio
+     é refeito na hora), então a venda que conta num mês já fechado em Remunerações segue a conta
+     antiga (depreciado com o frete da loja, só vendedor/prospector/instalador do pedido). */
+  function fechadaMeta(p){var dc=dataContaVenda(p);return !!dc&&mesFechado(p.loja,comp(dc));}
+  var vdsFat=pedidos.filter(function(p){
+    var dc=dataContaVenda(p);
+    if(ehTeste(p)||pedidoNaoEhVenda(p)||p.loja!==lojaAtual||!vendaContaNoMes(p)||!dc||dc<de||dc>ate)return false;
+    if(!quem)return true;
+    if(fechadaMeta(p))return p.vendedor===quem||p.prospector===quem||p.instalador===quem;
+    return entraNaVenda(p,quem);});
+  var encSaldo=Math.round(ajustesSaldoEnc(comp(de),quem).reduce(function(a,x){return a+(+x.valor||0);},0)*100)/100;
   return {
     aniversario:ats.filter(function(a){return atendDaMetaTipo(a,lAniv);}).length,
     posvenda:ats.filter(function(a){return atendDaMetaTipo(a,lPos);}).length,
@@ -56455,12 +56471,44 @@ function realizadoMetas(quem,de,ate){
     /* regra do Wagner (12/09): faturamento da meta = valor depreciado pela forma de pagamento, dividido pela posição
        (prospector 20 · vendedor 60 · instalador 20); a equipe toda soma o depreciado inteiro de cada venda */
     /* v606: o saldo da encomenda pago no mês entra na meta como entrou na comissão */
-    faturamento:Math.round((vds.reduce(function(a,p){
-      if(!quem)return a+valorDepreciadoPedido(p);
-      return a+posicoesNaVenda(p,quem).reduce(function(t,x){return t+x.v;},0);},0)+
-      ajustesSaldoEnc(comp(de),quem).reduce(function(a,x){return a+(+x.valor||0);},0))*100)/100
+    /* v682: a mesma conta da comissão (extratoRemuneracao: posicoesNaVenda(p, quem, true)); a equipe
+       toda, o depreciado sem o frete da loja de cada venda, uma vez. Mês fechado: a conta antiga. */
+    faturamento:Math.round((vdsFat.reduce(function(a,p){
+      var velha=fechadaMeta(p);
+      if(!quem)return a+(velha?valorDepreciadoPedido(p):valorComissaoPedido(p));
+      return a+posicoesNaVenda(p,quem,!velha).reduce(function(t,x){return t+x.v;},0);},0)+encSaldo)*100)/100,
+    /* v682: o saldo de encomenda pago no mês que está dentro do faturamento (para a frase das telas) */
+    encSaldo:encSaldo
   };
 }
+/* v682: CONFERÊNCIA SÓ DE LEITURA do efeito da meta alinhada — o "feito" de faturamento do mês pela
+   conta de antes (depreciado com o frete da loja, só quem está no pedido) e pela de agora, por pessoa
+   da empresa aberta. Não grava nada; serve para mostrar ao Wagner o efeito no prêmio. */
+function metaFatContaAntiga(quem,de,ate){
+  var vds=pedidos.filter(function(p){
+    var dc=dataContaVenda(p);
+    return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
+      (!quem||p.vendedor===quem||p.prospector===quem||p.instalador===quem);});
+  return Math.round((vds.reduce(function(a,p){
+    if(!quem)return a+valorDepreciadoPedido(p);
+    return a+posicoesNaVenda(p,quem).reduce(function(t,x){return t+x.v;},0);},0)+
+    ajustesSaldoEnc(comp(de),quem).reduce(function(a,x){return a+(+x.valor||0);},0))*100)/100;
+}
+window.__metaAntesDepoisMF=function(c){
+  var d=new Date(c+"-01T00:00:00"),de=iso(new Date(d.getFullYear(),d.getMonth(),1)),ate=iso(new Date(d.getFullYear(),d.getMonth()+1,0));
+  return {empresa:nomeLoja(),mes:c,fechado:mesFechado(lojaAtual,c),linhas:EQUIPE.map(function(n){
+    var antes=metaFatContaAntiga(n,de,ate),depois=realizadoMetas(n,de,ate).faturamento;
+    var mp=metaProporcional(n,de,ate).alvo.faturamento;
+    return {nome:n,meta:mp,antes:antes,depois:depois,dif:Math.round((depois-antes)*100)/100,
+      pctAntes:mp>0?Math.min(100,Math.round(antes/mp*100)):null,pctDepois:mp>0?Math.min(100,Math.round(depois/mp*100)):null};
+  }).filter(function(x){return x.antes||x.depois;})};
+};
+/* v682 (regra dele): o saldo de encomenda pago no período entra na meta, mas não nos quadros de vendas */
+function textoEncSaldoMeta(r){
+  var v=r&&+r.encSaldo||0;
+  return v>0?"A meta inclui "+BRL(v)+" de saldo de encomenda pago no período, que não aparece nos quadros de vendas.":"";
+}
+function notaEncSaldoMeta(r){var t=textoEncSaldoMeta(r);return t?'<div class="note" style="margin-top:10px">'+esc(t)+"</div>":"";}
 function metaProporcional(quem,de,ate){
   var m0=metaDe(quem),sem=metaSemanaDe(quem),o={},m={},cheia=true,porSemana={};
   var d=new Date(de+"T00:00:00");
@@ -56722,7 +56770,7 @@ function renderMetasOp(){
       return '<div class="kpi"><div class="l">'+esc(l.n)+'</div><div class="v">'+fmtMeta(l,b.real[l.k])+
         '</div><div class="l" style="margin-top:4px">meta '+(b.alvo.alvo[l.k]?fmtMeta(l,b.alvo.alvo[l.k]):"—")+" · "+
         (b.alvo.alvo[l.k]>0?pct+"%":"sem meta")+"</div></div>";}).join("");
-  $("moBarras").innerHTML=b.html;
+  $("moBarras").innerHTML=b.html+notaEncSaldoMeta(b.real);   /* v682 */
   $("moFat").innerHTML=cardFaturamento(quem);
 
   /* tabela: por colaborador quando é a equipe toda, por linha de meta quando é um só */
@@ -58133,6 +58181,9 @@ function apMetasHtml(d){
   var js=d.js,frase="As metas são sempre da semana de domingo a sábado que contém a data escolhida: "+
     "semana de "+apData(js.de)+" a "+apData(js.ate)+", mesmo com o período em dia, mês ou datas livres.";
   var h='<div class="ap-bloco"><h3>Metas da semana</h3><p class="ap-frase">'+esc(frase)+"</p>";
+  /* v682: o saldo de encomenda que está dentro do faturamento da meta */
+  var tEnc=textoEncSaldoMeta(d.quem?(d.metasUm&&d.metasUm.real):(d.totEq&&d.totEq.real));
+  if(tEnc)h+='<p class="ap-nota ap-enc">'+esc(tEnc)+"</p>";
   if(d.quem){
     var m=d.metasUm;
     if(!m||!m.linhas.length){
@@ -58813,7 +58864,7 @@ function renderDash(){
   $("dashMetaRel").innerHTML=bm.comMeta
     ? '<b style="color:'+corM+'">'+bm.media+"% de cumprimento</b> · "+d.j.rot+(bm.alvo.cheia?"":" · meta proporcional")
     : "sem meta definida";
-  $("dashMetas").innerHTML=bm.comMeta?bm.html
+  $("dashMetas").innerHTML=bm.comMeta?bm.html+notaEncSaldoMeta(bm.real)   /* v682 */
     :'<div class="note warn" style="margin-top:14px"><b>Nenhuma meta definida'+(quem?" para "+esc(quem):"")+
      ".</b> O Administrador define em Configurações › Configurações de Meta.</div>";
 
