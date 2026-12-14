@@ -58531,36 +58531,46 @@ function campeaoDaLista(lista,loja,quem,j,outra){
 /* os pedidos da outra empresa: a leitura de sempre (o banco só entrega se o Administrador puder) */
 /* a outra empresa: pedidos, meses fechados e saldo de encomenda dela, lidos uma vez por clique
    (a realizadoMetas só enxerga a empresa aberta; sem os fechamentos e os ajustes dela o valor sairia diferente) */
+/* v685: a v683 chamava db.col(...), que NÃO existe no banco do sistema (o nome é collection, pelo
+   col() de sempre) — a leitura dava erro em toda abertura e o campeão ficava só com a empresa aberta.
+   Sem banco ligado (demonstração) não há outra empresa para ler: isso também vira aviso. */
 async function campeaoPedidosOutra(loja,j){
-  if(typeof window.__campeaoOutraMF==="function"){var t=window.__campeaoOutraMF(loja,j)||[];
-    return Array.isArray(t)?{pedidos:t,fechamentos:[],ajustes:[]}:{pedidos:t.pedidos||[],fechamentos:t.fechamentos||[],ajustes:t.ajustes||[]};}
-  if(!db||!modoBanco())return {pedidos:[],fechamentos:[],ajustes:[]};
+  if(!db||!modoBanco())throw new Error("sem o banco ligado não dá para ler a outra empresa");
   function docs(s){return ((s&&s.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;});}
   var r=await Promise.all([
-    db.col("pedidos").get({loja:loja,lojaEstrita:true,de:diasAntesISO(j.de,120),ate:j.ate,campoData:"data"}),
-    db.col("fechamentos").get({loja:loja,lojaEstrita:true,de:j.de,ate:j.ate}),
-    db.col("ajustes").get({loja:loja,lojaEstrita:true,de:j.de,ate:j.de})]);
+    col("pedidos").get({loja:loja,lojaEstrita:true,de:diasAntesISO(j.de,120),ate:j.ate,campoData:"data"}),
+    col("fechamentos").get({loja:loja,lojaEstrita:true,de:j.de,ate:j.ate}),
+    col("ajustes").get({loja:loja,lojaEstrita:true,de:j.de,ate:j.de})]);
+  if(r[0]&&r[0].parouPorFalha)throw new Error("a leitura dos pedidos parou no meio");
   return {pedidos:docs(r[0]),fechamentos:docs(r[1]),ajustes:docs(r[2])};
 }
 async function campeaoRanking(tipo){
   if(!ehAdministrador())throw new Error("Só o Administrador vê o campeão.");
   var j=campeaoJanela(tipo),outra=outraLojaDe(lojaAtual),aviso="",dOutra={pedidos:[],fechamentos:[],ajustes:[]};
   try{dOutra=await campeaoPedidosOutra(outra,j);}
-  catch(e){aviso="Não deu para ler as vendas da "+nomeLojaId(outra)+" ("+motivoBanco(e)+"): o ranking mostra só a "+nomeLojaId(lojaAtual)+".";}
+  catch(e){dOutra={pedidos:[],fechamentos:[],ajustes:[]};
+    aviso="Não deu para ler as vendas da "+nomeLojaId(outra)+" ("+motivoBanco(e)+"). O resultado mostra só a "+nomeLojaId(lojaAtual)+".";}
+  /* v685: a loja de cada um vem dos PEDIDOS dele, nunca do cadastro (quem não tem loja no cadastro
+     caía na empresa aberta e as vendas dele eram procuradas no lugar errado). Cada pessoa é medida
+     nas DUAS empresas; quem vende nas duas concorre uma vez, com a soma e as duas lojas. */
   var pessoas=(USUARIOS||[]).concat(USUARIOS_OUTRAS||[]).filter(function(u){return u&&u.nome&&u.ativo!==false&&!u.prestador&&!u.teste;});
-  var vistos={},conc=[];
+  var vistos={},conc=[],lojas=[lojaAtual,outra];
   pessoas.forEach(function(u){
     if(vistos[u.nome])return;vistos[u.nome]=1;
-    var loja=u.loja||lojaAtual;
-    var r=loja===lojaAtual?campeaoDaLista(pedidos,loja,u.nome,j):campeaoDaLista(dOutra.pedidos,loja,u.nome,j,dOutra);
-    if(r.n>0)conc.push({nome:u.nome,loja:loja,lojaNome:CMP_LOJA_NOME[loja]||nomeLojaId(loja),fat:r.fat,n:r.n,foto:u.facial||""});
+    var fat=0,n=0,onde=[];
+    lojas.forEach(function(L){
+      var r=L===lojaAtual?campeaoDaLista(pedidos,L,u.nome,j):campeaoDaLista(dOutra.pedidos,L,u.nome,j,dOutra);
+      if(r.n>0){fat+=r.fat;n+=r.n;onde.push(L);}
+    });
+    if(n>0)conc.push({nome:u.nome,loja:onde[0],lojas:onde,lojaNome:onde.map(function(L){return CMP_LOJA_NOME[L]||nomeLojaId(L);}).join(" + "),
+      fat:Math.round(fat*100)/100,n:n,foto:u.facial||""});
   });
   conc.sort(function(a,b){return b.fat-a.fat||b.n-a.n||ordAZ(a.nome,b.nome);});
   var campeoes=conc.length?conc.filter(function(c){return c.fat===conc[0].fat&&c.n===conc[0].n;}):[];
   return {tipo:tipo,j:j,conc:conc,campeoes:campeoes,podio:conc.slice(0,3),aviso:aviso};
 }
 var CMP_LOJA_NOME={mf:"Minas Filtros · Pará de Minas",wf:"WF · Nova Serrana"};
-window.__campeaoMF={ranking:campeaoRanking,janela:campeaoJanela,abrir:function(t){return abrirCampeao(t);},fechar:function(){fecharCampeao();}};
+window.__campeaoMF={ranking:campeaoRanking,lerOutra:campeaoPedidosOutra,janela:campeaoJanela,abrir:function(t){return abrirCampeao(t);},fechar:function(){fecharCampeao();}};
 /* ---------- a festa do campeão: tela cheia, sorteio com tambor, campeão com fogos e balões, pódio ----------
    Som feito pelo próprio navegador (WebAudio), só depois do clique; o "sem som" fica só neste aparelho.
    Ícones e desenhos em SVG e canvas, sem emoji. Nada é gravado no banco. */
@@ -58613,6 +58623,7 @@ function cmpCss(){
     ".cmp-deg.p1{height:auto;padding-top:28px}.cmp-deg.p2{padding-top:16px}.cmp-deg.p3{padding-top:8px}"+
     ".cmp-bts{position:relative;z-index:2;display:flex;gap:12px;margin-top:clamp(12px,3vh,26px);flex-wrap:wrap;justify-content:center}"+
     ".cmp-bt{background:#ffd34d;color:#1a1a1a;border:0;border-radius:999px;padding:12px 22px;font:inherit;font-weight:800;cursor:pointer}.cmp-bt.sec{background:rgba(255,255,255,.15);color:#fff;border:1px solid rgba(255,255,255,.35)}"+
+    ".cmp-aviso-forte{font-size:clamp(16px,2.4vw,24px)!important;max-width:760px!important;padding:16px 20px!important;background:rgba(255,120,60,.28)!important;border:2px solid #ffb347!important;line-height:1.4}"+
     ".cmp-aviso{position:relative;z-index:2;background:rgba(255,190,60,.18);border:1px solid rgba(255,190,60,.5);border-radius:10px;padding:8px 12px;margin-top:10px;font-size:14px;max-width:640px}"+
     ".cmp-balao{position:absolute;bottom:-140px;z-index:1;animation:cmpBalao linear forwards}"+
     "@keyframes cmpBalao{to{transform:translateY(-130vh) rotate(8deg)}}"+
@@ -58654,8 +58665,19 @@ async function abrirCampeao(tipo){
   var R;
   try{R=await campeaoRanking(tipo);}catch(e){toast(motivoBanco(e));return false;}
   CMP.dados=R;CMP.on=true;cmpAudio();
-  cmpSorteio();
+  if(R.aviso)cmpAvisoAntes();else cmpSorteio();
   return true;
+}
+/* v685: a leitura da outra empresa falhou — a tela PARA aqui e diz, antes do sorteio */
+function cmpAvisoAntes(){
+  var R=CMP.dados,t=cmpTela();cmpLimpar();t.hidden=false;
+  t.setAttribute("data-fase","aviso");
+  t.innerHTML='<p class="cmp-tit">'+esc(R.tipo==="mes"?"Campeão do mês":"Campeão da semana")+"</p>"+
+    '<div class="cmp-aviso cmp-aviso-forte" id="cmpAviso" role="alert"><b>Atenção: o campeão não está completo.</b><br>'+esc(R.aviso)+"</div>"+
+    '<div class="cmp-bts"><button type="button" class="cmp-bt" id="cmpSeguir">Sortear assim mesmo</button>'+
+    '<button type="button" class="cmp-bt" id="cmpFecharA">Fechar</button></div>';
+  document.getElementById("cmpSeguir").onclick=function(){cmpAudio();cmpSorteio();};
+  document.getElementById("cmpFecharA").onclick=fecharCampeao;
 }
 function cmpSorteio(){
   var R=CMP.dados,t=cmpTela();cmpLimpar();t.hidden=false;
