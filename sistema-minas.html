@@ -20659,6 +20659,22 @@ function ajustarSelecaoSerieVenda(){
   }
   function livre(){sel.hidden=true;inp.hidden=false;inp.readOnly=false;escOff();}
   if(!p||!controlaSerie(p)){livre();nota.hidden=true;return;}
+  /* ===== v691 (regra dele, 15/12): QUEM VENDE NÃO É QUEM INSTALA — A SÉRIE NÃO É PEDIDA AQUI =====
+     A série é do aparelho que SAI DA MÃO de quem instala, e ele escolhe na caixinha DELE, na
+     janela da instalação. Pedir a quem vendeu fazia o vendedor escolher o aparelho de outra
+     pessoa — e era assim que a série e a unidade acabavam em lugares diferentes. A regra de
+     QUANDO a série é cobrada já existia desde a v648 (`serieCobradaAgoraNaVenda`): aqui a tela
+     passa a seguir a MESMA regra, para não pedir o que não vai ser cobrado. Vendedor que instala
+     continua exatamente como antes, e a venda sem instalação (o cliente leva) também. */
+  if(!serieCobradaAgoraNaVenda()){
+    var ro0=inp.readOnly;inp.readOnly=false;inp.value="";inp.readOnly=ro0;
+    sel.hidden=true;inp.hidden=true;escOff();
+    try{serBoxZerar();}catch(eZ0){}
+    nota.innerHTML="<b>A série é informada por quem instalar.</b> Ela sai do estoque de quem for "+
+      "instalar, na janela da instalação.";
+    nota.hidden=false;
+    return;
+  }
   if(!seriesLidas){
     livre();nota.hidden=true;
     if(!ajustarSelecaoSerieVenda.__lendo&&db){
@@ -27572,7 +27588,9 @@ window.__revEstMF=function(k,v){if(k===null){revEstoque={};return;}revEstoque[k]
 window.__estPadraoMF=function(){return estoquePadraoVenda();};
 /* trocar vendedor, instalador ou a pergunta da instalação refaz o "Sai de" */
 document.addEventListener("change",function(e){var id=e.target&&e.target.id;
-  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"||id==="v_manut"){try{opcoesEstoqueItem();notaEstoqueItem();}catch(x){}}
+  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"||id==="v_manut"){try{opcoesEstoqueItem();notaEstoqueItem();}catch(x){}
+    /* v691: trocar quem instala muda QUEM informa a série — a caixa da série se refaz junto */
+    try{ajustarSelecaoSerieVenda();}catch(xS){}}
   /* v672: trocou QUEM FEZ A MANUTENCAO — a origem padrao das pecas muda, a nota se refaz, a
      comissao ao vivo se refaz e a serie ja escolhida e conferida de novo contra o estoque novo */
   /* v672: no pedido de OS o campo do instalador e de quem LEVA o aparelho e pode ser escolhido;
@@ -27592,6 +27610,8 @@ document.addEventListener("pointerdown",function(e){
   if(e.target&&e.target.closest&&e.target.closest("#v_temInst")&&!tiCtx){try{tiAntes=fotoInstalador();}catch(x){}}},true);
 document.addEventListener("click",function(e){
   if(e.target&&e.target.closest&&e.target.closest("#v_temInst"))setTimeout(function(){try{opcoesEstoqueItem();notaEstoqueItem();
+    /* v691: mudou a pergunta da instalação — quem informa a série pode ter mudado junto */
+    try{ajustarSelecaoSerieVenda();}catch(xS2){}
     var a=tiAntes&&tiAntes.quem;if(instaladorForm()&&instaladorForm()!==a)conferirTrocaInstalador(false);}catch(x){}},0);});
 /* o nome de cada estoque dentro do campo do item (v595) */
 function rotuloEstoqueVenda(loc,vend,ins,comInst){
@@ -33086,8 +33106,12 @@ function htmlSaiuAprovProduto(pid,local){
 }
 function explicaSisInv(it,f){
   var l=it[f]||[],e=l[l.length-1];
-  if(!e||(!e.vendEnt&&!e.fora))return "";
-  return '<div class="t-sub">'+(+e.saldo||0)+" no estoque"+
+  /* v691: o saldo foi relido ao encerrar e mudou desde a abertura — a tela diz os dois números */
+  var av="";
+  try{av=avisoMovimentoInv(it);}catch(eAv){av="";}
+  av=av?'<div class="t-sub" style="color:var(--warn)">'+esc(av)+"</div>":"";
+  if(!e||(!e.vendEnt&&!e.fora))return av;
+  return av+'<div class="t-sub">'+(+e.saldo||0)+" no estoque"+
     (e.vendEnt?" − "+e.vendEnt+" vendido esperando aprovação"+
       (e.peds&&e.peds.length?" ("+esc(e.peds.map(function(d){return "pedido "+d.numero;}).join(", "))+")":""):"")+
     (e.fora?" − "+e.fora+" separado ou devolvido, ainda não aceito":"")+"</div>";
@@ -33126,7 +33150,93 @@ function produtosDoInv(inv){
 function itemInv(inv,pid){inv.itens=inv.itens||{};var p=prodPorId(pid)||{};
   return inv.itens[pid]||(inv.itens[pid]={pid:pid,nome:p.nome||"",cod:p.cod||"",c1:[],c2:[]});}
 function totalFaseInv(it,f){return (it[f]||[]).reduce(function(a,e){return a+(+e.qtd||0);},0);}
-function sisFaseInv(it,f){var l=it[f]||[];return l.length?(+l[l.length-1].sis||0):0;}
+/* ===== v691 (regra dele, 15/12): O SALDO DO SISTEMA É O RELIDO NA HORA DE ENCERRAR ==========
+   O `sis` de cada linha é a FOTO do momento em que a contagem foi digitada — e entre abrir o
+   inventário e contar, o estoque anda (uma requisição aceita, uma venda baixada). A diferença
+   saía contra a foto velha e o ajuste nascia errado. Agora, ao ENCERRAR, o saldo é relido do
+   banco (a mesma conta do `est_saldo`) e guardado em `sisRelido`, com a hora em `sisRelidoEm`;
+   a foto da abertura fica em `sisAbertura`, para a tela poder mostrar as duas. Nenhum campo
+   saiu: `sis` continua gravado como sempre, e inventário antigo (sem `sisRelido`) continua
+   lendo o `sis`, exatamente como antes. */
+function sisFaseInv(it,f){
+  var l=it[f]||[];
+  if(!l.length)return 0;
+  var u=l[l.length-1];
+  return (u&&u.sisRelido!=null)?(+u.sisRelido||0):(+((u||{}).sis)||0);
+}
+/* a foto da abertura daquela linha (o que a tela mostrava para quem contou) */
+function sisAberturaFaseInv(it,f){
+  var l=it[f]||[];
+  if(!l.length)return 0;
+  var u=l[l.length-1];
+  return (u&&u.sisAbertura!=null)?(+u.sisAbertura||0):(+((u||{}).sis)||0);
+}
+/* "" quando nada mudou; senão a frase que a tela do inventário e a da aprovação mostram */
+function avisoMovimentoInv(it){
+  var f=(it&&it.recontar&&(it.c2||[]).length)?"c2":"c1";
+  var l=(it&&it[f])||[];
+  if(!l.length)return "";
+  var u=l[l.length-1];
+  if(!u||u.sisRelido==null)return "";
+  var ab=sisAberturaFaseInv(it,f),re=+u.sisRelido||0;
+  if(ab===re)return "";
+  return "Houve movimento deste produto depois que o inventário foi aberto: saldo na abertura "+
+    ab+", saldo na hora da contagem "+re+".";
+}
+/* o saldo daquele produto naquele estoque, lido AGORA: com banco, a mesma conta do `est_saldo`
+   (a função que a tela do almoxarifado já usa para o saldo fresco); sem banco (demonstração e
+   ensaios), os movimentos são relidos e vale a conta de sempre, para as duas darem igual */
+async function saldoRelidoInv(pid,loc){
+  if(db&&modoBanco()&&db.saldoFresco)
+    return Number(await db.saldoFresco(lojaAtual,pid,loc))||0;
+  try{await relerMovimentosRecentes(240);}catch(eM){}
+  return +saldoEm(pid,loc)||0;
+}
+/* o "no sistema" relido: é a MESMA conta do `sisInv` — o saldo do estoque menos o que está
+   vendido esperando aprovação e menos o que está separado ou devolvido e ainda não aceito.
+   Só os números são de agora. Trocar isto pelo saldo cru faria a venda não aprovada contar
+   duas vezes, que é justamente o que o inventário sempre evitou. */
+/* relê do banco o que mexeu naquele estoque, para a conta da contagem sair com os números de
+   agora. Com banco, relê os movimentos recentes (é deles que o saldo sai) e confere o saldo do
+   produto pela mesma conta do `est_saldo`; sem banco (demonstração e ensaios), não há o que
+   reler e vale a conta de sempre. */
+async function relerSaldoParaContagem(pid,loc){
+  if(!(db&&modoBanco()))return 0;
+  await relerMovimentosRecentes(240);
+  if(db.saldoFresco)return Number(await db.saldoFresco(lojaAtual,pid,loc))||0;
+  return +saldoEm(pid,loc)||0;
+}
+/* o que mexeu NAQUELE estoque, naquele produto, DEPOIS da hora em que a contagem foi digitada.
+   É o que volta para trás no saldo relido: a peça vendida depois de contada já estava na mão de
+   quem contou, e descontá-la seria contar a venda duas vezes (regra do inventário desde a v616,
+   guardada pelo rot-invest). */
+function efeitoMovsDesdeInv(pid,loc,desde){
+  if(!desde)return 0;
+  var t=String(desde);
+  return (movEst||[]).reduce(function(a,m){
+    if(!m||m.produtoId!==pid)return a;
+    if(!m.em||String(m.em)<=t)return a;
+    if(m.destino===loc)return a+(+m.qtd||0);
+    if(m.origem===loc)return a-(+m.qtd||0);
+    return a;
+  },0);
+}
+/* o "no sistema" relido, NA HORA DA CONTAGEM: é a MESMA conta do `sisInv` — o saldo do estoque
+   menos o que está vendido esperando aprovação e menos o que está separado ou devolvido e ainda
+   não aceito —, só que com os números de agora e sem o que entrou ou saiu depois de a contagem
+   ser digitada. Assim entra o movimento que a tela de quem abriu o inventário não tinha visto
+   (o caso dele) e NÃO entra o que aconteceu depois de contar. */
+async function sisRelidoInv(pid,loc,base,desde){
+  var sal=await saldoRelidoInv(pid,loc);
+  var b=base;
+  if(!b){try{b=baseInv(loc);}catch(eB){b=null;}}
+  var sis=b?(sal-(+((b.vend||{})[pid])||0)-(+((b.sai||{})[pid])||0)):sal;
+  return sis-efeitoMovsDesdeInv(pid,loc,desde);
+}
+window.__invRelidoMF={sis:sisFaseInv,abertura:sisAberturaFaseInv,aviso:avisoMovimentoInv,
+  reler:function(pid,loc){return saldoRelidoInv(pid,loc);},
+  sisReler:function(pid,loc,b,d){return sisRelidoInv(pid,loc,b,d);},
+  depois:efeitoMovsDesdeInv};
 /* diferença final: a da recontagem quando houve, senão a da 1ª contagem */
 function difInv(it){
   if(it.recontar&&(it.c2||[]).length)return totalFaseInv(it,"c2")-sisFaseInv(it,"c2");
@@ -34433,6 +34543,45 @@ function itensComSerieReq(r,idx){
   });
   return out;
 }
+/* ===== A TRAVA ÚNICA DA SÉRIE NO ACEITE DA REQUISIÇÃO (v691, regra dele de 15/12) ==========
+   O que acontecia: cada caminho de aceite tinha a sua própria cobrança de série — a janela item
+   a item, o aceite em lote, o `confirmarRecebimento` antigo. Todos cobravam, mas a regra estava
+   escrita em três lugares, e quem gravava de verdade (a função do banco) aceitava um mapa de
+   séries VAZIO sem reclamar. Qualquer caminho novo — ou um que escape da tela — leva a
+   quantidade e deixa a série no almoxarifado, que foi o que apareceu no purificador seminovo.
+   Agora a regra é UMA SÓ e mora no ponto em que o estoque muda de mãos (`pegarNoBancoReq`):
+   produto que controla série não sai do almoxarifado sem a série de CADA unidade, e cada série
+   informada tem de ser uma das que estão lá. Vale igual para purificador novo, seminovo e usado
+   (a regra da v668 da série "123456" continua a mesma); refil, peça e serviço não pedem nada.
+   Não havendo série cadastrada bastante, o aceite não é gravado e o aviso diz o que fazer. */
+function faltaSerieNoAceiteReq(r,itens,series){
+  var recados=[];
+  (itens||[]).forEach(function(q){
+    var pid=q&&q.pid,n=Math.max(0,+((q&&q.qtd))||0);
+    if(!pid||!n)return;
+    if(!controlaSeriePid(pid))return;
+    var nome="";try{nome=codNomeItem({pid:pid,cod:(prodPorId(pid)||{}).cod,nome:(prodPorId(pid)||{}).nome});}catch(eN){nome=pid;}
+    var dadas=[];
+    (((series||{})[pid])||[]).forEach(function(s){
+      var v=normSerie(s);
+      if(v&&dadas.indexOf(v)<0)dadas.push(v);
+    });
+    var livres=[];
+    try{livres=seriesParaPegarReq(pid,(r&&r.id)||"",(r&&r.pedidoId)||"");}catch(eL){livres=[];}
+    var podem=livres.map(function(d){return normSerie(d.serie||(d.d&&d.d.serieNorm)||"");}).filter(Boolean);
+    if(dadas.length<n){
+      recados.push(podem.length<n
+        ? (nome+": o almoxarifado não tem série cadastrada para este aparelho — chame o almoxarifado.")
+        : (nome+": informe o número de série de cada unidade recebida ("+dadas.length+" de "+n+")."));
+      return;
+    }
+    var fora=dadas.slice(0,n).filter(function(v){return podem.indexOf(v)<0;});
+    if(fora.length)
+      recados.push(nome+": a série "+fora.join(", ")+" não está no almoxarifado — chame o almoxarifado.");
+  });
+  return recados.join(" ");
+}
+window.__faltaSerieAceiteMF=function(r,itens,series){return faltaSerieNoAceiteReq(r,itens,series);};
 window.__serieMF={controla:controlaSerie,doLocal:seriesDoLocal,livres:seriesLivresDoLocal,
   faltam:faltamSeriesNoLocal,onde:ondeEstaSerie,por:porSerieNoLocal,devolver:devolverSeriesDoLocal,
   reservas:reservasDeSerie,esquecer:esquecerReservaSerie,caixa:SERBOX,conferir:serBoxConferir,
@@ -35951,7 +36100,27 @@ async function registrarContagemInv(m){
   if(IVS.alvo&&!(await ivsSalvarSeSujo()))return;
   var antes=copiaInv(inv),it=itemInv(inv,pid);
   it[fase]=it[fase]||[];
+  /* ===== v691 (regra dele, 15/12): O SALDO DO SISTEMA É RELIDO NA HORA DA CONTAGEM ==========
+     A tela de quem abriu o inventário pode estar com o saldo de minutos atrás — uma requisição
+     aceita às 08:34 não tinha chegado nela às 08:43 — e a diferença saía contra esse número
+     velho, fazendo o ajuste nascer errado. Agora, no instante em que a contagem é registrada, o
+     saldo é RELIDO (a mesma conta de sempre, com os números do banco) e é ele que vale como
+     "no sistema" daquela contagem. Fica guardado o que a tela mostrava (`sisAbertura`), o que
+     foi lido (`sisRelido`) e a hora da leitura (`sisRelidoEm`). Nenhum campo saiu: o `sis`
+     continua gravado como sempre. Não dando para ler, a contagem não é registrada — e o que
+     acontecer DEPOIS desta hora (uma venda da peça que acabou de ser contada) não entra nesta
+     conta, que é a regra do inventário desde a v616. */
+  var sisAntes=0;
+  try{sisAntes=sisInv(baseInv(inv.local),pid,inv.local);}catch(eSa){sisAntes=0;}
+  var relidoEmC=new Date().toISOString();
+  try{await relerSaldoParaContagem(pid,inv.local);}
+  catch(eRl){
+    $("iv_alerta").innerHTML='<div class="note crit"><b>Não deu para ler o saldo no banco:</b> '+
+      esc((eRl&&eRl.message)||String(eRl))+" A contagem não foi registrada — tente de novo.</div>";
+    return;
+  }
   var ent=Object.assign(entSisInv(baseInv(inv.local),pid,inv.local),{qtd:+qs,por:usuarioAtual,em:new Date().toISOString(),quando:quandoInv(),obs:$("iv_obs").value.trim()});
+  ent.sisAbertura=sisAntes;ent.sisRelido=+ent.sis||0;ent.sisRelidoEm=relidoEmC;
   var pedeS=invPedeSerie(prodPorId(pid)),sr=(pedeS&&fase==="c1")?serieLimpa(IVS.linhas):[];
   if(sr.length)ent.series=sr;
   if(modo==="corrigir"){
@@ -36042,6 +36211,24 @@ async function encerrarContagemInv__corpo(){
   if(!confirm("Encerrar a contagem? Com diferença, o inventário vai para a aprovação do Administrador."))return;
   ivFaltaId="";
   var antes=copiaInv(inv);
+  /* ===== v691 (regra dele, 15/12): O QUE MUDOU DESDE A ABERTURA FICA REGISTRADO ===========
+     O saldo do sistema já foi RELIDO no instante de cada contagem (ver `registrarContagemInv`):
+     a diferença de cada produto é contado − aquele saldo, e é ela que a aprovação usa. Aqui o
+     encerramento só anota, no histórico do inventário, os produtos cujo saldo tinha mudado
+     entre a abertura da tela e a contagem — é o que a tela mostra para quem confere. */
+  var mexeram=[];
+  Object.keys(inv.itens||{}).forEach(function(k){
+    var itR=inv.itens[k],faseR=(itR.recontar&&(itR.c2||[]).length)?"c2":"c1";
+    var LR=itR[faseR]||[];if(!LR.length)return;
+    var uR=LR[LR.length-1];
+    if(uR.sisRelido==null)return;
+    var ab=(uR.sisAbertura!=null)?(+uR.sisAbertura||0):(+uR.sis||0);
+    if(ab!==(+uR.sisRelido||0))
+      mexeram.push(codNomeItem({cod:itR.cod,nome:itR.nome})+": abertura "+ab+", na contagem "+(+uR.sisRelido||0));
+  });
+  if(mexeram.length)
+    inv.historico=(inv.historico||[]).concat([{quando:quandoInv(),por:usuarioAtual,
+      texto:"Saldo relido na hora da contagem — tinha mudado desde a abertura: "+mexeram.join(" · ")}]);
   var div=0;
   Object.keys(inv.itens||{}).forEach(function(k){var it=inv.itens[k];
     if(!(it.c1||[]).length){it.recontar=false;return;}
@@ -37984,6 +38171,13 @@ window.__seriesParaPegarMF=function(pid,reqId,ped){return seriesParaPegarReq(pid
 
 /* a gravação: no banco é uma transação só; sem banco, o caminho de sempre */
 async function pegarNoBancoReq(r,itens,series){
+  /* v691: a trava da série é UMA SÓ e fica aqui, onde o estoque muda de mãos — assim vale para
+     todo caminho de aceite, inclusive os que ainda não existem. Sem a série de cada unidade,
+     nada sai do almoxarifado. */
+  try{await carregarSeries();}catch(eCs){}
+  var faltaS="";
+  try{faltaS=faltaSerieNoAceiteReq(r,itens,series);}catch(eFs){faltaS="";}
+  if(faltaS)return {erro:"serie",msg:faltaS};
   if(db&&modoBanco()&&db.requisicaoPegar){
     return await db.requisicaoPegar(lojaAtual,r.id,itens,hojeISO(),series||{});
   }
@@ -83605,6 +83799,9 @@ function linhaDifContagem(inv,it,st){
       sisFaseInv(it,"c1")+"</b> · "+(faltou?"faltou ":"sobrou ")+"<b>"+Math.abs(dif)+"</b>"+
       (suc?(" · "+BRL(0)+" (sucata não tem preço de venda)")
         :((faltou&&un>0)?(" · "+BRL(un*Math.abs(dif))+" pelo preço mínimo"):""))+"</div>";
+  /* v691: o saldo foi relido ao encerrar a contagem e mudou desde a abertura */
+  var avMv="";try{avMv=avisoMovimentoInv(it);}catch(eMv){avMv="";}
+  if(avMv)h+='<div class="t-sub" style="color:var(--warn)">'+esc(avMv)+"</div>";
   if(d){
     var nomes={ajustar:"Ajustar",pagar:"Pagar diferença",editar:"Editar"};
     h+='<div class="t-sub">Decisão de '+esc(d.por||"")+": <b>"+esc(nomes[d.acao]||d.acao)+"</b>"+
