@@ -5940,6 +5940,8 @@ img{max-width:100%}
     <section class="screen" id="s-estColab" hidden>
       <div class="page-head"><h1>Estoque Colaborador</h1><p>O estoque móvel de quem carrega produto no carro. Escolha de quem você quer ver.</p></div>
       <div id="ecResps"></div>
+      <!-- v689: o estoque favorito de cada pessoa, um por empresa -->
+      <div id="ecFav"></div>
       <div class="card" style="padding:18px 22px">
         <div class="toolbar" style="padding:0">
           <div class="fld" style="margin:0;min-width:280px">
@@ -26231,6 +26233,8 @@ function localDaManutencao(){
   var nm=manutSelTela();
   if(!nm)return LOC_EMPRESA;
   try{if(colabsComEstoque().indexOf(nm)<0)return LOC_EMPRESA;}catch(e){}
+  /* v689: vale o FAVORITO de quem fez a manutenção; sem favorito, a caixinha dele, como antes */
+  try{var fv=favoritoDe(nm);if(fv)return fv;}catch(eF){}
   return locColab(nm);
 }
 /* a marca da divisão nova NASCE UMA VEZ, no pedido de OS gravado pela primeira vez desta versão
@@ -26756,13 +26760,16 @@ var tiAntes=null,tiCtx=null,tiInstOriginal=null;
 /* os itens que saem da caixinha de um colaborador que não é quem instala */
 function itensForaDoInstalador(lista,inst){
   if(!inst)return [];
-  var alvo=locColab(inst);
+  var alvo=locColab(inst),alvoFav="";
+  /* v689: a peça que já está no FAVORITO de quem instala também está no lugar certo */
+  try{alvoFav=favoritoDe(inst)||"";}catch(eFi){alvoFav="";}
   return (lista||[]).filter(function(i){
     /* v619 (26/11, decisão dele): a origem escolhida por quem vende NÃO protege mais o item — a
        peça passa para o estoque de quem instala "mesmo que quem vende tenha escolhido o próprio
        estoque antes" (a v595 deixava ela parada). Estoque da Loja e almoxarifado continuam fora:
        a Loja é a exceção combinada, e o que não é permitido a revisão devolve para o padrão. */
-    return !!i&&!!i.pid&&!ehPlano(i)&&!ehServico(i)&&String(i.estoque||"").indexOf("colab:")===0&&i.estoque!==alvo;});
+    return !!i&&!!i.pid&&!ehPlano(i)&&!ehServico(i)&&String(i.estoque||"").indexOf("colab:")===0&&
+      i.estoque!==alvo&&!(alvoFav&&i.estoque===alvoFav&&!itemForaDoFavorito(i));});
 }
 /* quem instala o pedido salvo: o responsável da instalação futura, ou o escolhido na entrega */
 function quemInstalaPedido(p){
@@ -26834,10 +26841,16 @@ function abrirTrocaInstalador(fora,inst,revisao){
 function escolherTrocaInstalador(destino){
   var c=tiCtx;if(!c)return false;
   var agora=new Date().toISOString(),eu=euNoEstoque();
-  /* v564: a origem passa a ser a caixinha do NOVO instalador, e só ela */
-  var loc=locColab(c.inst),tiUsados={},tiFalta=[],tiComQuem=[];
+  /* v564: a origem passa a ser a caixinha do NOVO instalador, e só ela.
+     v689: tendo ele um FAVORITO, a origem vai para o favorito dele, do mesmo jeito que ia para a
+     caixinha. Seminovo e sucata ficam fora: esses continuam na caixinha dele. */
+  var locBase=locColab(c.inst),locFav=locBase;
+  try{var fvT=favoritoDe(c.inst);if(fvT)locFav=fvT;}catch(eFt){}
+  var tiUsados={},tiFalta=[],tiComQuem=[];
   c.fora.forEach(function(i){
     var q=+(i.qtd||1),rec=reqRecebidaDoItem(i),t0=i.trocaEst||null;
+    /* v689: seminovo e sucata nunca vão para o favorito — vão para a caixinha de quem instala */
+    var loc=itemForaDoFavorito(i)?locBase:locFav;
     i.trocaEst={de:t0?t0.de:i.estoque,para:loc,por:usuarioAtual,em:agora,instalador:c.inst,
       autAntiga:t0?t0.autAntiga:((i.autEstoque&&i.autEstoque.status)||""),
       reqAntiga:t0?t0.reqAntiga:((i.usoEstoque&&i.usoEstoque.reqId)||""),
@@ -26872,7 +26885,8 @@ function escolherTrocaInstalador(destino){
   tiAntes=fotoInstalador();
   try{calcular();opcoesEstoqueItem();notaEstoqueItem();}catch(e){}
   /* v619: o aviso que ele pediu, com o nome de quem vai instalar. Nunca em silêncio. */
-  toast((c.fora.length>1?"As peças passaram":"A peça passou")+" para o estoque de "+c.inst+", que vai instalar."+
+  toast((c.fora.length>1?"As peças passaram":"A peça passou")+" para "+
+    (locFav!==locBase?("o "+nomeLocal(locFav)+", o favorito de "+c.inst):("o estoque de "+c.inst))+", que vai instalar."+
     (tiComQuem.length?" O produto está com "+tiComQuem.join(" e ")+": transfira para "+c.inst+".":"")+
     (tiFalta.length?" "+c.inst+" precisa requisitar "+tiFalta.join(" e ")+" antes da instalação.":""));
   if(c.revisao)try{abrirRevisaoPedido();}catch(e2){}
@@ -26928,6 +26942,97 @@ window.__trocaInstMF={conferir:function(r){return conferirTrocaInstalador(r);},e
    A lista começa SEMPRE pelo padrão da v564 (com instalação, a caixinha de quem instala; sem
    instalação, a Loja de quem é marcado nela ou a caixinha de quem vende), e por isso quem não tem
    marcação nenhuma continua vendo exatamente o que via na v564: um estoque só, sem escolha. */
+/* ===================== ESTOQUE FAVORITO (v689, regra dele de 15/12) =====================
+   Cada pessoa marca UM estoque como favorito, entre os que ela JÁ PODE USAR, e o favorito vale só
+   DENTRO DA EMPRESA ABERTA: quem trabalha nas duas tem um em cada (na ficha, estoqueFavorito por
+   empresa). O favorito só escolhe o estoque que vem MARCADO PRIMEIRO — ele não dá permissão
+   nenhuma, não muda comissão, papéis, a base da comissão nem quem pode vender por qual estoque, e
+   quem não marcar continua exatamente como antes. Perdendo a permissão daquele estoque, o favorito
+   deixa de valer (volta a regra de antes) e a tela avisa. O CÓDIGO NUNCA MARCA FAVORITO DE NINGUÉM:
+   quem marca é a própria pessoa, na tela de estoque, ou o Administrador, na ficha do colaborador. */
+function favoritoGravado(nome,loja){
+  if(!nome)return "";
+  var u=(typeof usuarioPor==="function")?usuarioPor(nome):null;
+  var f=(u&&u.estoqueFavorito)||null;
+  return f?String(f[loja||lojaAtual]||""):"";
+}
+/* os estoques que a pessoa pode usar NA EMPRESA ABERTA: a caixinha dela, o Estoque da Loja por que
+   ela responde e os marcados na ficha dela (o almoxarifado entra quando está marcado) */
+function estoquesDoFavorito(nome){
+  var out=[],vis={};
+  function poe(l){if(l&&!vis[l]){vis[l]=1;out.push(l);}}
+  if(!nome)return out;
+  poe(locColab(nome));
+  try{lojasQueRespondo(nome).forEach(function(l){if(l&&l.id===lojaAtual)poe(locLoja(l.id));});}catch(e1){}
+  try{estoquesMarcadosVenda(nome).forEach(poe);}catch(e2){}
+  return out;
+}
+function podeSerFavorito(nome,loc){return !!loc&&estoquesDoFavorito(nome).indexOf(loc)>=0;}
+/* o favorito que VALE: o que está gravado, e só enquanto a pessoa ainda pode usar aquele estoque */
+function favoritoDe(nome){
+  var f=favoritoGravado(nome);
+  return (f&&podeSerFavorito(nome,f))?f:"";
+}
+/* o favorito gravado que PERDEU a permissão — é o que a tela avisa */
+function favoritoPerdido(nome){
+  var f=favoritoGravado(nome);
+  return (f&&!podeSerFavorito(nome,f))?f:"";
+}
+/* o favorito de quem pega a peça, e só quando aquele estoque está entre os permitidos da venda */
+function favoritoNaVenda(nome,permitidos){
+  var f=favoritoDe(nome);
+  if(!f)return "";
+  if(permitidos&&permitidos.length&&permitidos.indexOf(f)<0)return "";
+  return f;
+}
+/* EXCEÇÃO (regra dele): o purificador da sucata e os seminovos/usados NUNCA usam o favorito — eles
+   entram e saem da caixinha da própria pessoa, que fica responsável por eles, como sempre */
+function itemForaDoFavorito(i){
+  var pid=i&&(i.pid||i.produtoId);
+  if(!pid)return false;
+  try{if(ehSeminovoPid(pid))return true;}catch(e1){}
+  try{if(ehProdutoSucata(prodPorId(pid)))return true;}catch(e2){}
+  return false;
+}
+/* MARCAR E DESMARCAR. É UM SÓ por empresa: marcando outro, o anterior sai sozinho, porque o campo
+   é um só. Clique duplo não grava duas vezes (a trava `favGravando`). A gravação é a da v687: relê
+   a ficha no banco e leva SÓ este campo; recusada, a tela volta ao que era e avisa. */
+var favGravando=false;
+async function marcarFavoritoEstoque(nome,loc){
+  if(favGravando)return false;
+  if(!nome)return false;
+  var u=(typeof usuarioPor==="function")?usuarioPor(nome):null;
+  if(!u){toast("A ficha de "+nome+" não foi encontrada.");return false;}
+  var tirar=!loc||favoritoGravado(nome)===loc;
+  if(!tirar&&!podeSerFavorito(nome,loc)){
+    toast("Só dá para marcar um estoque que "+nome+" já pode usar.");return false;}
+  var antes=u.estoqueFavorito?JSON.parse(JSON.stringify(u.estoqueFavorito)):undefined;
+  var antesH=u.estoqueFavoritoHist?u.estoqueFavoritoHist.slice():undefined;
+  var f={};Object.keys(u.estoqueFavorito||{}).forEach(function(k){f[k]=u.estoqueFavorito[k];});
+  f[lojaAtual]=tirar?"":loc;
+  favGravando=true;
+  u.estoqueFavorito=f;
+  u.estoqueFavoritoHist=(u.estoqueFavoritoHist||[]).concat([{quando:iso(new Date()),por:usuarioAtual,
+    loja:lojaAtual,loc:(tirar?"":loc),tirou:!!tirar}]);
+  var ok=false;
+  try{ok=await gravarUsuarios("estoque favorito");}catch(eG){ok=false;}
+  favGravando=false;
+  if(!ok){
+    if(antes===undefined)delete u.estoqueFavorito;else u.estoqueFavorito=antes;
+    if(antesH===undefined)delete u.estoqueFavoritoHist;else u.estoqueFavoritoHist=antesH;
+    toast("O favorito não foi salvo. Abra a ficha de novo e tente outra vez.");
+    try{renderFavEstoque();}catch(e0){}
+    return false;
+  }
+  avisoVerde(tirar?("Favorito desmarcado · "+nome):(nomeLocal(loc)+" é o favorito de "+nome+" na "+nomeLoja()));
+  try{renderFavEstoque();}catch(e1){}
+  try{if(typeof editandoUs!=="undefined"&&editandoUs&&editandoUs.nome===nome)montarEstoquesUsuario(editandoUs);}catch(e2){}
+  try{if($("v_estoque"))opcoesEstoqueItem();}catch(e3){}
+  return true;
+}
+window.__favEstoqueMF={de:favoritoDe,gravado:favoritoGravado,perdido:favoritoPerdido,
+  lista:estoquesDoFavorito,pode:podeSerFavorito,foraItem:itemForaDoFavorito,
+  marcar:function(n,l){return marcarFavoritoEstoque(n,l);}};
 function estoquesMarcadosVenda(vend){
   var v=vend||quemVendeForm();if(!v)return [];
   var marc=((typeof usuarioPor==="function"?usuarioPor(v):null)||{}).estoques||[],out=[];
@@ -26985,17 +27090,32 @@ function origemPermitidaVenda(loc){
   return estoquesPermitidosVenda(vend).indexOf(loc)>=0;
 }
 window.__origemPermitidaMF=function(l){return origemPermitidaVenda(l);};
-function estoquePadraoVenda(){
+/* semFav=true devolve o padrão COMO ERA ANTES DO FAVORITO (a exceção do seminovo e da sucata) */
+function estoquePadraoVenda(semFav){
   var t=temInstalacaoVenda(),vend=quemVendeForm(),ins=instaladorForm();
   var comInst=(t==="sim"||t==="agora");
   /* v564: com instalação é sempre a caixinha de quem instala, mesmo sendo quem vende.
-     v595: não estando ela entre os estoques permitidos, vale o primeiro da lista. */
+     v595: não estando ela entre os estoques permitidos, vale o primeiro da lista.
+     v689: vale o FAVORITO de quem pega a peça — com instalação, o de quem vai instalar; no balcão,
+     o de quem vende —, e só quando aquele estoque está entre os permitidos desta venda. */
   if(comInst&&ins){
     var LP=estoquesPermitidosVenda(vend);
+    if(!semFav){var fvI=favoritoNaVenda(ins,LP);if(fvI)return fvI;}
     return (!LP.length||LP.indexOf(locColab(ins))>=0)?locColab(ins):LP[0];
   }
+  if(!semFav){var fvV=favoritoNaVenda(vend,estoquesPermitidosVenda(vend));if(fvV)return fvV;}
   if(!comInst&&marcadoNaLoja(vend))return locLoja(lojaAtual);
   return locColab(vend);
+}
+/* o padrão DESTE item. O favorito não vale para seminovo nem para a sucata: quando quem pega a peça
+   TEM favorito, esses dois ficam na CAIXINHA DELA, que responde por eles (regra dele); quem não tem
+   favorito continua exatamente como antes, sem nenhuma mudança. */
+function estoquePadraoItem(i){
+  if(!itemForaDoFavorito(i))return estoquePadraoVenda();
+  var t=temInstalacaoVenda(),comInst=(t==="sim"||t==="agora"),ins=instaladorForm();
+  var quem=(comInst&&ins)?ins:quemVendeForm();
+  if(quem&&favoritoDe(quem))return locColab(quem);
+  return estoquePadraoVenda(true);
 }
 /* v619: a venda tem instalação e ninguém foi informado para instalar — a peça é de quem instalar,
    e nada sai de estoque nenhum enquanto isso */
@@ -27015,7 +27135,7 @@ function podeRequisitarNaVenda(){
   var t=temInstalacaoVenda(),vend=quemVendeForm(),ins=instaladorForm();
   return t==="sim"||(t==="agora"&&!!ins&&ins!==vend);
 }
-function locItemCarrinho(i){return i.estoque?i.estoque:(i.estNovo&&regraNovaEstoque()?estoquePadraoVenda():localVendaForm());}
+function locItemCarrinho(i){return i.estoque?i.estoque:(i.estNovo&&regraNovaEstoque()?estoquePadraoItem(i):localVendaForm());}
 function novaAutEstoque(loc,quem){
   var rs=responsaveisDoEstoque(loc);
   return {id:uid(),status:"pendente",local:loc,resp:rs[0]||donoDoEstoque(loc),resps:rs,
@@ -27150,13 +27270,17 @@ function planoEstoqueVenda(){
     if(!i||!i.estNovo||!i.pid||ehPlano(i)||ehServico(i))return;
     if(ehEncomenda(i))return;   /* v605: item sob encomenda não sai de estoque nenhum */
     if(i.usoEstoque||i.autEstoque)return;
-    var loc=i.estoque||padrao;
+    /* v689: seminovo e sucata não usam o favorito — ficam na caixinha de quem pega a peça */
+    var padraoI=itemForaDoFavorito(i)?estoquePadraoItem(i):padrao;
+    var loc=i.estoque||padraoI;
     /* v564: item NOVO com origem que a regra nova não permite volta para a origem automática */
-    if(!origemPermitidaVenda(loc))loc=padrao;
+    if(!origemPermitidaVenda(loc))loc=padraoI;
     if(loc===LOC_EMPRESA)return;
     /* v564: ninguém usa estoque de terceiro, então não há mais autorização de estoque */
     var aut=false;
     var q=+(i.qtd||1),o={i:i,ix:ix,k:i.vinculo||("ix"+ix),loc:loc,aut:aut,q:q};
+    /* v689: este item está saindo do FAVORITO de quem pega a peça? (é o que o aviso de sem saldo diz) */
+    o.fav=!!loc&&loc===favoritoDe((comInstP&&insP)?insP:vend);
     if(!aut){
       var kk=i.pid+"|"+loc;
       var disp=saldoEm(i.pid,loc)-((res(loc)[i.pid])||0)-(usados[kk]||0);
@@ -27196,7 +27320,7 @@ function planoEstoqueVenda(){
 function faltaEstRevisao(){
   var pl=planoEstoqueVenda();
   var b=pl.filter(function(o){return o.bloqueia;})[0];
-  if(b)return "Sem saldo para "+b.i.nome+": "+nomeLocal(b.loc)+" tem "+Math.max(0,b.disp)+" e a venda pede "+b.q+
+  if(b)return (b.fav?"Sem saldo no seu favorito para ":"Sem saldo para ")+b.i.nome+": "+nomeLocal(b.loc)+" tem "+Math.max(0,b.disp)+" e a venda pede "+b.q+
     ". Entrega na hora só sai de estoque que tem o produto — volte e troque o \"Sai de\" deste item.";
   var e=pl.filter(function(o){return o.precisaEscolha;})[0];
   if(e)return "Escolha se "+e.i.nome+" sai do estoque ou é requisitado do almoxarifado.";
@@ -27211,8 +27335,11 @@ function htmlEstRevisao(){
     var cab="<b>"+o.q+"× "+esc(o.i.nome)+"</b> · sai "+esc(deQ)+(avE?"<br><b>"+esc(avE)+"</b>":"");
     if(o.aut)return '<div class="note">'+cab+'<br><span class="pill p-warn">'+esc(donoDoEstoque(o.loc)||"o responsável")+" autoriza</span> "+
       "Ao autorizar, escolhe usar do estoque dele ou requisitar ao almoxarifado. O financeiro só aprova depois da resposta.</div>";
-    var tem=esc(nomeLocal(o.loc))+" tem <b>"+Math.max(0,o.disp)+"</b> disponível. ";
-    if(o.bloqueia)return '<div class="note crit">'+cab+"<br>"+tem+"Entrega na hora só sai de estoque que tem o produto: "+
+    var tem=esc(nomeLocal(o.loc))+(o.fav?" (seu favorito)":"")+" tem <b>"+Math.max(0,o.disp)+"</b> disponível. ";
+    /* v689: sem saldo no favorito a venda não fica negativa — a pessoa escolhe outro estoque que
+       tenha saldo, ou requisita; o favorito não muda por causa disso */
+    var txFav=(o.fav&&!o.podeUsar)?"<b>Sem saldo no seu favorito.</b> ":"";
+    if(o.bloqueia)return '<div class="note crit">'+cab+"<br>"+tem+txFav+"Entrega na hora só sai de estoque que tem o produto: "+
       "volte e troque o \"Sai de\" deste item.</div>";
     /* v619: da caixinha de quem instala não nasce requisição automática — este é o aviso, e ele
        aparece tanto quando não há nada quanto quando falta parte do que a venda pede. Ele sai na
@@ -27224,8 +27351,9 @@ function htmlEstRevisao(){
     if(!o.podeUsar&&qFalta)return '<div class="note warn">'+cab+"<br>"+tem+txFalta+"</div>";
     if(!o.podeReq)return '<div class="note '+(o.fica<0?"warn":"ok")+'">'+cab+"<br>"+tem+
       (o.fica<0?"<b>O estoque vai ficar "+o.fica+".</b> A venda segue e, depois da aprovação, o almoxarifado repõe.":"Vai usar "+o.q+" deste estoque; depois da aprovação o almoxarifado repõe.")+"</div>";
-    if(!o.podeUsar)return '<div class="note">'+cab+"<br>"+tem+"Vai nascer uma requisição de "+o.q+
-      " para retirar no almoxarifado, ligada a este pedido. Depois da aprovação não tem reposição.</div>";
+    if(!o.podeUsar)return '<div class="note">'+cab+"<br>"+tem+txFav+"Vai nascer uma requisição de "+o.q+
+      " para retirar no almoxarifado, ligada a este pedido. Depois da aprovação não tem reposição."+
+      (txFav?" Se preferir, volte e troque o \"Sai de\" deste item para um estoque que tenha saldo.":"")+"</div>";
     var e=revEstoque[o.k]||"";
     /* v619: da caixinha de quem instala o botão não promete requisição do que falta */
     var lU=(o.podeUsar<o.q)
@@ -27259,7 +27387,8 @@ function aplicarEstoqueVenda(){
     /* v595: a conferência da origem vale aqui também, não só na tela — origem que quem vende
        não tem permissão volta para o padrão, com aviso */
     if(o.i.estoque&&o.i.estoque!==o.loc&&!origemPermitidaVenda(o.i.estoque))voltaram.push(o.i.nome||"");
-    if(o.loc===padraoAg)delete o.i.estEscolhido;
+    /* v689: o padrão do seminovo e da sucata não é o favorito */
+    if(o.loc===(itemForaDoFavorito(o.i)?estoquePadraoItem(o.i):padraoAg))delete o.i.estEscolhido;
     o.i.estoque=o.loc;
     /* v564: a autorização de estoque acabou — o item nasce já com o uso decidido */
     delete o.i.autEstoque;
@@ -32321,6 +32450,19 @@ function custoTotalDe(p){
 
 /* ---------- modal de movimento ---------- */
 var esModo="mov",esItens=[],esColab="",esLocal="",esPedMexido=false;
+/* v689: o favorito que esta janela está usando (vazio quando ela está na caixinha de sempre) */
+var esFavAtivo="";
+/* o favorito que vale nesta janela: só na requisição e na devolução do estoque DE UMA PESSOA —
+   pedindo para o Estoque da Loja (o local veio escolhido na tela) o destino continua sendo ele */
+function favEstoqueModal(modo,colab,localEscolhido){
+  if(modo!=="req"&&modo!=="dev")return "";
+  if(localEscolhido)return "";
+  var nm=colab||euNoEstoque();
+  var f="";try{f=favoritoDe(nm)||"";}catch(e){f="";}
+  if(!f||f===locColab(nm))return "";
+  esFavAtivo=f;
+  return f;
+}
 function localOpcoes(sel,incluirColabs,incluirExternos){
   var s=$(sel);s.innerHTML="";
   function add(v,t){var o=document.createElement("option");o.value=v;o.textContent=t;s.appendChild(o);}
@@ -32338,7 +32480,7 @@ function localOpcoes(sel,incluirColabs,incluirExternos){
   if(incluirExternos){add("fornecedor","Fornecedor (entrada avulsa)");add("ajuste","Ajuste de inventário");add("venda","Venda ao cliente");}
 }
 function abrirEstoque(modo,colab,local,pedInst,pidPre){
-  esModo=modo;esColab=colab||"";esItens=[];
+  esModo=modo;esColab=colab||"";esItens=[];esFavAtivo="";
   /* o local manda quando ele vem: é assim que o Estoque da Loja requisita e devolve */
   esLocal=local||(esColab?locColab(esColab):"");
   var t={mov:"Lançar movimento de estoque",transf:"Transferir entre estoques",
@@ -32366,13 +32508,21 @@ function abrirEstoque(modo,colab,local,pedInst,pidPre){
     $("es_destino").value=esColab?locColab(esColab):(primeiroColab?locColab(primeiroColab):LOC_EMPRESA);
     nota="Sai de um estoque e entra no outro no mesmo instante. O produto continua sendo da empresa — muda só quem responde por ele.";
   } else if(modo==="req"){
-    $("es_origem").value=LOC_EMPRESA;$("es_destino").value=esLocal||locColab(esColab||usuarioAtual);
+    /* v689: a requisição que a pessoa pede PARA SI vai para o estoque favorito dela; sem favorito,
+       para a caixinha dela, como sempre. Pedindo para o Estoque da Loja (o local veio escolhido na
+       tela), o destino continua sendo ele. */
+    var favR=favEstoqueModal(modo,esColab,local);
+    $("es_origem").value=LOC_EMPRESA;$("es_destino").value=favR||esLocal||locColab(esColab||usuarioAtual);
     $("es_origemWrap").hidden=true;$("es_destinoWrap").hidden=true;
-    nota="A requisição não move estoque agora. O almoxarifado entrega o produto na sua mão e você aceita em Demandas do Estoque.";
+    nota="A requisição não move estoque agora. O almoxarifado entrega o produto na sua mão e você aceita em Demandas do Estoque."+
+      (favR?" Ela vai para o seu estoque favorito: "+nomeLocal(favR)+".":"");
   } else if(modo==="dev"){
-    $("es_origem").value=esLocal||locColab(esColab||usuarioAtual);$("es_destino").value=LOC_EMPRESA;
+    /* v689: a devolução da própria pessoa sai do favorito dela (é de lá que ela tira a peça) */
+    var favD=favEstoqueModal(modo,esColab,local);
+    $("es_origem").value=favD||esLocal||locColab(esColab||usuarioAtual);$("es_destino").value=LOC_EMPRESA;
     $("es_origemWrap").hidden=true;$("es_destinoWrap").hidden=true;
-    nota="A devolução também espera a conferência do almoxarifado antes de voltar para o estoque da empresa.";
+    nota="A devolução também espera a conferência do almoxarifado antes de voltar para o estoque da empresa."+
+      (favD?" Ela sai do seu estoque favorito: "+nomeLocal(favD)+".":"");
   } else if(modo==="consumo"){
     $("es_origem").value=LOC_EMPRESA;$("es_destino").value=LOC_CONSUMO;
     $("es_origemWrap").hidden=true;$("es_destinoWrap").hidden=true;
@@ -39109,8 +39259,39 @@ function agendarEstNovas(){
     try{atualizarBadgeEstoque();}catch(e){}
   },0);
 }
+/* v689: o cartão do ESTOQUE FAVORITO, na tela de estoque. Ele é sempre sobre a PRÓPRIA pessoa
+   (seja qual for o estoque que ela esteja olhando no seletor) e só mostra os estoques que ela pode
+   usar nesta empresa. Quem marca o favorito de outra pessoa é o Administrador, pela ficha. */
+function renderFavEstoque(){
+  var el=$("ecFav");if(!el)return;
+  /* a aba das ferramentas não tem favorito: ele é dos produtos */
+  if(typeof ecTipo!=="undefined"&&ecTipo==="ferr"){el.innerHTML="";return;}
+  var eu=euNoEstoque();
+  var lista=[];try{lista=eu?estoquesDoFavorito(eu):[];}catch(eL){lista=[];}
+  if(!eu||!lista.length){el.innerHTML="";return;}
+  var atual="",perdido="";
+  try{atual=favoritoDe(eu);perdido=favoritoPerdido(eu);}catch(eF){}
+  el.innerHTML='<div class="note"><b>Seu estoque favorito em '+esc(nomeLoja())+"</b>"+
+    '<div class="help" style="margin:4px 0 8px">É o estoque que vem marcado primeiro nas suas vendas, '+
+    "nos pedidos de OS em que você fizer a manutenção e nas suas requisições e devoluções. Vale UM por "+
+    "empresa, só entre os estoques que você pode usar, e você pode trocar a origem item por item antes "+
+    "de salvar. O purificador da sucata e os seminovos continuam na sua caixinha.</div>"+
+    (perdido?'<div class="note warn" style="margin:0 0 8px"><b>Seu favorito não está mais disponível:</b> '+
+      "você deixou de poder usar o "+esc(nomeLocal(perdido))+". Enquanto isso vale a regra de sempre; "+
+      "marque outro quando quiser.</div>":"")+
+    lista.map(function(l){
+      var on=(l===atual);
+      return '<div class="note'+(on?" ok":"")+'" style="margin:0 0 6px">'+(on?"★ ":"")+"<b>"+esc(nomeLocal(l))+"</b>"+
+        (on?' <span class="pill p-ok">favorito</span>':"")+
+        ' <button class="btn ghost sm" type="button" data-favest="'+esc(l)+'">'+
+        (on?"Desmarcar":"Marcar como favorito")+"</button></div>";
+    }).join("")+"</div>";
+  Array.prototype.forEach.call(el.querySelectorAll("[data-favest]"),function(b){
+    b.onclick=function(){marcarFavoritoEstoque(eu,b.getAttribute("data-favest"));};});
+}
 function renderEstColab(){
   agendarEstNovas();
+  try{renderFavEstoque();}catch(eFv){}
   if(ecTipo==="ferr")return renderEstColabFerr();
   var sq=$("ecQuem"),euEst=euNoEstoque(),atual=sq.value;
   /* quem não é da gestão vê o próprio estoque e os Estoques de Loja que ele responde */
@@ -39665,7 +39846,7 @@ function listaUsuariosParaGravar(){
    como está no banco ("abra de novo"). Campos protegidos não somem numa edição; os históricos
    (…Hist) só crescem; cada gravação deixa na ficha quem, quando e por qual tela (gravHist). */
 var USUARIOS_BASE=null,USUARIOS_APAGAR=[],FICHAS_NOVAS=[],ultimoConflitoUsuarios=[];
-var FICHA_PROTEGIDA=["cadastradoEm","emailAcesso","email","funcao","perfil","estoques","loja","ambas","facial","bateponto"];
+var FICHA_PROTEGIDA=["cadastradoEm","emailAcesso","email","funcao","perfil","estoques","loja","ambas","facial","bateponto","estoqueFavorito"];
 /* o que o próprio cadastro pode esvaziar de propósito (o campo está na tela dele) */
 var FICHA_ESVAZIA_CADASTRO=["email","funcao","estoques","facial"];
 function copiaFicha(o){return o==null?o:JSON.parse(JSON.stringify(o));}
@@ -40616,13 +40797,23 @@ function montarEstoquesUsuario(u){
   var marcados=(u&&u.estoques)||[],lj=(u&&u.loja)||lojaAtual,nm=(u&&u.nome)||"";
   var podeMexer=ehGestor();
   var ambas=!!(u&&u.ambas===true);
-  function linha(e){
+  function linha(e,ljBloco){
     var proprio=(e.pessoa&&e.pessoa===nm);
     var marcado=proprio||marcados.indexOf(e.loc)>=0;
     var outros=responsaveisDoEstoque(e.loc).filter(function(x){return x!==nm;});
+    /* v689: a estrela do favorito, e o botão só na empresa ABERTA (o favorito da outra empresa
+       aparece marcado, mas não se mexe daqui — cada empresa tem o seu) */
+    var ljB=ljBloco||lj,favG="",ehFav=false,podeFav=false;
+    try{
+      favG=favoritoGravado(nm,ljB);ehFav=(!!favG&&favG===e.loc);
+      podeFav=podeMexer&&ljB===lojaAtual&&(ehFav||podeSerFavorito(nm,e.loc));
+    }catch(eFv){}
     return '<label class="chk"><input type="checkbox" data-uest="'+esc(e.loc)+'"'+
       (marcado?" checked":"")+((!podeMexer||proprio)?" disabled":"")+">"+
       "<span><b>"+esc(e.nome)+"</b> — "+esc(e.ajuda)+
+      (ehFav?' <span class="pill p-ok">★ favorito</span>':"")+
+      (podeFav?' <button class="btn ghost sm" type="button" data-ufav="'+esc(e.loc)+'">'+
+        (ehFav?"Desmarcar":"Marcar como favorito")+"</button>":"")+
       (proprio?' <span class="pill p-ok">é o estoque dele — responde sempre</span>':"")+
       '<span class="ajuda">'+
       (outros.length?("Também responde"+(outros.length>1?"m":"")+": "+esc(outros.join(", ")))
@@ -40633,7 +40824,7 @@ function montarEstoquesUsuario(u){
     /* um bloco por empresa, na ordem de sempre */
     box.innerHTML=LOJAS.map(function(L){
       return '<p class="sect-t" style="margin-top:10px">'+esc(L.nome)+"</p>"+
-        estoquesDaEmpresaFicha(L.id).map(linha).join("");
+        estoquesDaEmpresaFicha(L.id).map(function(e){return linha(e,L.id);}).join("");
     }).join("");
     /* o Almoxarifado e o estoque de cada pessoa são um só: as duas caixas andam juntas */
     Array.prototype.forEach.call(box.querySelectorAll("[data-uest]"),function(c){
@@ -40642,7 +40833,13 @@ function montarEstoquesUsuario(u){
           function(o){if(o!==c)o.checked=c.checked;});
       });
     });
-  }else box.innerHTML=estoquesDaEmpresa(lj).map(linha).join("");
+  }else box.innerHTML=estoquesDaEmpresa(lj).map(function(e){return linha(e,lj);}).join("");
+  /* v689: o botão da estrela, na ficha. A caixa de marcação continua sendo a permissão; o favorito
+     é só a preferência de quem pega a peça, e grava sozinho (sem esperar o Salvar da ficha). */
+  Array.prototype.forEach.call(box.querySelectorAll("[data-ufav]"),function(b){
+    b.onclick=function(ev){
+      try{ev.preventDefault();ev.stopPropagation();}catch(eP){}
+      marcarFavoritoEstoque(nm,b.getAttribute("data-ufav"));};});
   var nota=$("u_estoquesNota");
   if(nota){
     var h=((u&&u.estoquesHist)||[]).slice(-3).reverse().map(function(x){
@@ -89910,6 +90107,15 @@ function ligar(){
     var p=prodPorId($("es_prod").value);if(!p){toast("Escolha o produto.");return;}
     var q=qtdInformada("es_qtd");if(!q)return;
     var ja=esItens.filter(function(i){return i.pid===p.id;})[0];
+    /* v689: seminovo e sucata não usam o favorito — a janela volta para a caixinha da pessoa */
+    if((esModo==="req"||esModo==="dev")&&esFavAtivo&&itemForaDoFavorito({pid:p.id})){
+      var cxF=locColab(esColab||euNoEstoque()),cmp=(esModo==="req")?"es_destino":"es_origem";
+      if($(cmp)&&$(cmp).value!==cxF){
+        $(cmp).value=cxF;esFavAtivo="";
+        toast(codNomeItem({cod:p.cod,nome:p.nome})+": seminovo e sucata ficam na caixinha da própria pessoa, "+
+          "então este movimento não usa o estoque favorito.");
+      }
+    }
     /* v569: não dá para pedir o que o almoxarifado não tem para entregar */
     if(esModo==="req"){
       var dsp=dispAlmox(p.id),pede=(ja?ja.qtd:0)+q;
