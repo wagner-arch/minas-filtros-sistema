@@ -521,6 +521,12 @@ body.tn .tv-so{display:none!important}
   .os-pg .os-tot{display:flex;justify-content:space-between;gap:12px;font-size:13px;padding:5px 9px;
     background:#eef2fa;border-top:1px solid #1f3f8f}
   .os-pg .os-tot b{color:#1f3f8f}
+  /* v690: valor cheio, troca e desconto acima do total */
+  .os-pg .os-sub-tot{display:flex;justify-content:space-between;gap:12px;font-size:10.5px;padding:0 9px;line-height:1.25;border-top:1px solid #d6deec}
+  /* v690: com o valor cheio, o quadro fica mais justo para a folha continuar numa página só */
+  .os-pg .os-cx table.os-itv{font-size:10px;line-height:1.2}
+  .os-pg .os-cx table.os-itv th,.os-pg .os-cx table.os-itv td{padding:1px 5px}
+  .os-pg .os-sub-tot b{font-weight:600;white-space:nowrap}
   .os-pg .os-assin{display:flex;gap:26px;margin-top:2px}
   .os-pg .os-assin div{flex:1 1 0;text-align:center;font-size:11px;padding-top:22px;border-top:1px solid #333;position:relative}
   .os-pg .os-assin img{position:absolute;left:50%;transform:translateX(-50%);bottom:100%;height:46px}
@@ -1524,6 +1530,9 @@ body.tn .tv-so{display:none!important}
     body.doc-os #docVenda{page:osdeit}
     body.doc-os #docVenda .os-pg{box-shadow:none;margin:0;width:1122px;min-height:780px;
       -webkit-print-color-adjust:exact;print-color-adjust:exact}
+    /* v690: o contrato do Plano Premium depois da folha da OS sai em A4 EM PÉ */
+    @page contrpe{size:A4 portrait;margin:12mm 0}
+    body.doc-os #docVenda .os-contratos{page:contrpe;break-before:page;page-break-before:always}
   }
 
   /* ---- Funil de Vendas (v137) ---- */
@@ -74142,9 +74151,89 @@ function itensFichaOS(o,p){
      itensOS e, só se não houver, o lugar antigo com a mão de obra e os outros custos */
   return conv(itensPapelOS(o));
 }
+/* ===== v690 (15/12, decisão do Wagner; conta acertada com o Oráculo): o quadro PEÇAS E SERVIÇOS
+   mostra ao cliente o valor de tabela de cada item, o valor cheio, o desconto da troca e o outro
+   desconto — SÓ APARÊNCIA, nenhum valor do pedido muda.
+   Unitário = valorTabela do item (sem ele, valorBase); item coberto pelo plano fica com o valor
+   dele (zero). Troca = a do pedido (p.troca, sem a parte que já é a forma antiga "Desconto de
+   Troca", que sai no PAGAMENTO); sem p.troca, a dos itens "Sim" — uma só, nunca as duas somadas.
+   Desconto = soma dos descontos DIGITADOS em cada item (o mesmo número da linha do item na tela:
+   o desconto final digitado; sem ele, o desconto em R$ do item), mais o desconto antigo do total
+   (descontoEspecial, como o cliente vê; sem ele, descontoGeral), menos a parte que é a troca.
+   O depreciado das formas NÃO entra aqui: ele tira a taxa da máquina, não é o preço à vista.
+   Fechamento: VALOR DA VENDA (cheio − troca − desconto) e TOTAL PAGO (p.total); iguais no
+   centavo, uma linha só "TOTAL DA ORDEM DE SERVIÇO". Acréscimo, juros ou taxa NUNCA aparecem.
+   PROTEÇÃO: valor negativo, troca ou desconto acima do valor cheio, item sem valor de tabela,
+   formas que não somam o p.total, total pago menor que a venda, ou maior sem forma parcelada
+   com taxa (coeficiente × parcelas > 1) → devolve null e a folha sai EXATAMENTE como antes (só um
+   console.warn). OS sem pedido: null, como antes. */
+function descontoItemFichaOS(i){
+  if(itemCobertoSemCobranca(i))return 0;
+  var q=+i.qtd||1;
+  if(i.descontoTipo!=="pct"&&i.digitou==="desconto"&&i.descontoFinalDig!=null)return centavos((+i.descontoFinalDig||0)*q);
+  return centavos(descontoItemRS(i)*q);
+}
+function quadroValoresFichaOS(p){
+  if(!p||!(p.itens||[]).length)return null;
+  function falha(m){try{console.warn("PDF da OS: quadro de valores como antes —",m,p&&p.numero);}catch(e){}return null;}
+  var total=centavos(+p.total||0);
+  var fs=(p.formas||[]).filter(function(f){return +f.valor>0;});
+  if(!fs.length)return falha("sem formas de pagamento");
+  var somaF=centavos(fs.reduce(function(a,f){return a+(+f.valor||0);},0));
+  if(Math.abs(somaF-total)>0.009)return falha("formas ("+somaF+") diferentes do total ("+total+")");
+  var linhas=[],semTab=false;
+  p.itens.forEach(function(i){
+    var q=+i.qtd||1,u;
+    if(itemCobertoSemCobranca(i))u=+i.valor||0;
+    else u=(+i.valorTabela>0)?+i.valorTabela:((+i.valorBase>0)?+i.valorBase:null);
+    if(u==null){semTab=true;return;}
+    u=centavos(u);
+    linhas.push({qtd:q,nome:i.nome,valor:u,total:centavos(u*q)});
+  });
+  if(semTab)return falha("item sem valor de tabela");
+  var cheio=centavos(linhas.reduce(function(a,l){return a+l.total;},0));
+  var troca=(p.troca&&p.troca.tem)?centavos((+p.troca.valor||0)-trocaDasFormas(p.formas)):trocaDosItens(p.itens);
+  var dItens=centavos(p.itens.reduce(function(a,i){return a+descontoItemFichaOS(i);},0));
+  var dTotal=centavos((+p.descontoEspecial>0)?+p.descontoEspecial:(+p.descontoGeral||0));
+  var desc=centavos(dItens+dTotal-troca);
+  if(Math.abs(desc)<=0.01)desc=0;
+  if(!(total>=0)||!(cheio>=0)||!(dItens>=0)||!(dTotal>=0))return falha("valor negativo");
+  if(troca<0)return falha("troca negativa ("+troca+")");
+  if(desc<0)return falha("desconto negativo ("+desc+")");
+  if(troca>cheio+0.009||desc>cheio+0.009||troca+desc>cheio+0.009)return falha("troca ou desconto acima do valor cheio");
+  var nT=(p.troca&&parseInt(p.troca.qtd,10))||qtdTrocaDosItens(p.itens)||1;
+  troca=troca>0.009?troca:0;desc=desc>0.01?desc:0;
+  /* fechamento (decisão dele): VALOR DA VENDA = cheio − troca − desconto; TOTAL PAGO = p.total.
+     Pago maior que a venda só com forma parcelada com taxa (coeficiente > 1); pago menor, ou
+     maior sem taxa → folha como antes. Iguais no centavo → uma linha só, como hoje. */
+  var venda=centavos(cheio-troca-desc);
+  if(!(venda>=0))return falha("valor da venda negativo");
+  if(total<venda-0.001)return falha("total pago ("+total+") menor que o valor da venda ("+venda+")");
+  if(total>venda+0.001){
+    var comTaxa=fs.some(function(f){
+      var fp=(formasPgto||[]).filter(function(x){return x.nome===f.tipo;})[0];
+      /* o coeficiente é POR PARCELA (depreciado = (valor/n)/coef): a forma tem taxa quando
+         coef × n passa de 1 (sem juros, o coef é 1/n) */
+      var n=Math.max(1,+f.parc||1),k=fp&&fp.coef?+fp.coef[n]:0;
+      return k*n>1.0001;});
+    if(!comTaxa)return falha("total pago ("+total+") maior que o valor da venda ("+venda+") sem forma com taxa");
+  }
+  return {linhas:linhas,cheio:cheio,troca:troca,trocaQtd:nT,desconto:desc,venda:venda,total:total,
+    umaLinha:Math.abs(total-venda)<0.001};
+}
+/* nome da forma para o cliente: a máquina de cartão vira "Cartão de crédito"/"Cartão de débito";
+   as outras (PIX, Dinheiro, Boleto, Promissória…) com o nome de sempre (v690) */
+function nomeFormaCliente(tipo){
+  var t=String(tipo||"");
+  if(/d[ée]bito/i.test(t))return "Cartão de débito";
+  if(t!==FORMA_CREDITO&&/cart[ãa]o|m[áa]quina|maquininha|sipag|stone|moderninha/i.test(t))return "Cartão de crédito";
+  return t||"Forma";
+}
+window.__quadroFichaOSMF=function(p){return quadroValoresFichaOS(p);};
 function htmlFichaOS(o,p){
   var c=cliPorId((o.clienteId||(p?p.clienteId:"")))||{};
   var itens=itensFichaOS(o,p),total=p?(+p.total||0):totalOS(o);
+  var qv=null;try{qv=quadroValoresFichaOS(p);}catch(eQv){try{console.warn("PDF da OS: quadro de valores como antes —",eQv);}catch(e){}qv=null;}
   var fimD=o.entrega||o.concluidaEm||(p?p.data:"")||"";
   var ass=(p&&p.assinaturaImg)||o.assinaturaImg||"";
   var fs=((p?p.formas:o.formasOS)||[]).filter(function(f){return +f.valor>0;});
@@ -74207,19 +74296,33 @@ function htmlFichaOS(o,p){
       "</div>"+
       '<div class="os-col" style="flex:1.15 1 0">'+
         cx("PEÇAS E SERVIÇOS",
-          '<table><tr><th>Qtd</th><th>Descrição</th><th class="n">Unitário</th><th class="n">Total</th></tr>'+
+          '<table'+(qv?' class="os-itv"':"")+'><tr><th>Qtd</th><th>Descrição</th><th class="n">Unitário</th><th class="n">Total</th></tr>'+
+          (qv?qv.linhas.map(function(l){
+            /* números sem o "R$" (como no modelo dele) para a descrição ter mais largura */
+            function nr(v){return String(BRL(v)).replace(/R\$\s*/,"");}
+            return "<tr><td>"+esc(l.qtd)+"</td><td>"+esc(l.nome)+'</td><td class="n nb">'+nr(l.valor)+
+              '</td><td class="n nb">'+nr(l.total)+"</td></tr>";}).join(""):
           (itens.map(function(i){
             return "<tr><td>"+esc(i.qtd)+"</td><td>"+esc(i.nome)+'</td><td class="n">'+BRL(i.valor)+
               '</td><td class="n">'+BRL(i.valor*i.qtd)+"</td></tr>";}).join("")||
-            '<tr><td colspan="4">Sem peças ou serviços cobrados</td></tr>')+
+            '<tr><td colspan="4">Sem peças ou serviços cobrados</td></tr>'))+
           "</table>"+
           '<div class="os-vazio"></div>'+
-          '<div class="os-tot"><span>TOTAL DA ORDEM DE SERVIÇO</span><b>'+BRL(total)+"</b></div>",true)+
+          /* v690: valor cheio, troca e desconto, sem linha de acréscimo do cartão */
+          (qv?'<div class="os-sub-tot"><span>Valor cheio</span><b>'+BRL(qv.cheio)+"</b></div>"+
+            (qv.troca?'<div class="os-sub-tot"><span>Desconto da troca ('+(qv.trocaQtd>1?qv.trocaQtd+" purificadores usados entregues":"purificador usado entregue")+
+              ' pelo cliente)</span><b>− '+BRL(qv.troca)+"</b></div>":"")+
+            (qv.desconto?'<div class="os-sub-tot"><span>Desconto</span><b>− '+BRL(qv.desconto)+"</b></div>":""):"")+
+          /* fechamento: com venda e pago diferentes, VALOR DA VENDA aqui e TOTAL PAGO no fim do
+             PAGAMENTO; iguais no centavo, a linha única de sempre */
+          ((qv&&!qv.umaLinha)?'<div class="os-tot"><span>VALOR DA VENDA</span><b>'+BRL(qv.venda)+"</b></div>":
+            '<div class="os-tot"><span>TOTAL DA ORDEM DE SERVIÇO</span><b>'+BRL(total)+"</b></div>"),true)+
         cx("PAGAMENTO",'<div class="os-par">'+
           (fs.length?fs.map(function(f){
-            return par(esc(f.tipo||"Forma"),BRL(f.valor)+((+f.parc||1)>1?" · "+textoParcelaForma(f):""));}).join("")
+            return par(esc(qv?nomeFormaCliente(f.tipo):(f.tipo||"Forma")),BRL(f.valor)+((+f.parc||1)>1?" · "+textoParcelaForma(f):""));}).join("")
             :par("Forma",total>0?"a combinar":"sem cobrança"))+
-          (o.orcamentoAdiantado?par("Orçamento",textoAdiantOrcamento(o)):"")+"</div>")+
+          (o.orcamentoAdiantado?par("Orçamento",textoAdiantOrcamento(o)):"")+"</div>"+
+          ((qv&&!qv.umaLinha)?'<div class="os-tot"><span>TOTAL PAGO</span><b>'+BRL(qv.total)+"</b></div>":""))+
       "</div>"+
     "</div>"+
     '<div class="os-assin">'+
@@ -74250,8 +74353,28 @@ function htmlFichaOS(o,p){
   "</div>";
 }
 /* a mesma janela do documento da venda, com a folha deitada */
+/* v690 (15/12, pedido dele): a OS cuja venda tem Plano Premium leva junto o CONTRATO do plano — o
+   mesmo do pedido de venda (`docContratoPlano`, um por plano), em folha A4 em pé depois da folha da
+   OS, com a assinatura do cliente (a do pedido; sem ela, a da OS; sem nenhuma, o espaço em branco
+   para assinar, como no pedido). Vale na tela, no PDF, no WhatsApp e no link de assinatura.
+   Se o contrato falhar, sai só a folha da OS, como antes (+ console.warn). */
+function contratosPlanoOS(o,p){
+  if(!p)return [];
+  try{
+    var ps=planosDaVenda(p);if(!ps.length)return [];
+    var c=cliPorId(p.clienteId||(o&&o.clienteId))||{};
+    var pa=(!p.assinaturaImg&&o&&o.assinaturaImg)?Object.assign({},p,{assinaturaImg:o.assinaturaImg}):p;
+    return ps.map(function(x){return '<div class="docm">'+docContratoPlano(pa,c,x.itens,x.plano)+"</div>";});
+  }catch(e){try{console.warn("PDF da OS: contrato do plano não montado —",e);}catch(e2){}return [];}
+}
+function htmlDocOS(o,p){
+  var ct=contratosPlanoOS(o,p);
+  return htmlFichaOS(o,p)+(ct.length?htmlComMarcaTeste('<div class="os-contratos">'+ct.join("")+"</div>",p):"");
+}
+window.__contratosOSMF=function(o,p){return contratosPlanoOS(o,p);};
 function abrirDocFichaOS(o,p){
-  $("docv_folhas").innerHTML=htmlFichaOS(o,p);
+  $("docv_folhas").innerHTML=htmlDocOS(o,p);
+  try{emoldurarTabelas($("docv_folhas"));}catch(eT){}
   var larg=(window.innerWidth||1123)-26;
   $("docv_folhas").style.zoom=larg<1123?String(Math.max(.3,larg/1123)):"";
   esquecerPdfsOS(o);                     /* v664 */
@@ -74263,7 +74386,52 @@ function abrirDocFichaOS(o,p){
   $("docVenda").hidden=false;
   $("docVenda").scrollTop=0;
 }
+/* um PDF só: a folha da OS em A4 DEITADA (como sempre) e o contrato em A4 EM PÉ, com a margem e a
+   paginação do PDF do pedido de venda */
+async function pdfFichaOSComContrato(o,p,ct){
+  await carregarHtml2pdf();
+  var tmp=document.createElement("div");
+  tmp.style.cssText="position:absolute;left:-10000px;top:0;background:#fff";
+  var folha=document.createElement("div");folha.style.cssText="width:1123px;background:#fff";
+  folha.innerHTML=htmlFichaOS(o,p);
+  var cts=document.createElement("div");cts.className="pdf-captura";cts.style.cssText="width:794px;background:#fff";
+  cts.innerHTML=htmlComMarcaTeste(ct.join(""),p);
+  tmp.appendChild(folha);tmp.appendChild(cts);document.body.appendChild(tmp);
+  emoldurarTabelas(cts);
+  try{numerarListasPdf(cts);}catch(eN){}
+  Array.prototype.forEach.call(cts.querySelectorAll(".docm h5"),function(h){
+    var prox=h.nextElementSibling;if(!prox||!h.parentNode)return;
+    var junto=document.createElement("div");junto.className="junto-pdf";
+    h.parentNode.insertBefore(junto,h);junto.appendChild(h);junto.appendChild(prox);
+  });
+  try{protegerBlocosImpressao(folha,794);}catch(e1){}
+  try{protegerBlocosImpressao(cts,1123);}catch(e2){}
+  function h2c(larg){return {scale:1.4,useCORS:true,backgroundColor:"#ffffff",windowWidth:larg,width:larg,x:0,y:0,scrollX:0,scrollY:0};}
+  try{
+    var t=window.html2pdf().set({margin:0,image:{type:"jpeg",quality:0.96},html2canvas:h2c(1123),
+        jsPDF:{unit:"mm",format:"a4",orientation:"landscape"},pagebreak:{mode:["legacy"]}})
+      .from(folha).toContainer().then(function(){
+        try{paginarBlocosPdf(this.prop.container,this.prop.pageSize,".os-cx,.os-assin,.os-rod");}catch(e){}})
+      .toCanvas().toPdf()
+      .get("pdf").then(function(pdf){pdf.addPage("a4","portrait");})
+      .set({margin:[12,0,12,0],html2canvas:h2c(794),jsPDF:{unit:"mm",format:"a4",orientation:"portrait"}})
+      .from(cts).toContainer().then(function(){
+        try{paginarFolhasPdf(this.prop.container,273,210,".docm");}catch(e){}
+        try{paginarBlocosPdf(this.prop.container,this.prop.pageSize,".assin,.tbw,li,h5,p,.cab,.junto-pdf");}catch(e){}
+        if(window.__pdfInspecMF){try{window.__pdfInspecMF(this.prop.container,this.prop.pageSize,{paginar:".docm"},"contrato-os");}catch(e3){}}})
+      .toCanvas().toPdf();
+    var blob=await t.outputPdf("blob");
+    return new File([blob],nomeArquivoPdf("OS",o.numero,o.cliente),{type:"application/pdf"});
+  }finally{
+    if(tmp.parentNode)tmp.parentNode.removeChild(tmp);
+  }
+}
 async function gerarPdfFichaOS(o,p){
+  var ct=contratosPlanoOS(o,p);
+  if(ct.length){
+    try{return await pdfFichaOSComContrato(o,p,ct);}
+    catch(eC){try{console.warn("PDF da OS: contrato do plano fora do PDF —",eC);}catch(e2){}}
+  }
   var tmp=document.createElement("div");
   tmp.style.cssText="position:absolute;left:-10000px;top:0;width:1123px;background:#fff";
   var folha=document.createElement("div");
@@ -76861,6 +77029,9 @@ function pintarUsoZap(){
 }
 async function enviarConversaZap(){
   var ctx=zapCtx;if(!ctx||ctx.__enviando)return null;
+  /* v690: no celular nunca sai pelo sistema — vai pelo manual de sempre; só o "Enviei" registra,
+     então daqui não volta nada como enviado */
+  if(ehCelularZap()){await enviarManualConversaZap();return null;}
   var c=ctx.cliente||{},msg=$("zp_msg").value.trim();
   if(!msg){toast("Escreva a mensagem antes de enviar.");return null;}
   ctx.__enviando=true;
@@ -76921,6 +77092,10 @@ function marcarForaZap(){ZAP_FORA_ATE=Date.now()+ZAP_FORA_MS;}
 function zapForaAgora(){return !!SEM_INTERNET||navigator.onLine===false||Date.now()<ZAP_FORA_ATE;}
 /* "auto" | "manual" */
 function modoBotaoZap(){
+  /* v690 (15/12, decisão do Wagner): no CELULAR todo envio por toque é manual — compartilhar do
+     celular ou o aplicativo, a pessoa envia pelo WhatsApp dela e toca em "Enviei" —, mesmo com o
+     WhatsApp conectado e com o "obrigatório" ligado. No computador nada muda. */
+  if(ehCelularZap())return "manual";
   if(zapForaAgora())return "manual";
   if(zapObrigatorio())return "auto";
   return zapConectado()?"auto":"manual";
@@ -77915,7 +78090,7 @@ async function abrirLinkAssinatura(p,jaEnviar){
     return;
   }
   try{
-    var doc=osDoPedido(p)?htmlFichaOS(osDoPedido(p),p):htmlDocVenda(p);
+    var doc=osDoPedido(p)?htmlDocOS(osDoPedido(p),p):htmlDocVenda(p);   /* v690: com o contrato do plano */
     var reg={
       loja:p.loja||lojaAtual,pedido_id:p.id,pedido_numero:p.numero,
       cliente:p.cliente||"",cliente_doc:(cliPorId(p.clienteId)||{}).doc||p.doc||"",
