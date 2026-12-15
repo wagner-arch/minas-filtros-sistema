@@ -62737,7 +62737,11 @@ function renderAtividades(){
 
   $("ativAviso").innerHTML=htmlAvisoFila();
 
-  $("avCount").textContent=lista.length+(lista.length===1?" atividade":" atividades");
+  /* v693: as escondidas pela atrasada saem da lista (os números do topo não mudam) */
+  var kAv=corteDaAtrasada(),nEsc=0;
+  if(kAv)lista=lista.filter(function(a){if(escondidaPelaAtrasada(a,kAv)){nEsc++;return false;}return true;});
+  if(kAv)$("ativAviso").innerHTML=htmlAvisoEscondidas(kAv,nEsc);
+  $("avCount").textContent=lista.length+(lista.length===1?" atividade":" atividades")+(nEsc?" · "+nEsc+(nEsc===1?" escondida":" escondidas"):"");
   var b=$("avBody");b.innerHTML="";
   if(!lista.length){
     b.innerHTML='<tr><td colspan="8"><div class="empty"><div class="big">Nenhuma atividade nesta visão</div>Use <b>Nova atividade</b> para agendar o próximo contato.</div></td></tr>';
@@ -62958,8 +62962,10 @@ function hcEventos(c){
   var ev=[],ocultos=0;
   function hm(h){return h?String(h).slice(0,5):"";}
   function pagos(p){return (p.formas||[]).filter(function(f){return +f.valor>0;});}
+  var kHc=corteDaAtrasada();
   atendsDe(c.id).forEach(function(a){
     if(!meuNaFicha("ate",a)){ocultos++;return;}
+    if(escondidaPelaAtrasada(a,kHc))return;   /* v693 */
     var ativ=a.natureza==="atividade",feita=a.status==="finalizado";
     /* v537: concluída em outro dia que não o marcado: a data da conclusão SEM o horário marcado
        (antes juntava os dois: "10/11 14:00" num dia e hora que não existem na Agenda) e o título
@@ -80381,9 +80387,10 @@ function marcarAtivVista(id){
 function quemCriouAtiv(a){return a.reagendadaPor||criadorDaAtividade(a)||"";}
 function avisosAtivDeOutros(){
   if(!usuarioAtual)return [];
-  var o=lerAvisoAtiv();
+  var o=lerAvisoAtiv(),kAn=corteDaAtrasada();
   return atendimentos.filter(function(a){
     if(!a||a.natureza!=="atividade"||a.colaborador!==usuarioAtual||(a.loja&&a.loja!==lojaAtual))return false;
+    if(escondidaPelaAtrasada(a,kAn))return false;   /* v693: aparece depois de resolver a atrasada */
     if(ativFechada(a)||a.situacao==="cancelada")return false;
     var q=quemCriouAtiv(a);if(!q||q===usuarioAtual)return false;
     if(o.vistas[a.id])return false;
@@ -87744,7 +87751,8 @@ function avisosDoTrabalho(){
   var meus=atendimentos.filter(function(a){
     return a.loja===lojaAtual&&a.natureza==="atividade"&&a.status!=="finalizado"&&a.status!=="cancelada"&&
       !a.finalizado&&a.situacao!=="reagendada"&&(a.colaborador||"")===usuarioAtual;});
-  var nHoje=meus.filter(function(a){return a.data===hj;}).length;
+  var kSi=corteDaAtrasada();   /* v693: a escondida não entra no "hoje" */
+  var nHoje=meus.filter(function(a){return a.data===hj&&!escondidaPelaAtrasada(a,kSi);}).length;
   var nAtr=meus.filter(function(a){return a.data&&a.data<hj;}).length;
   if(nHoje||nAtr)L.push({chave:"agenda:"+hj,icone:"📅",
     titulo:"Seus compromissos: "+(nHoje?nHoje+" hoje":"nenhum hoje")+(nAtr?" · "+nAtr+(nAtr===1?" atrasado":" atrasados"):""),
@@ -88067,6 +88075,45 @@ function atrasadasQueTravam(quem){
   var ag=new Date();
   return filaDeAtividades(quem).filter(function(x){var d=quando(x);return d&&d<ag;});
 }
+/* ===== ATIVIDADE ATRASADA ESCONDE AS PRÓXIMAS (v693, regra do Wagner, vale a partir de 16/12/2026) =====
+   Quem tem atividade atrasada (o MESMO critério da trava: atrasadasQueTravam) NÃO VÊ as atividades dela
+   (onde ela executa) do horário da atrasada mais antiga para frente. Como tudo que está antes de agora e
+   em aberto já é atrasada, as escondidas são as abertas dela ainda no horário ou de dias seguintes; as
+   atrasadas ficam sempre à vista. No lugar aparece o aviso com o botão que abre a atrasada (a mesma
+   janela da trava: Finalizar / Justificar / Reagendar). Resolvidas todas, as próximas voltam no próximo
+   desenho da tela. Quem tem "Ver dados de toda a equipe" (ehGestor) não entra. ESCONDER É SÓ NA TELA:
+   banco, metas, comissão, relatórios, contagens e rastreio continuam iguais.
+   INÍCIO: 16/12/2026 00:00 de Brasília; antes disso tudo funciona como antes. */
+var ESCONDE_APOS_ATRASADA_DESDE=Date.parse("2026-12-16T00:00:00-03:00");
+function corteDaAtrasada(){
+  if(Date.now()<ESCONDE_APOS_ATRASADA_DESDE)return null;
+  if(!usuarioAtual||ehGestor())return null;
+  var atr=atrasadasQueTravam(usuarioAtual);
+  if(!atr.length)return null;
+  return {desde:quando(atr[0]),atrasada:atr[0],qtd:atr.length,agora:new Date()};
+}
+/* k: o corte já calculado (laços); sem k, calcula */
+function escondidaPelaAtrasada(a,k){
+  if(k===undefined)k=corteDaAtrasada();
+  if(!k||!a||a.natureza!=="atividade")return false;
+  if((a.colaborador||"")!==usuarioAtual||!ativNaFila(a))return false;
+  var d=quando(a);
+  return !!d&&d>=k.desde&&d>=k.agora;
+}
+function htmlAvisoEscondidas(k,n){
+  return '<div class="note crit" data-aviso-escondidas="1"><b>Você tem atividade atrasada. Finalize, justifique ou reagende para ver as próximas atividades.</b>'+
+    (n?" ("+n+(n===1?" atividade escondida":" atividades escondidas")+")":"")+
+    '<div style="margin-top:8px"><button class="btn sm" type="button" data-abrir-atrasada="1">Resolver a atrasada: '+esc(k.atrasada.cliente||"—")+" · "+
+    esc(dataCurta(k.atrasada.data))+(k.atrasada.inicio?" "+esc(k.atrasada.inicio):"")+"</button></div></div>";
+}
+/* o botão do aviso abre a atrasada mais antiga pelo caminho da trava */
+document.addEventListener("click",function(ev){
+  var b=ev.target&&ev.target.closest?ev.target.closest("[data-abrir-atrasada]"):null;if(!b)return;
+  var k=corteDaAtrasada();if(!k){try{render();}catch(e){}return;}
+  ev.preventDefault();avisarBloqueio(k.atrasada);
+});
+window.__esconderAtrasadaMF={corte:corteDaAtrasada,escondida:function(a){return escondidaPelaAtrasada(a);},
+  desde:function(ms){if(ms!==undefined)ESCONDE_APOS_ATRASADA_DESDE=ms;return ESCONDE_APOS_ATRASADA_DESDE;}};
 function bloqueada(a){
   if(!a||a.natureza!=="atividade")return null;
   if(ehGestor())return null;
@@ -88094,6 +88141,7 @@ function avisarBloqueio(trava){
 }
 function htmlAvisoFila(){
   if(ehGestor())return "";
+  var kE=corteDaAtrasada();if(kE)return htmlAvisoEscondidas(kE,0);   /* v693 */
   var atr=atrasadasQueTravam(usuarioAtual);
   if(!atr.length)return "";
   var p=atr[0];
@@ -88106,12 +88154,15 @@ function marcarTravadas(){
   $("agendaAviso").innerHTML=htmlAvisoFila();
 }
 function checarAgenda(){
-  var ag=new Date();
+  var ag=new Date(),kE=corteDaAtrasada();
   minhasAtividades().forEach(function(a){
     if(alertados[a.id])return;
     var d=quando(a);if(!d)return;
     var falta=(d-ag)/60000;
-    if(falta<=15&&falta>0){alertados[a.id]=true;abrirAlerta(a,Math.round(falta));}
+    if(falta<=15&&falta>0){alertados[a.id]=true;
+      /* v693: atividade escondida pela atrasada não avisa; no lugar, lembra a atrasada */
+      if(escondidaPelaAtrasada(a,kE)){if($("alertaAg").hidden&&$("bloqAg").hidden)avisarBloqueio(kE.atrasada);return;}
+      abrirAlerta(a,Math.round(falta));}
   });
   marcarTravadas();
   try{checarPendencias();}catch(e){}
@@ -88197,17 +88248,26 @@ function cidadeDoEvento(reg,cid){
   var c=cid?cliPorId(cid):null;
   return String((reg&&reg.cidade)||(c&&c.cidade)||"").trim();
 }
+var ESCONDIDAS_AG={};
+function linhaEscondidasAg(k,curta){
+  var n=ESCONDIDAS_AG[k]||0;if(!n)return "";
+  return '<div class="ev atrasada clicavel" data-abrir-atrasada="1" title="Resolva a atividade atrasada para ver">🔒 '+
+    (curta?n+(n===1?" escondida":" escondidas"):n+(n===1?" atividade escondida":" atividades escondidas")+" — resolva a atrasada para ver")+"</div>";
+}
 function eventos(){
   var selP=$("agendaPessoa");
   montarPessoaAgenda(selP);
   var pessoa=selP?selP.value:"",out=[],agora=new Date();
   /* a trava (só atrasada) é calculada uma vez por desenho */
   var trv=ehGestor()?null:(atrasadasQueTravam(usuarioAtual)[0]||null);
+  var kE=corteDaAtrasada();ESCONDIDAS_AG={};   /* v693 */
   var CLS={realizada:"atend",nao:"semvisita",reagendada:"reag",cancelada:"cancelada"};
   montarOpcoesSituacao($("agSit"),"todas");montarOpcoesMotivo($("agMot"));
   var agS=$("agSit")?$("agSit").value:"todas",agM=$("agMot")?$("agMot").value:"";
   atendimentos.filter(function(a){return a.loja===lojaAtual&&passaSituacao(a,agS)&&passaMotivo(a,agM);}).forEach(function(a){
     var d=quando(a),cf=comoFicou(a),ativ=(a.natureza==="atividade");
+    if(kE&&escondidaPelaAtrasada(a,kE)){var dE=String(a.data||"").slice(0,10);
+      if(!pessoa||pessoa===usuarioAtual)ESCONDIDAS_AG[dE]=(ESCONDIDAS_AG[dE]||0)+1;return;}
     var atrasou=(ativ&&cf==="aberta"&&d&&d<agora);
     var travada=!!(trv&&ativ&&cf==="aberta"&&!atrasou&&(a.colaborador||"")===usuarioAtual&&ativNaFila(a));
     var rotA=cf==="aberta"?(atrasou?"Atividade atrasada":"Atividade"):
@@ -88375,6 +88435,10 @@ function atividadesAtrasadas(quem){
     })
     .sort(function(x,y){return quando(x)-quando(y);});
 }
+function linhaEscondidasAgTotal(n){
+  return '<div class="dia-lista"><div class="ev atrasada clicavel" data-abrir-atrasada="1">🔒 '+n+(n===1?" atividade escondida":" atividades escondidas")+
+    " neste período — resolva a atrasada para ver</div></div>";
+}
 function abrirAgendaAtrasadas(){
   calVista="atrasadas";
   try{
@@ -88389,16 +88453,18 @@ function diasAtraso(a){
 }
 function renderCalendario(){
   var area=$("cal_area"),evs=eventos(),hoje=new Date();
+  try{marcarTravadas();}catch(eMt){}   /* v693 */
   if($("cal_perCampos"))$("cal_perCampos").hidden=(calVista!=="periodo");
   if(calVista==="periodo"){
     if(!$("cal_perDe").value)$("cal_perDe").value=hojeISO().slice(0,8)+"01";
     if(!$("cal_perAte").value)$("cal_perAte").value=hojeISO();
     var pd=$("cal_perDe").value,pa=$("cal_perAte").value;if(pa<pd){var tq=pd;pd=pa;pa=tq;}
+    var nEP=Object.keys(ESCONDIDAS_AG).filter(function(k){return k>=pd&&k<=pa;}).reduce(function(s,k){return s+ESCONDIDAS_AG[k];},0);
     var noP=evs.filter(function(e){return e.data>=pd&&e.data<=pa;})
       .sort(function(a,b){return (a.data+(a.hora||"")).localeCompare(b.data+(b.hora||""));});
     $("cal_titulo").textContent=dataCurta(pd)+" a "+dataCurta(pa)+" · "+noP.length+(noP.length===1?" compromisso":" compromissos");
-    if(!noP.length){area.innerHTML='<div class="empty"><div class="big">Nada neste período</div>Escolha outras datas.</div>';return;}
-    var hp='<div class="dia-lista">',ult="";
+    if(!noP.length){area.innerHTML=(nEP?linhaEscondidasAgTotal(nEP):"")+'<div class="empty"><div class="big">Nada neste período</div>Escolha outras datas.</div>';return;}
+    var hp=(nEP?linhaEscondidasAgTotal(nEP):"")+'<div class="dia-lista">',ult="";
     noP.forEach(function(e){
       if(e.data!==ult){ult=e.data;hp+='<div class="per-dia" style="font-weight:600;padding:10px 0 4px">'+esc(dataBR(e.data))+" · "+WD[new Date(e.data+"T12:00:00").getDay()]+"</div>";}
       hp+='<div class="hora"><div class="h">'+(e.hora||"—")+(e.fim?"<br>"+e.fim:"")+'</div><div class="evs">'+
@@ -88447,6 +88513,7 @@ function renderCalendario(){
       var fora=(d.getMonth()!==calRef.getMonth()),hj=mesmoDia(d,hoje),k=iso(d);
       var doDia=evs.filter(function(e){return e.data===k;}).sort(function(a,b){return (a.hora||"").localeCompare(b.hora||"");});
       h+='<div class="dia'+(fora?" fora":"")+(hj?" hoje":"")+'"><div class="num" data-dia="'+k+'" title="Ver o dia">'+d.getDate()+"</div>";
+      h+=linhaEscondidasAg(k,true);   /* v693 */
       doDia.slice(0,3).forEach(function(e){
         h+='<div class="ev '+e.classe+(e.id?" clicavel":"")+'" data-ev="'+(e.id||"")+'" title="'+esc(tituloEv(e))+'">'+(e.trava?"🔒 ":"")+(e.hora?esc(e.hora)+" ":"")+esc(rotuloEv(e))+"</div>";});
       if(doDia.length>3)h+='<div class="ev-mais" data-dia="'+k+'" title="Ver todas as '+doDia.length+' do dia">+'+(doDia.length-3)+" · ver todas</div>";
@@ -88464,18 +88531,23 @@ function renderCalendario(){
       var kk=iso(dd),hj2=mesmoDia(dd,hoje);
       var lst=evs.filter(function(e){return e.data===kk;}).sort(function(a,b){return (a.hora||"").localeCompare(b.hora||"");});
       hs+='<div class="col'+(hj2?" hoje":"")+'"><div class="ch"><div class="d">'+WD[dd.getDay()]+'</div><div class="n">'+dd.getDate()+"</div></div>";
-      if(!lst.length)hs+='<div style="font-size:12.5px;color:var(--ink-3);text-align:center;padding:8px 0">—</div>';
+      if(!lst.length&&!ESCONDIDAS_AG[kk])hs+='<div style="font-size:12.5px;color:var(--ink-3);text-align:center;padding:8px 0">—</div>';
       lst.forEach(function(e){
         hs+='<div class="ev '+e.classe+(e.id?" clicavel":"")+'" data-ev="'+(e.id||"")+'" title="'+esc(tituloEv(e))+'"><b>'+(e.trava?"🔒 ":"")+(e.hora?esc(e.hora):"")+"</b>"+esc(rotuloEv(e))+(e.cidade?'<span class="ev-cid">'+(e.endInst?"📍 ":"")+esc(e.cidade)+"</span>":"")+"</div>";});
       hs+="</div>";
     }
     area.innerHTML=hs+"</div>";ligarEventosCal();
+    /* v693: o aviso das escondidas no fim de cada dia da semana */
+    try{Array.prototype.forEach.call(area.querySelectorAll(".semana .col"),function(col,ix){
+      var dz=new Date(s);dz.setDate(s.getDate()+ix);var lz=linhaEscondidasAg(iso(dz),true);
+      if(lz)col.insertAdjacentHTML("beforeend",lz);});}catch(eW){}
   }
   else{
     $("cal_titulo").textContent=calRef.getDate()+" de "+MESES[calRef.getMonth()]+" de "+calRef.getFullYear();
     var kd=iso(calRef);
     var doDia2=evs.filter(function(e){return e.data===kd;}).sort(function(a,b){return (a.hora||"").localeCompare(b.hora||"");});
-    if(!doDia2.length){area.innerHTML='<div class="empty"><div class="big">Nada neste dia</div>Use o botão <b>+ Novo</b> para agendar uma atividade.</div>';return;}
+    var escD=linhaEscondidasAg(kd,false);   /* v693 */
+    if(!doDia2.length){area.innerHTML=(escD?'<div class="dia-lista">'+escD+"</div>":"")+'<div class="empty"><div class="big">'+(escD?"Nada à vista neste dia":"Nada neste dia")+'</div>Use o botão <b>+ Novo</b> para agendar uma atividade.</div>';return;}
     var hd='<div class="dia-lista">';
     doDia2.forEach(function(e){
       hd+='<div class="hora"><div class="h">'+(e.hora||"—")+(e.fim?"<br>"+e.fim:"")+'</div><div class="evs">'+
@@ -88489,7 +88561,7 @@ function renderCalendario(){
         /* lixeira do agendamento, só para o Administrador (regra dele, 20/09) */
         (e.id&&e.id.indexOf("ped:")!==0?htmlLixeira("atividade",e.id):"")+"</div></div>";
     });
-    area.innerHTML=hd+"</div>";ligarEventosCal();
+    area.innerHTML=hd+escD+"</div>";ligarEventosCal();
   }
 }
 function ligarEventosCal(){
