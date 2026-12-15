@@ -41520,6 +41520,9 @@ function analisarDataPaga(ref,nova){
         outros.map(function(x){return BRL(x.valor);}).join(", ")+") que continua nessa data.");
     }else if(mesFechado(p.loja,cA)||mesFechado(p.loja,cN))return erro(MSG_MES_COMISSAO_FECHADO);
   }
+  /* v688: data antes do lançamento do pedido — aceita, com o mesmo aviso da aprovação */
+  var avA=g.pedido?avisoPagoAntes(g.pedido,nova):null;
+  if(avA){r.avisos.unshift(avA.texto);r.pagoAntes=avA;}
   if(g.par)r.avisos.push("É uma transferência entre caixas: o outro lado ("+((caixaPor(g.par.caixaId)||{}).nome||"outro caixa")+") muda junto.");
   if(g.movs.length>1&&!g.par)r.avisos.push(g.movs.length+" lançamentos desta mesma baixa mudam juntos.");
   return r;
@@ -41570,6 +41573,7 @@ async function mudarDataPaga__corpo(ref,nova,motivo,idAlerta){
     copP.pagoEmHist=(g.pedido.pagoEmHist||[]).concat([Object.assign({},hist,{compDe:r.compDe,compPara:r.compPara})]);
     registrarEvento(copP,"Data do pagamento mudada de "+dataBR(de)+" para "+dataBR(nova)+" por "+usuarioAtual+" ("+mot+")"+
       (r.compDe!==r.compPara?" · a venda passa a contar em "+compBR(r.compPara):""));
+    if(r.pagoAntes)registrarEvento(copP,"Pagamento informado antes do lançamento do pedido · data mudada por "+usuarioAtual);
     lista.push({colecao:"pedidos",obj:copP});
   }
   try{await gravaJuntosConf(lista);}
@@ -62905,10 +62909,23 @@ function sugestaoPagoEm(p,hoje){
 }
 function erroPagoEm(p,d){
   if(!d)return "Informe a data em que o cliente pagou.";
-  if(d<String(p.data||"").slice(0,10))return "A data do pagamento não pode ser antes da data do pedido ("+dataCurta(p.data)+").";
+  /* v688 (15/12, regra dele): pagamento ANTES da data do pedido não é mais recusado — o cliente
+     paga o PIX num dia e o pedido é lançado dias depois. Fica o aviso (avisoPagoAntes). */
   if(d>hojeISO())return "A data do pagamento não pode ser no futuro.";
   return "";
 }
+/* v688: pago antes do lançamento do pedido → aviso amarelo (não impede); mais de 60 dias antes →
+   pede uma confirmação a mais (o mais provável é mês ou ano digitado errado) */
+var DIAS_PAGO_ANTES_CONFIRMA=60;
+function avisoPagoAntes(p,d){
+  var dp=String((p&&p.data)||"").slice(0,10);
+  if(!d||!dp||!/^\d{4}-\d{2}-\d{2}$/.test(d)||d>=dp)return null;
+  var dias=Math.round((new Date(dp+"T12:00:00")-new Date(d+"T12:00:00"))/86400000);
+  return {dias:dias,confirmar:dias>DIAS_PAGO_ANTES_CONFIRMA,
+    texto:"O pagamento ("+dataBR(d).slice(0,5)+") foi antes do lançamento do pedido ("+dataBR(dp).slice(0,5)+"). Confira a data.",
+    pergunta:"Tem certeza? A data está "+dias+" dias antes do pedido."};
+}
+function eventoPagoAntes(){return "Pagamento informado antes do lançamento do pedido · aprovado por "+usuarioAtual;}
 /* v686 (item 5, 14/12, regra dele): pago em mês de comissão FECHADO não aprova — antes a venda ia
    para o primeiro mês aberto; agora bloqueia e quem decide é o Administrador (nunca reabre mês).
    Pedido que não conta (só coberto, desconto na folha) não passa por aqui. */
@@ -62923,7 +62940,7 @@ function vendaTemCartaoCredito(p){
   return (p&&p.formas||[]).some(function(x){var tp=String(x.tipo||"");return ((+x.valor||0)>0||(+x.base||0)>0)&&/cart/i.test(tp)&&!/d[ée]bito/i.test(tp);});
 }
 window.__mesVendaMF={data:dataContaVenda,comp:compComissao,mesQueConta:mesQueConta,texto:textoMesQueConta,regra:regraDataPagamento,
-  sugestao:sugestaoPagoEm,erro:erroPagoEm,erroMes:function(p,d){return erroMesPagoAprov(p,d);},resumo:resumoPagoAprov};
+  sugestao:sugestaoPagoEm,erro:erroPagoEm,antes:avisoPagoAntes,erroMes:function(p,d){return erroMesPagoAprov(p,d);},resumo:resumoPagoAprov};
 function rotuloComp(c){var p=c.split("-");return MESES[(+p[1])-1]+" de "+p[0];}
 function mesFechado(loja,c){
   return fechamentos.some(function(f){return f.loja===loja&&f.comp===c;});
@@ -72749,6 +72766,8 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     if(!pc.pagoEm&&pagoEm){
       pc.pagoEm=pagoEm;pc.compConta=mesQueConta(pc.loja,comp(pagoEm));
       registrarEvento(pc,"Cliente pagou em "+dataCurta(pagoEm)+" · "+textoMesQueConta(pc.loja,pagoEm));
+      /* v688: pago antes do lançamento do pedido — fica no histórico, com quem aprovou */
+      if(avisoPagoAntes(pc,pagoEm))registrarEvento(pc,eventoPagoAntes());
     }
     pc.aprovadoPor=usuarioAtual;pc.caixaDestino=caixaId||"";
     /* cheque e boleto: quem liberou o crédito fica registrado no pedido */
@@ -78635,7 +78654,7 @@ function pedirDataPagamento(p){
       '<div class="fld" style="margin-top:14px"><label for="pg_data" id="pg_lbl">'+
         (vendaTemCartaoCredito(p)?(regraDataPagamento(p).length>1?"Data em que o cliente pagou (no cartão de crédito: a data em que passou o cartão)":"Data em que passou o cartão"):"Data em que o cliente pagou")+
         ' <span class="req">*</span></label>'+
-        '<input id="pg_data" type="date" value="'+esc(String(sug).slice(0,10))+'" min="'+esc(String(p.data||"").slice(0,10))+'" max="'+hojeISO()+'"'+(fixa?" disabled":"")+">"+
+        '<input id="pg_data" type="date" value="'+esc(String(sug).slice(0,10))+'" max="'+hojeISO()+'"'+(fixa?" disabled":"")+">"+
         '<div class="help">Vem com hoje; só aceita data de hoje para trás, nunca futura. Vale para a entrada no caixa, o dia do pagamento das parcelas e o mês da venda.</div>'+
         '<div class="help" id="pg_conta" style="font-weight:600"></div></div>'+
       (fixa?'<div class="note">Venda reaberta: fica a data do primeiro pagamento, como a aprovação.</div>':
@@ -78645,6 +78664,10 @@ function pedirDataPagamento(p){
       htmlCaixaAprovacao(p)+
       '<div class="help" style="margin-top:10px">Ao aprovar: baixa do estoque de '+esc(textoLocaisBaixa(p))+" · parcelas no Contas a Receber · comissão, faturamento e metas no mês acima.</div>"+
       '<div class="note ok" id="pg_resumo" style="margin-top:10px;font-size:15px"></div>'+
+      '<div class="note warn" id="pg_antes" hidden style="margin-top:10px"></div>'+
+      '<div class="note warn" id="pg_confAntes" hidden style="margin-top:10px"><b id="pg_confTxt"></b>'+
+        '<div class="actions" style="margin-top:8px"><button class="btn" type="button" id="pg_confSim">Confirmar</button>'+
+        '<button class="btn mut" type="button" id="pg_confNao">Corrigir</button></div></div>'+
       '<div id="pg_alerta"></div>'+
       '<div class="actions"><button class="btn" type="button" id="pg_ok">Aprovar</button>'+
       '<button class="btn mut" type="button" id="pg_nao">Cancelar</button></div></div>';
@@ -78656,13 +78679,25 @@ function pedirDataPagamento(p){
       var rs=$("pg_resumo");
       rs.hidden=!!e;rs.innerHTML=e?"":"<b>"+esc(fixa?"Pago em "+dataBR(String(p.pagoEm).slice(0,10))+" · a venda conta em "+compBR(compComissao(p)||comp(d)):resumoPagoAprov(d))+"</b>";
       $("pg_ok").disabled=!!e;
+      /* v688: pago antes do pedido — avisa, não impede */
+      var av=(!fixa&&!e)?avisoPagoAntes(p,d):null,ab=$("pg_antes");
+      ab.hidden=!av;ab.innerHTML=av?"<b>"+esc(av.texto)+"</b>":"";
+      if(confirmadoAntes!==d)$("pg_confAntes").hidden=true;
       $("pg_alerta").innerHTML=e&&d?'<div class="note crit">'+esc(e)+"</div>":"";}
+    var confirmadoAntes="";
     $("pg_data").oninput=mostra;$("pg_data").onchange=mostra;mostra();
     ligarRecebimentosNaAprovacao();
     $("pg_nao").onclick=function(){m.hidden=true;fim(null);};
     $("pg_ok").onclick=function(){
       var d=$("pg_data").value,e=erroData(d);
       if(e){$("pg_alerta").innerHTML='<div class="note crit">'+esc(e)+"</div>";return;}
+      /* v688: mais de 60 dias antes do pedido → "Tem certeza?" com Confirmar e Corrigir */
+      var avA=fixa?null:avisoPagoAntes(p,d);
+      if(avA&&avA.confirmar&&confirmadoAntes!==d){
+        $("pg_confTxt").textContent=avA.pergunta;$("pg_confAntes").hidden=false;$("pg_ok").disabled=true;
+        $("pg_confSim").onclick=function(){confirmadoAntes=d;$("pg_confAntes").hidden=true;$("pg_ok").disabled=false;$("pg_ok").click();};
+        $("pg_confNao").onclick=function(){$("pg_confAntes").hidden=true;$("pg_ok").disabled=false;try{$("pg_data").focus();}catch(eF){}};
+        return;}
       /* v577: o caixa do PIX e do dinheiro é obrigatório */
       var cx=caixasEscolhidosAprovacao();
       if(cx.falta.length){
@@ -78698,7 +78733,7 @@ function abrirConferirMes(){
       l.map(function(p){var sug=sugestaoPagoEm(p,String(p.aprovadoEm).slice(0,10));
         return '<tr data-cmv="'+esc(p.id)+'"><td><b>'+esc(p.numero)+"</b></td><td>"+esc(p.cliente||"—")+"</td><td>"+esc(p.vendedor||"—")+"</td>"+
           "<td>"+esc(dataCurta(p.data))+"</td><td>"+esc(dataCurta(p.aprovadoEm))+"</td><td>"+esc(resumoPgto(p))+"</td>"+
-          '<td><input type="date" data-cmvd="'+esc(p.id)+'" value="'+esc(sug)+'" min="'+esc(String(p.data||"").slice(0,10))+'" max="'+hojeISO()+'"></td>'+
+          '<td><input type="date" data-cmvd="'+esc(p.id)+'" value="'+esc(sug)+'" max="'+hojeISO()+'"></td>'+
           '<td data-cmvc="'+esc(p.id)+'"></td>'+
           '<td><button class="btn sm" type="button" data-cmvok="'+esc(p.id)+'">Confirmar</button></td></tr>';}).join("")+
       "</tbody></table></div>":'<div class="empty" style="margin-top:12px"><div class="big">Nenhuma venda para conferir</div></div>')+
