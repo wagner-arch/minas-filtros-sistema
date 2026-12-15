@@ -28372,7 +28372,7 @@ function enviarSituacaoEnc(pid,ix){
   var p=pedPorId(pid);if(!p)return false;
   var it=(p.itens||[])[ix];if(!it||!ehEncomenda(it))return false;
   var c=cliPorId(p.clienteId)||null;
-  abrirWhatsApp({cliente:c,tel:(c&&c.tel)||"",nome:p.cliente||"",
+  abrirWhatsApp({cliente:c,tel:telefoneDoEnvio(p,c),nome:p.cliente||"",   /* v692 */
     mensagem:textoComprovanteEnc(p,it),
     titulo:"Situação da encomenda · pedido "+(p.numero||""),origem:"encomenda"});
   return true;
@@ -67811,6 +67811,7 @@ async function salvarOS__corpo(){
   o.cliente=nome;o.clienteId=osCli?osCli.id:(o.clienteId||"");
   /* OS nova para cliente de teste nasce marcada; OS que já existe não muda de natureza (v376) */
   if(novo&&marcaTeste(osCli||cliPorId(o.clienteId)))o.teste=true;
+  var telAntesOS=novo?null:(o.tel||"");   /* v692: trocou o telefone na OS → troca no cadastro também */
   o.tel=tel;o.doc=$("os_doc").value.trim();o.email=$("os_email").value.trim();
   o.endereco=$("os_end").value.trim();o.cidade=$("os_cidade").value.trim();
   o.produtoId=$("os_prod").value;
@@ -67913,6 +67914,7 @@ async function salvarOS__corpo(){
     avisarRecusaBanco("os_alerta",eGr,"A OS continua aqui na tela — tente de novo.");
     return null;
   }
+  try{await telDoRegistroParaCadastroZap(o,telAntesOS,"na OS nº "+o.numero);}catch(eTc){console.warn("telefone no cadastro",eTc);}
   /* atendimento interno: o Serviço de Orçamento é cobrado e recebido neste momento */
   var adi=null;
   try{adi=await cobrarOrcamentoOS(o);}catch(e){console.warn(e);}
@@ -71302,6 +71304,7 @@ async function salvarOrc__corpo(){
   o.cliente=nome;o.clienteId=orcCli?orcCli.id:"";
   /* orçamento novo de cliente de teste nasce marcado (v376) */
   if(!editandoOrc&&marcaTeste(orcCli))o.teste=true;
+  var telAntesOrc=editandoOrc?(o.tel||""):null;   /* v692 */
   o.tel=$("or_tel").value.trim();o.email=$("or_email").value.trim();o.cidade=$("or_cidade").value.trim();o.doc=$("or_doc").value.trim();
   o.vendedor=$("or_vend").value||usuarioAtual;o.validade=$("or_validade").value;o.obs=$("or_obs").value.trim();
   o.forma=$("or_forma").value;o.parc=+$("or_parc").value||1;
@@ -71327,6 +71330,7 @@ async function salvarOrc__corpo(){
     avisarRecusaBanco("or_alerta",eGr,"O orçamento continua aqui na tela — tente de novo.");
     return null;
   }
+  try{await telDoRegistroParaCadastroZap(o,telAntesOrc,"no orçamento nº "+o.numero);}catch(eTc){console.warn("telefone no cadastro",eTc);}
   try{await consumirAutorizacao(o.clienteId,"orçamento "+o.numero,{tipo:"orcamento",id:o.id},trvO.precisou);}catch(eA){console.warn("autorização",eA);}
   /* funil de vendas: cartão vai para Orçamento enviado, com o valor */
   try{await atualizarFunilCliente(o.clienteId,"orçamento",o.vendedor||usuarioAtual);}catch(eF){console.warn("funil",eF);}
@@ -74452,7 +74456,7 @@ async function gerarPdfFichaOS(o,p){
 function cfgFichaOSWhatsApp(o,p){
   var c=cliPorId(o.clienteId)||{};
   return {chave:"os:"+o.id,gerar:function(){return gerarPdfFichaOS(o,p);},manualRef:{k:"fichaos",id:o.id,pid:p&&p.id||""},
-    tel:o.tel||c.tel,cliente:o.cliente,titulo:"OS "+o.numero,oQue:"da OS "+o.numero,
+    tel:telefoneDoEnvio(o,c),telBase:telefoneDoEnvio(o,c),regZap:{col:"ordens",obj:o},cliente:o.cliente,   /* v692 */titulo:"OS "+o.numero,oQue:"da OS "+o.numero,
     msg:textoZap("fichaos",varsBaseZap({nome:o.cliente||""},{numero:o.numero})),
     msg2:textoZap("fichaos",varsBaseZap({nome:o.cliente||""},{numero:o.numero}),2),
     zap:{tipo:"os_pdf",clienteId:o.clienteId||"",clienteNome:o.cliente||"",refId:o.id,refNumero:o.numero},
@@ -76385,16 +76389,204 @@ async function enviarZap(z){
   }
   return null;
 }
-/* telefone sem DDD, fixo ou inválido: nem tenta; oferece o outro celular do cadastro ou abrir o cadastro */
+/* ===== v692 (15/12, decisão do Wagner): a mensagem vai SEMPRE para o número do CADASTRO do cliente =====
+   telefoneDoEnvio: cliente com cadastro e telefone no cadastro → o do cadastro (o 1º preenchido entre
+   tel, tel2, tel3 e tel4); a cópia guardada na OS, no orçamento, no pedido ou no atendimento só vale
+   sem cadastro ou com o cadastro sem telefone. Na hora do envio o cadastro é RELIDO no banco
+   (telefoneDoEnvioAtual): vale o número trocado em outro aparelho. Nenhum dado gravado muda aqui. */
+var CAMPOS_TEL_CLI=["tel","tel2","tel3","tel4"];
+function telCadastroZap(c){
+  if(!c)return "";
+  for(var i=0;i<CAMPOS_TEL_CLI.length;i++){var t=c[CAMPOS_TEL_CLI[i]];if(digitosTelZap(t))return String(t).trim();}
+  return "";
+}
+function telefoneDoEnvio(reg,cli){
+  var id=(cli&&cli.id)||(reg&&reg.clienteId)||"";
+  var c=id?(cliPorId(id)||((cli&&cli.id)?cli:null)):null;
+  return telCadastroZap(c)||String((reg&&reg.tel)||"").trim();
+}
+/* o cadastro como está no banco agora (sem banco, sem internet ou demorando: o do aparelho) */
+async function releClienteZap(id){
+  var mem=cliPorId(id);
+  if(!id||!db||SEM_INTERNET||navigator.onLine===false||!modoBanco())return mem;
+  try{
+    var g=await Promise.race([col("clientes").doc(id).get(),new Promise(function(r){setTimeout(function(){r(null);},4000);})]);
+    if(g&&g.exists){var o=Object.assign({},g.data()||{});o.id=id;return o;}
+  }catch(e){console.warn("cadastro do cliente para o WhatsApp",e);}
+  return mem;
+}
+async function telefoneDoEnvioAtual(reg,cli){
+  var id=(cli&&cli.id)||(reg&&reg.clienteId)||"";
+  if(!id)return telefoneDoEnvio(reg,null);
+  var f=await releClienteZap(id),t=telCadastroZap(f),m=cliPorId(id);
+  /* o banco tem outro telefone: o aparelho passa a mostrar o mesmo (só os telefones; nada é gravado) */
+  if(t&&m&&f&&f!==m&&!(typeof editandoCli!=="undefined"&&editandoCli===m))
+    CAMPOS_TEL_CLI.forEach(function(k){if(f[k]!==undefined)m[k]=f[k];});
+  return t||telefoneDoEnvio(reg,cli);
+}
+/* janela de PDF (cfg) e janela de mensagem (ctx): o cadastro mudou desde que a janela abriu → vai o novo */
+async function atualizarTelCfgZap(cfg){
+  var id=cfg&&cfg.zap&&cfg.zap.clienteId;if(!id)return;
+  var reg=cfg.regZap&&cfg.regZap.obj;
+  var t=await telefoneDoEnvioAtual({tel:reg?reg.tel:cfg.telBase,clienteId:id},null);
+  if(t&&digitosTelZap(t)!==digitosTelZap(cfg.telBase)){cfg.tel=t;cfg.telBase=t;}
+}
+async function atualizarTelCtxZap(ctx){
+  var c=ctx&&ctx.cliente;if(!c||!c.id)return;
+  var t=await telefoneDoEnvioAtual({tel:ctx.tel},c);
+  if(t&&digitosTelZap(t)!==digitosTelZap(ctx.telBase)){ctx.telUsado=t;ctx.telBase=t;}
+}
+/* ---- "Atualizar o número" (v692): nos avisos de número sem WhatsApp, sem DDD, fixo ou inválido ----
+   A pessoa corrige o número; o sistema confere (formato do cadastro, celular com DDD, WhatsApp pelo
+   caminho de conferência que já existe, cadastro de outro cliente) e grava SÓ o telefone que foi
+   tentado, com o histórico. Quem não pode editar o cadastro envia só desta vez, sem gravar. O envio
+   segue para o número novo na mesma hora (quem chamou continua com ele). */
+function podeEditarTelCli(c){try{return !!c&&veTela(ehLead(c)?"leads":"clientes");}catch(e){return false;}}
+function fmtTelZap(t){
+  var n=celularBRZap(t);if(!n)return String(t||"").trim();
+  var d=n.slice(2);return "("+d.slice(0,2)+") "+d.slice(2,7)+"-"+d.slice(7);
+}
+function campoDoTelZap(c,tel){
+  var n=celularBRZap(tel)||digitosTelZap(tel);if(!c||!n)return "";
+  for(var i=0;i<CAMPOS_TEL_CLI.length;i++){var v=c[CAMPOS_TEL_CLI[i]];
+    if(v&&((celularBRZap(v)||digitosTelZap(v))===n))return CAMPOS_TEL_CLI[i];}
+  return "";
+}
+function outroClienteComTelZap(tel,c){
+  var n=celularBRZap(tel);if(!n)return null;
+  return clientes.filter(function(x){return x&&x.id!==(c&&c.id)&&(!x.loja||x.loja===lojaAtual)&&
+    CAMPOS_TEL_CLI.some(function(k){return celularBRZap(x[k])===n;});})[0]||null;
+}
+function dataHoraZap(){return dataBR(hojeISO())+" "+agoraHM();}
+/* o número novo tem WhatsApp? true · false · null (não deu para conferir: segue, com aviso). O servidor só
+   confere número que já está em algum cadastro da empresa — o número novo ainda não está, então hoje o
+   comum é null, e a conferência de verdade acontece no envio (sem WhatsApp → o aviso volta, com o botão). */
+async function conferirNovoNumeroZap(tel){
+  if(semZapConferido(tel))return {tem:false};
+  if(zapForaAgora()||SEM_INTERNET||navigator.onLine===false)return {tem:null};
+  var r=null;
+  try{r=await zapChamar("conferir_numero",{telefone:String(tel),novo:true});}catch(e){r=null;}
+  if(r&&r.ok){
+    if(r.semWhatsapp){if(r.numero){if(ZAP_NUM.loja!==lojaAtual)ZAP_NUM={loja:lojaAtual,mapa:{},em:0};
+      ZAP_NUM.mapa[r.numero]={em:r.conferidoEm||new Date().toISOString()};}return {tem:false};}
+    if(r.serve)return {tem:true};
+    return {tem:null};
+  }
+  if(r&&(r.fora||r.semInternet))marcarForaZap();
+  return {tem:null};
+}
+/* grava o telefone novo no cadastro: relê o cadastro no banco e leva SÓ o telefone, a linha de alteração e a
+   anotação do histórico (nunca regrava a ficha com uma cópia velha) */
+async function gravarTelClienteZap(c,campo,antigo,novo,texto,via){
+  var f=await releClienteZap(c.id)||c;
+  var copia=JSON.parse(JSON.stringify(f));copia.id=c.id;
+  var de=copia[campo]||"";
+  copia[campo]=novo;
+  copia.alteracoes=(copia.alteracoes||[]).concat([{quando:iso(new Date()),por:usuarioAtual,
+    campo:"Telefone"+(campo==="tel"?"":" "+campo.slice(3)),de:de||"(vazio)",para:novo,via:via||"WhatsApp"}]);
+  copia.notas=(copia.notas||[]).concat([{id:uid(),texto:texto,quando:iso(new Date())+" "+agoraHM(),por:usuarioAtual}]);
+  await gravaConf("clientes",copia);
+  var m=cliPorId(c.id)||c;
+  CAMPOS_TEL_CLI.forEach(function(k){if(copia[k]!==undefined)m[k]=copia[k];});
+  m.alteracoes=copia.alteracoes;m.notas=copia.notas;
+  if(c!==m)c[campo]=novo;
+  try{if(typeof editandoCli!=="undefined"&&editandoCli===m&&$("c_"+campo)){$("c_"+campo).value=novo;pintarEtiquetasCliZap();}}catch(e){}
+  try{anotarMudancaDados();}catch(e){}
+  return campo;
+}
+/* cliente sem cadastro: o número fica na própria OS, no pedido ou no orçamento, com o mesmo histórico */
+async function gravarTelRegistroZap(reg,novo,texto){
+  var o=reg.obj,antes=o.tel,nEv=(o.eventos||[]).length,nH=(o.historico||[]).length;
+  o.tel=novo;
+  if(reg.col==="pedidos")registrarEvento(o,texto);
+  else{o.historico=o.historico||[];o.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,texto:texto});}
+  try{await gravaConf(reg.col,o);}
+  catch(e){o.tel=antes;if(o.eventos)o.eventos.length=nEv;if(o.historico)o.historico.length=nH;throw e;}
+}
+async function atualizarNumeroZap(z){
+  z=z||{};
+  var c=z.cliente||(z.clienteId?cliPorId(z.clienteId):null);if(c&&!c.id)c=null;
+  var reg=(z.reg&&z.reg.obj&&z.reg.col)?z.reg:null;
+  var pode=c?podeEditarTelCli(c):!!reg;
+  var onde=c?"no cadastro de "+(c.nome||"cliente"):(reg?(reg.col==="pedidos"?"no pedido ":reg.col==="orcamentos"?"no orçamento ":"na OS ")+(reg.obj.numero||""):"");
+  var valor=String(z.tel||""),erro="";
+  for(var volta=0;volta<12;volta++){
+    var html=(z.tel?'<div class="note warn">Número que não serviu: <b>'+esc(z.tel)+"</b></div>":"")+
+      '<div class="fld" style="margin-top:10px"><label for="zav_num">Número correto, com DDD</label>'+
+      '<input id="zav_num" inputmode="tel" autocomplete="off" placeholder="(37) 90000-0000" value="'+esc(valor)+'"></div>'+
+      (erro?'<div class="note crit" style="margin-top:8px">'+esc(erro)+"</div>":"")+
+      (pode?'<p class="help">O número é conferido e gravado '+esc(onde)+" (só este telefone muda, com o registro no histórico) e o envio segue para ele na hora.</p>"
+           :'<div class="note" style="margin-top:8px">'+(c?"<b>Peça para quem pode editar o cadastro</b> trocar o número. ":"")+
+             "Você pode enviar só desta vez para o número digitado — ele não fica gravado.</div>");
+    setTimeout(function(){try{var i=$("zav_num");if(i){i.focus();i.select();}}catch(e){}},60);
+    var v=await avisoZap("Atualizar o número",html,
+      pode?[{t:"Conferir e gravar",cls:"btn zap",v:"gravar"}]:[{t:"Enviar só desta vez",cls:"btn zap",v:"so"}]);
+    if(!v)return null;
+    valor=String(($("zav_num")||{}).value||"").trim();
+    var def=defeitoTelZap(valor);
+    if(def){erro={vazio:"Digite o número.",semDDD:"Falta o DDD — digite o número com o DDD.",fixo:"Este número é fixo — não tem WhatsApp.",
+      invalido:"Número inválido para o WhatsApp — confira os dígitos."}[def]||"Número inválido.";continue;}
+    var novo=fmtTelZap(valor);
+    if(z.tel&&celularBRZap(novo)===celularBRZap(z.tel)){erro="É o mesmo número que não serviu — digite o número correto.";continue;}
+    if(v==="gravar"&&c){
+      var outro=outroClienteComTelZap(novo,c);
+      if(outro){
+        var sim=await avisoZap("Este número é de outro cliente",'<div class="note warn">O número <b>'+esc(novo)+"</b> já está no cadastro de <b>"+
+          esc(outro.nome||"outro cliente")+"</b>"+(outro.codigo?" (código "+esc(outro.codigo)+")":"")+".</div>"+
+          '<p class="help">Confira com o cliente antes de gravar.</p>',
+          [{t:"Gravar mesmo assim",cls:"btn zap",v:"sim"},{t:"Corrigir o número",cls:"btn",v:"corrigir"}]);
+        if(sim!=="sim"){erro="";continue;}
+      }
+    }
+    var conf=await conferirNovoNumeroZap(novo);
+    if(conf.tem===false){erro="Este número também não tem WhatsApp — confira e corrija.";continue;}
+    var semConf=conf.tem===null?" Não deu para conferir agora se ele tem WhatsApp: o envio confere.":"";
+    if(v==="so"){toast("Enviando só desta vez para "+novo+" (não foi gravado)."+semConf);return novo;}
+    var texto="Telefone atualizado no envio do WhatsApp: "+(z.tel||"(vazio)")+" → "+novo+" · por "+usuarioAtual+" · "+dataHoraZap();
+    try{
+      if(c){
+        var campo=campoDoTelZap(c,z.tel)||campoDoTelZap(c,telCadastroZap(c))||"tel";
+        await gravarTelClienteZap(c,campo,z.tel,novo,texto,"envio do WhatsApp");
+      }else await gravarTelRegistroZap(reg,novo,texto);
+    }catch(eG){erro="O número não foi gravado ("+motivoBanco(eG)+") — tente de novo.";continue;}
+    toast("Número atualizado "+onde+": "+novo+"."+semConf);
+    return novo;
+  }
+  return null;
+}
+/* trocou o telefone dentro da OS ou do orçamento (registro que já existia): o cadastro do cliente troca junto,
+   com o histórico — e todo envio depois vai para o número novo. Sem permissão de editar o cadastro, só avisa. */
+async function telDoRegistroParaCadastroZap(reg,antes,onde){
+  if(!reg||!reg.clienteId)return false;
+  var novo=String(reg.tel||"").trim();
+  if(!digitosTelZap(novo)||antes==null||digitosTelZap(novo)===digitosTelZap(antes))return false;
+  var c=cliPorId(reg.clienteId);if(!c)return false;
+  var atual=telCadastroZap(c);
+  if(digitosTelZap(novo)===digitosTelZap(atual))return false;
+  if(!podeEditarTelCli(c)){
+    toast("O telefone ficou gravado "+onde+", mas o cadastro de "+(c.nome||"cliente")+" continua com "+(atual||"o número de antes")+
+      ": peça para quem pode editar o cadastro.");
+    return false;
+  }
+  var campo=campoDoTelZap(c,atual)||"tel";
+  var texto="Telefone atualizado "+onde+": "+(atual||"(vazio)")+" → "+novo+" · por "+usuarioAtual+" · "+dataHoraZap();
+  try{await gravarTelClienteZap(c,campo,atual,novo,texto,onde);toast("Telefone trocado também no cadastro de "+(c.nome||"cliente")+".");return true;}
+  catch(e){toast("O telefone do cadastro não foi trocado ("+motivoBanco(e)+").");return false;}
+}
+window.__telZapMF={doEnvio:telefoneDoEnvio,atual:telefoneDoEnvioAtual,atualizar:atualizarNumeroZap,cadastro:telCadastroZap,
+  doRegistro:telDoRegistroParaCadastroZap,formatar:fmtTelZap};
+/* telefone sem DDD, fixo ou inválido: nem tenta; oferece o outro celular do cadastro, atualizar o número ou abrir o cadastro */
 async function avisoTelZap(def,z){
   var c=z.cliente||(z.clienteId?cliPorId(z.clienteId):null);
   var txt={vazio:"Este cadastro está sem telefone.",semDDD:"Telefone sem DDD — complete o cadastro.",
     fixo:"Este telefone é fixo — não tem WhatsApp.",invalido:"Este número é inválido para o WhatsApp."}[def]||"Telefone inválido.";
   var outros=outrosTelsZap(c,z.tel);
   var bts=outros.map(function(t){return {t:"Tentar o outro telefone · "+t,cls:"btn zap",v:"tel:"+t};});
+  bts.push({t:"Atualizar o número",cls:"btn",v:"atualizar"});   /* v692 */
   if(c&&c.id)bts.push({t:"Abrir o cadastro",cls:"btn",v:"cad"});
   var v=await avisoZap("O WhatsApp não foi enviado",'<div class="note warn"><b>'+esc(txt)+"</b>"+(z.tel?" "+esc(z.tel):"")+"</div>",bts);
   if(v&&v.indexOf("tel:")===0)return v.slice(4);
+  if(v==="atualizar")return await atualizarNumeroZap(z);
   if(v==="cad"){try{$("zapModal").hidden=true;}catch(e){}abrirCadastroZap(c);}
   return null;
 }
@@ -76407,10 +76599,12 @@ async function tratarSemZap(z,r){
   var c=z.cliente||(z.clienteId?cliPorId(z.clienteId):null);
   var outros=outrosTelsZap(c,z.tel);
   var bts=outros.map(function(t){return {t:"Tentar o outro telefone · "+t,cls:"btn zap",v:"tel:"+t};});
+  bts.push({t:"Atualizar o número",cls:"btn",v:"atualizar"});   /* v692 */
   var v=await avisoZap("Este número não tem WhatsApp",'<div class="note warn"><b>Este número não tem WhatsApp:</b> '+esc(z.tel)+"</div>"+
     '<p class="help">A mensagem não foi enviada e nada foi contado. O telefone ficou marcado no cadastro como '+
     "<b>sem WhatsApp (conferido em "+esc(dataBR(String(em).slice(0,10)))+")</b>."+(outros.length?"":" O cadastro não tem outro celular.")+"</p>",bts);
   try{if(typeof editandoCli!=="undefined"&&editandoCli&&c&&editandoCli.id===c.id)pintarEtiquetasCliZap();}catch(e){}
+  if(v==="atualizar")return await atualizarNumeroZap(z);
   return v&&v.indexOf("tel:")===0?v.slice(4):null;
 }
 /* ATENDIMENTOS ANTIGOS (desde 27/10, abertos pelo clique manual): o número conferido sem WhatsApp
@@ -76447,7 +76641,7 @@ function textoNaoContaZap(a){
 function enviarLinkPeloZapSistema(p,c){
   if(!p||!p.id)return false;
   c=c||{};
-  abrirWhatsApp({tel:p.tel||c.tel||"",cliente:c.id?c:null,nome:p.cliente||c.nome||"",
+  abrirWhatsApp({tel:telefoneDoEnvio(p,c.id?c:null),cliente:c.id?c:null,nome:p.cliente||c.nome||"",   /* v692 */
     mensagem:textoLinkAssinatura(p),mensagem2:textoLinkAssinatura(p,2),titulo:"Enviar o link de assinatura",origem:"link de assinatura",
     link:p,aoEnviar:async function(){
       try{registrarEvento(p,"Link de assinatura enviado pelo WhatsApp conectado ao sistema");p.zapLinkEnviadoEm=agoraCarimbo();await gravarPedido(p);}
@@ -76952,7 +77146,9 @@ function abrirWhatsApp(ctx){
   if(typeof ctx.cliente==="string")ctx.cliente=clientes.filter(function(c){return c.id===ctx.cliente;})[0]||null;
   if(!ctx.cliente&&ctx.tel)ctx.cliente=clientePorTelZap(ctx.tel);
   var c=ctx.cliente||{};
-  var tel=ctx.tel||c.tel||"";
+  /* v692: com cadastro, SEMPRE o telefone do cadastro; a cópia do registro só sem cadastro (ou cadastro sem telefone) */
+  var tel=c.id?telefoneDoEnvio({tel:ctx.tel},c):String(ctx.tel||"");
+  ctx.telBase=tel;
   if(!String(tel).replace(/\D/g,"")){toast("Sem telefone no cadastro"+(c.nome?" de "+c.nome:"")+" — preencha o telefone para enviar pelo WhatsApp.");return;}
   /* 30/11: o telefone escolhido não tem WhatsApp (conferido) e o cadastro tem outro celular: já abre no outro */
   if(c.id&&semZapConferido(tel)){var alt=outrosTelsZap(c,tel)[0];if(alt)tel=alt;}
@@ -77034,6 +77230,7 @@ async function enviarConversaZap(){
   if(ehCelularZap()){await enviarManualConversaZap();return null;}
   var c=ctx.cliente||{},msg=$("zp_msg").value.trim();
   if(!msg){toast("Escreva a mensagem antes de enviar.");return null;}
+  try{await atualizarTelCtxZap(ctx);}catch(eT){console.warn("telefone do cadastro",eT);}   /* v692 */
   ctx.__enviando=true;
   var bt=$("zp_sis");if(bt){bt.disabled=true;bt.textContent="Enviando pelo seu WhatsApp…";}
   /* o mesmo cliente, pela mesma pessoa, em até 10 minutos: o envio entra no MESMO atendimento */
@@ -77042,7 +77239,8 @@ async function enviarConversaZap(){
   var atendId=registra?(ja?ja.id:uid()):"";
   var ref=refZapDoCtx(ctx),r=null;
   var zo={tipo:tipoZapDoCtx(ctx),tel:ctx.telUsado,texto:msg,cliente:c.id?c:null,clienteId:c.id||"",
-    clienteNome:c.nome||ctx.nome||"",refId:ref.refId,refNumero:ref.refNumero,atendId:atendId};
+    clienteNome:c.nome||ctx.nome||"",refId:ref.refId,refNumero:ref.refNumero,atendId:atendId,
+    reg:ctx.link?{col:"pedidos",obj:ctx.link}:null};   /* v692 */
   try{r=await enviarZap(zo);}catch(e){console.warn("envio do WhatsApp",e);r=null;}
   ctx.__enviando=false;
   if(bt){bt.disabled=false;bt.textContent="Enviar pelo meu WhatsApp";}
@@ -77168,19 +77366,21 @@ async function conferirNumeroManualZap(tel){
   return numeroNoAparelhoZap(tel)?{serve:true,local:true}:{serve:false,foraDoCadastro:true,local:true,motivo:ZAP_MSG_CAD};
 }
 /* devolve o telefone que serve (pode ser o outro do cadastro, escolhido na recusa) ou null — a mesma recusa do automático */
-async function telefoneManualZap(tel,c){
+async function telefoneManualZap(tel,c,reg){
   for(var i=0;i<8;i++){
     var r=await conferirNumeroManualZap(tel);
     if(r.serve)return tel;
-    var z={tel:tel,cliente:c||null,clienteId:c&&c.id||""};
+    var z={tel:tel,cliente:c||null,clienteId:c&&c.id||"",reg:reg||null};
     if(r.def){var v=await avisoTelZap(r.def,z);if(v){tel=v;continue;}return null;}
     if(r.semWhatsapp){
       var outros=outrosTelsZap(c,tel);
       var bts=outros.map(function(t){return {t:"Tentar o outro telefone · "+t,cls:"btn zap",v:"tel:"+t};});
+      bts.push({t:"Atualizar o número",cls:"btn",v:"atualizar"});   /* v692 */
       var v2=await avisoZap("Este número não tem WhatsApp",'<div class="note warn"><b>Este número não tem WhatsApp:</b> '+esc(tel)+
         (r.conferidoEm?" (conferido em "+esc(dataBR(String(r.conferidoEm).slice(0,10)))+")":"")+"</div>"+
         '<p class="help">O WhatsApp não foi aberto e nada foi registrado.'+(outros.length?"":" O cadastro não tem outro celular.")+"</p>",bts);
       if(v2&&v2.indexOf("tel:")===0){tel=v2.slice(4);continue;}
+      if(v2==="atualizar"){var nv=await atualizarNumeroZap(z);if(nv){tel=nv;continue;}}
       return null;
     }
     var bc=c&&c.id?[{t:"Abrir o cadastro",cls:"btn",v:"cad"}]:[];
@@ -77375,10 +77575,11 @@ async function enviarManualConversaZap(){
   var ctx=zapCtx;if(!ctx||ctx.__enviando)return null;
   var c=ctx.cliente||{},msg=$("zp_msg").value.trim();
   if(!msg){toast("Escreva a mensagem antes de enviar.");return null;}
+  try{await atualizarTelCtxZap(ctx);}catch(eT){console.warn("telefone do cadastro",eT);}   /* v692 */
   ctx.__enviando=true;
   var bt=$("zp_manual");if(bt){bt.disabled=true;bt.textContent="Conferindo o número…";}
   var tel=null;
-  try{tel=await telefoneManualZap(ctx.telUsado,c.id?c:null);}catch(e){console.warn("conferência do número",e);tel=null;}
+  try{tel=await telefoneManualZap(ctx.telUsado,c.id?c:null,ctx.link?{col:"pedidos",obj:ctx.link}:null);}catch(e){console.warn("conferência do número",e);tel=null;}
   if(bt){bt.disabled=false;bt.textContent="Enviar pelo WhatsApp";}
   if(!tel){ctx.__enviando=false;return null;}
   ctx.telUsado=tel;
@@ -77416,8 +77617,9 @@ async function compartilharPdfZap(f,cfg){
 async function enviarPdfManualZap(cfg,f){
   var z=cfg.zap||{};
   var c=z.clienteId?cliPorId(z.clienteId):null;
-  var tel=await telefoneManualZap(cfg.tel||"",c);
+  var tel=await telefoneManualZap(cfg.tel||"",c,cfg.regZap||null);
   if(!tel)return;
+  cfg.tel=tel;
   var quem=primeiroNome(cfg.cliente)||"o cliente";
   var base={tipo:"pdf",ref:cfg.manualRef||null,titulo:cfg.titulo||"",nome:cfg.cliente||"",clienteId:c&&c.id||"",tel:tel,msg:cfg.msg||"",
     zapTipo:z.tipo||cfg.tipoZap||"pedido_pdf",refId:z.refId||"",refNumero:z.refNumero||""};
@@ -77688,6 +77890,8 @@ async function enviarPdfWhatsApp(cfg,botao){
   }
   var f=pdfPronto.file;
   if(botao){botao.disabled=false;botao.textContent=rotulo;}
+  /* v692: o número é o do cadastro AGORA (relido no banco) */
+  try{await atualizarTelCfgZap(cfg);}catch(eT){console.warn("telefone do cadastro",eT);}
   /* 30/11 (decisão dele): o PDF vai SÓ pelo WhatsApp do sistema. Saíram o compartilhar do celular,
      o aplicativo e o "baixar o PDF e arrastar para a conversa" do computador. Não conectado: abre
      a janela de conectar e, conectou, o PDF sai em seguida (enviarZap). */
@@ -77699,7 +77903,7 @@ async function enviarPdfWhatsApp(cfg,botao){
   var r=null;
   var zo={tipo:z.tipo||cfg.tipoZap||"pedido_pdf",tel:cfg.tel||"",texto:cfg.msg||"",pdfFile:f,
       cliente:z.clienteId?cliPorId(z.clienteId):null,clienteId:z.clienteId||cfg.clienteId||"",clienteNome:z.clienteNome||cfg.cliente||"",
-      refId:z.refId||"",refNumero:z.refNumero||""};
+      refId:z.refId||"",refNumero:z.refNumero||"",reg:cfg.regZap||null};
   try{r=await enviarZap(zo);}
   catch(e){console.warn("envio do PDF",e);r=null;}
   finally{if(botao){botao.disabled=false;botao.textContent=rotulo;}}
@@ -77743,7 +77947,8 @@ function cfgVendaWhatsApp(p){
   var osW=osDoPedido(p);
   if(osW)return cfgFichaOSWhatsApp(osW,p);
   var c=cliPorId(p.clienteId)||{};
-  return {chave:"ped:"+p.id,gerar:function(){return gerarPdfVenda(p);},tel:c.tel,cliente:p.cliente,manualRef:{k:"ped",id:p.id},
+  return {chave:"ped:"+p.id,gerar:function(){return gerarPdfVenda(p);},tel:telefoneDoEnvio(p,c),telBase:telefoneDoEnvio(p,c),   /* v692 */
+    regZap:{col:"pedidos",obj:p},cliente:p.cliente,manualRef:{k:"ped",id:p.id},
     titulo:"Pedido "+p.numero,oQue:"do pedido "+p.numero,
     msg:textoZap("pedido",varsBaseZap({nome:p.cliente||""},{numero:p.numero})),
     msg2:textoZap("pedido",varsBaseZap({nome:p.cliente||""},{numero:p.numero}),2),
@@ -77865,7 +78070,7 @@ function cfgOrcWhatsApp(o){
   var c=cliPorId(o.clienteId)||{};
   return {chave:"orc:"+o.id,manualRef:{k:"orc",id:o.id},
     gerar:function(){return gerarPdfProposta(o);},
-    tel:o.tel||c.tel,cliente:o.cliente,titulo:"Orçamento "+o.numero,oQue:"do orçamento "+o.numero,
+    tel:telefoneDoEnvio(o,c),telBase:telefoneDoEnvio(o,c),regZap:{col:"orcamentos",obj:o},cliente:o.cliente,titulo:"Orçamento "+o.numero,   /* v692 */oQue:"do orçamento "+o.numero,
     msg:textoProposta(o),
     zap:{tipo:"orcamento_pdf",clienteId:o.clienteId||"",clienteNome:o.cliente||"",refId:o.id,refNumero:o.numero},
     registrar:async function(como){await registrarEnvio(o,como&&/manual/.test(como)?"WhatsApp (PDF, manual, confirmado pela pessoa)":"WhatsApp (PDF)");}};
@@ -77907,7 +78112,7 @@ function cfgOrcOSWhatsApp(o){
     gerar:async function(){
       return await pdfDoElemento($("os_folha"),nomeArquivoPdf("Orcamento-OS",o.numero,o.cliente),{mode:["css"]});
     },
-    tel:o.tel||c.tel,cliente:o.cliente,titulo:"Orçamento da OS "+o.numero,oQue:"do orçamento da OS "+o.numero,
+    tel:telefoneDoEnvio(o,c),telBase:telefoneDoEnvio(o,c),regZap:{col:"ordens",obj:o},cliente:o.cliente,titulo:"Orçamento da OS "+o.numero,   /* v692 */oQue:"do orçamento da OS "+o.numero,
     msg:textoZap("orcos",varsBaseZap({nome:o.cliente||""},{produto:prodZap,numero:o.numero,valor:BRL(Math.max(0,tot))})),
     msg2:textoZap("orcos",varsBaseZap({nome:o.cliente||""},{produto:prodZap,numero:o.numero,valor:BRL(Math.max(0,tot))}),2),
     zap:{tipo:"os_pdf",clienteId:o.clienteId||"",clienteNome:o.cliente||"",refId:o.id,refNumero:o.numero},
@@ -77945,7 +78150,7 @@ function cfgOSWhatsApp(o){
       try{return await pdfDoElemento(el,nomeArquivoPdf("Comprovante-OS",o.numero,o.cliente),{mode:["css"]});}
       finally{if(el&&el.__tmp&&el.__tmp.parentNode)el.__tmp.parentNode.removeChild(el.__tmp);}
     },
-    tel:o.tel||c.tel,cliente:o.cliente,titulo:"Comprovante da OS "+o.numero,oQue:"do comprovante da OS "+o.numero,
+    tel:telefoneDoEnvio(o,c),telBase:telefoneDoEnvio(o,c),regZap:{col:"ordens",obj:o},cliente:o.cliente,titulo:"Comprovante da OS "+o.numero,   /* v692 */oQue:"do comprovante da OS "+o.numero,
     msg:textoZap("comprovos",varsBaseZap({nome:o.cliente||""},{numero:o.numero})),
     msg2:textoZap("comprovos",varsBaseZap({nome:o.cliente||""},{numero:o.numero}),2),
     zap:{tipo:"os_pdf",clienteId:o.clienteId||"",clienteNome:o.cliente||"",refId:o.id,refNumero:o.numero},
