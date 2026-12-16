@@ -38271,12 +38271,30 @@ async function pegarNoBancoReq(r,itens,series){
   /* v691: a trava da série é UMA SÓ e fica aqui, onde o estoque muda de mãos — assim vale para
      todo caminho de aceite, inclusive os que ainda não existem. Sem a série de cada unidade,
      nada sai do almoxarifado. */
-  try{await carregarSeries();}catch(eCs){}
+  /* v696 (16/12, pedido dele): ERRO NA CONTA DA SÉRIE BLOQUEIA O ACEITE. Antes o `catch` engolia
+     o erro e seguia como se nada faltasse — um defeito na conta virava aparelho saindo do
+     almoxarifado sem série, que é justamente o que esta trava existe para impedir. Agora, não
+     dando para conferir, nada é gravado e a pessoa é mandada tentar de novo. Vale também quando
+     as séries não desceram do banco: sem a lista delas a conta não vale nada. */
+  var MSG_SER_NAO_CONF="Não foi possível conferir a série. Tente de novo.";
+  var pedeSer=false;
+  try{pedeSer=(itens||[]).some(function(q){return q&&q.pid&&controlaSeriePid(q.pid);});}
+  catch(ePs){pedeSer=true;}
+  var serCarregou=true;
+  try{await carregarSeries();}catch(eCs){serCarregou=false;}
+  if(!serCarregou&&pedeSer)return {erro:"serie",msg:MSG_SER_NAO_CONF};
   var faltaS="";
-  try{faltaS=faltaSerieNoAceiteReq(r,itens,series);}catch(eFs){faltaS="";}
+  try{faltaS=faltaSerieNoAceiteReq(r,itens,series);}
+  catch(eFs){console.warn("conferir a série do aceite",eFs);
+    return {erro:"serie",msg:MSG_SER_NAO_CONF};}
   if(faltaS)return {erro:"serie",msg:faltaS};
   if(db&&modoBanco()&&db.requisicaoPegar){
-    return await db.requisicaoPegar(lojaAtual,r.id,itens,hojeISO(),series||{});
+    var resB=await db.requisicaoPegar(lojaAtual,r.id,itens,hojeISO(),series||{});
+    /* v696: o banco recusou por falta de série. Se a tela NÃO pediu a série, quem está nesta
+       máquina está com uma versão velha guardada — então a faixa da versão nova é conferida na
+       hora, em vez de esperar os 5 minutos. Estando na última versão, nada aparece. */
+    if(resB&&resB.erro==="falta_serie"){try{conferirVersaoSistema(true);}catch(eV){}}
+    return resB;
   }
   /* SEM BANCO (demonstração e ensaios): a MESMA conta e a MESMA escrituração que a função do
      banco faz — movimento, séries, pedido que perdeu a série, itens da requisição (inteiro,
@@ -38325,6 +38343,11 @@ async function pegarNoBancoReq(r,itens,series){
   return {ok:true,levou_algo:levouAlgo,itens:saida,quem:usuarioAtual,
     destino:localDaReq(r),pedidos_trocar_serie:marcados};
 }
+
+/* SÓ OS ROTEIROS DE TESTE: a gravação do "peguei no almoxarifado" chamada direto, para provar
+   que a trava da série vale no ponto em que o estoque muda de mãos. Não desvia nada — é a mesma
+   função que a tela usa. */
+window.__pegarReqMF=function(r,itens,series){return pegarNoBancoReq(r,itens,series);};
 
 /* A SÉRIE SAI DO PEDIDO EM QUE ESTAVA (sem banco; com banco é a própria função de lá).
    A mesma série nunca pode estar em dois lugares: o pedido perde a série, guarda qual era e
