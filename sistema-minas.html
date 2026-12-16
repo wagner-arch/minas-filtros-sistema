@@ -8606,9 +8606,9 @@ img{max-width:100%}
 <!-- v624: a série da caixa que a pessoa pegou no almoxarifado (decisão dele, 27/11) -->
 <div class="modal" id="serPegarModal" hidden>
   <div class="box">
-    <h3>Qual caixa você pegou?</h3>
+    <h3 id="sq_tit">Qual caixa você pegou?</h3>
     <div class="sub" id="sq_sub"></div>
-    <div class="note">Marque a série que está na etiqueta da caixa que você tirou da prateleira. É ela que vai para o seu estoque e é por ela que a garantia do cliente responde.</div>
+    <div class="note" id="sq_nota">Marque a série que está na etiqueta da caixa que você tirou da prateleira. É ela que vai para o seu estoque e é por ela que a garantia do cliente responde.</div>
     <div class="fld" style="margin-top:12px">
       <label for="sq_busca">Procurar pela série</label>
       <div style="display:flex;gap:8px">
@@ -11089,7 +11089,7 @@ img{max-width:100%}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <!-- banco de dados do teste real (v133, 17/09): Supabase + adaptador que imita o banco antigo -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0/dist/umd/supabase.js"></script>
-<script src="supabase/adapter.js?v=684"></script>
+<script src="supabase/adapter.js?v=697"></script>
 <script>
 (function(){
 "use strict";
@@ -32884,12 +32884,23 @@ async function confirmarEstoque__corpo(){
   /* v586: requisição para OUTRA pessoa (caminho B): o purificador só vai com a série informada */
   var itsNov=itensSerieDoEstModal(),confNov=null;
   if(itsNov.length){
-    confNov=serBoxConferir(itsNov,"",LOC_EMPRESA,true,"");
-    if(!confNov.ok){
+    var orgNov=origemSerieDoEstModal();
+    confNov=serBoxConferir(itsNov,"",orgNov,true,"");
+    /* v697: na devolução o recado é o dele — quem não tem série cadastrada para o aparelho é
+       mandado ao almoxarifado, e nada é gravado. */
+    var faltaNov="";
+    if(esModo==="dev"){
+      try{faltaNov=faltaSerieNaDevolucao(orgNov,itsNov,confNov.mapa,"");}
+      catch(eFd){faltaNov="Não foi possível conferir a série. Tente de novo.";}
+    }
+    if(!confNov.ok||faltaNov){
       try{serBoxPintar($("es_serCx").querySelector(".ser-box"));}catch(eP2){}
       $("es_alerta").innerHTML='<div class="note crit"><b>'+
-        (confNov.fora.length?"Série recusada — confira os destacados."
-          :"Informe o número de série de cada purificador que vai ser entregue.")+"</b></div>";
+        (faltaNov?esc(faltaNov)
+          :confNov.fora.length?"Série recusada — confira os destacados."
+          :(esModo==="dev"
+            ?"Escolha o número de série de cada purificador que você está devolvendo."
+            :"Informe o número de série de cada purificador que vai ser entregue."))+"</b></div>";
       return;
     }
   }
@@ -32912,8 +32923,14 @@ async function confirmarEstoque__corpo(){
         r.obs=(r.obs?r.obs+" · ":"")+"Para a instalação do pedido "+(pPI.numero||"");
       }
     }
+    /* v697: na DEVOLUÇÃO as séries escolhidas ficam gravadas no pedido, e o pedido continua
+       pendente — quem confere a etiqueta é o almoxarifado, no aceite. Nada é reservado e o
+       estoque não muda de mãos aqui. */
+    if(confNov&&esModo==="dev"){
+      r.seriesDev=confNov.mapa;r.seriesDevPor=usuarioAtual;r.seriesDevEm=agoraCarimbo();
+    }
     /* v586: as séries informadas na criação ficam reservadas, conferidas no banco */
-    if(confNov){
+    if(confNov&&esModo!=="dev"){
       var resNov=await reservarSeriesReq(r,confNov.mapa);
       if(resNov.erro){$("es_alerta").innerHTML='<div class="note crit"><b>'+esc(resNov.erro)+"</b> Nada foi enviado.</div>";return;}
       r.seriesPrev=confNov.mapa;r.seriesPrevPor=usuarioAtual;r.seriesPrevEm=agoraCarimbo();
@@ -32923,7 +32940,7 @@ async function confirmarEstoque__corpo(){
     requisicoes.push(r);
     try{await gravaConf("requisicoes",r);}
     catch(eRq){requisicoes.splice(requisicoes.indexOf(r),1);
-      if(confNov)try{await liberarSeriesReq(r,"requisição não gravada");}catch(eL){}
+      if(confNov&&esModo!=="dev")try{await liberarSeriesReq(r,"requisição não gravada");}catch(eL){}
       avisarRecusaBanco("es_alerta",eRq,"Nada foi enviado.");return;}
     try{renderEstAfazer();renderEstSaldo();}catch(eRr){}
     $("estModal").hidden=true;
@@ -34679,6 +34696,185 @@ function faltaSerieNoAceiteReq(r,itens,series){
   return recados.join(" ");
 }
 window.__faltaSerieAceiteMF=function(r,itens,series){return faltaSerieNoAceiteReq(r,itens,series);};
+
+/* ===== A SÉRIE DA DEVOLUÇÃO AO ALMOXARIFADO (v697, 16/12, regra dele) ======================
+   O que acontecia: a devolução já levava UMA série — mas o sistema é que escolhia. O
+   `devolverSeriesDoLocal` pegava as séries daquele produto no estoque de quem devolvia, punha as
+   livres na frente e levava as primeiras da fila. Ninguém dizia QUAL aparelho estava na mão: no
+   caso dele, quem devolveu entregou um aparelho e a série que foi para o almoxarifado era a de
+   OUTRO — a do aparelho entregue ficou no estoque de quem devolveu, e a requisição de quem ia
+   instalar não achava a série certa.
+   A REGRA (dele): devolução de produto que controla série (purificador novo, seminovo e usado)
+   exige escolher QUAL série está voltando, unidade por unidade. O sistema NUNCA escolhe sozinho.
+   · no PEDIDO, quem devolve escolhe na lista das séries que estão NO ESTOQUE DELE, e elas ficam
+     gravadas na devolução (`seriesDev`);
+   · no ACEITE, o almoxarifado vê as pedidas, confere a etiqueta e marca — podendo trocar por
+     outra que esteja no estoque de quem devolve, e a troca fica no histórico;
+   · as séries confirmadas vão JUNTO com a quantidade, na mesma gravação;
+   · a série repetida dos aparelhos antigos ("123456", v668) continua valendo em seminovo e usado:
+     a conta é por DOCUMENTO, então duas unidades com o mesmo número passam se houver dois
+     documentos no estoque de quem devolve;
+   · refil, peça e serviço não pedem nada;
+   · erro na conta da série BLOQUEIA (nunca deixa passar), como na v696.
+   Devolução antiga, já concluída, não muda e não é corrigida. */
+var MSG_SEM_SERIE_DEV="Você não tem série cadastrada para este aparelho — fale com o almoxarifado.";
+/* as séries daquele produto que estão no estoque de quem devolve, uma linha por DOCUMENTO */
+function seriesParaDevolverReq(pid,loc,reqId){
+  return seriesDoLocal(pid,loc).filter(function(d){
+    if(ivsAparelhoDaSerie(d.serieNorm))return false;
+    return !serieReservadaReq(d,reqId||"");
+  }).map(function(d){
+    var oc=null;try{oc=serieOcupada(d.serieNorm,"");}catch(eO){oc=null;}
+    return {d:d,id:d.id,serie:d.serie||d.serieNorm,noPedido:oc?(oc.pedido.numero||""):""};
+  }).sort(function(a,b){
+    return (a.noPedido?1:0)-(b.noPedido?1:0)||ordAZ(a.serie,b.serie);
+  });
+}
+window.__seriesParaDevolverMF=function(pid,loc,reqId){return seriesParaDevolverReq(pid,loc,reqId);};
+/* os itens da devolução que pedem série */
+function itensComSerieDev(r){
+  var out=[];
+  ((r&&r.itens)||[]).forEach(function(it){
+    if(!it||!it.pid||!controlaSeriePid(it.pid))return;
+    var q=+(it.atendida!=null?it.atendida:it.qtd)||0;
+    if(q<=0)return;
+    out.push({pid:it.pid,nome:codNomeItem(it),qtd:q,precisa:q});
+  });
+  return out;
+}
+/* "" = pode gravar; qualquer outro texto é a recusa, já pronta para a tela.
+   A conta é por DOCUMENTO: o mesmo número só vale tantas vezes quantos documentos existem no
+   estoque de quem devolve — é isso que deixa a "123456" fechar mais de uma unidade. */
+function faltaSerieNaDevolucao(loc,itens,series,reqId){
+  var recados=[];
+  (itens||[]).forEach(function(q){
+    var pid=q&&q.pid,n=Math.max(0,+((q&&q.qtd))||0);
+    if(!pid||!n)return;
+    if(!controlaSeriePid(pid))return;
+    var nome="";
+    try{nome=codNomeItem({pid:pid,cod:(prodPorId(pid)||{}).cod,nome:(prodPorId(pid)||{}).nome});}
+    catch(eN){nome=pid;}
+    var dadas=[];
+    (((series||{})[pid])||[]).forEach(function(s){var v=normSerie(s);if(v)dadas.push(v);});
+    var podem={},temQuantas=0;
+    try{
+      seriesParaDevolverReq(pid,loc,reqId||"").forEach(function(d){
+        var v=normSerie(d.serie||(d.d&&d.d.serieNorm)||"");
+        if(!v)return;podem[v]=(podem[v]||0)+1;temQuantas++;});
+    }catch(eL){podem={};temQuantas=0;}
+    if(dadas.length<n){
+      recados.push(temQuantas<n
+        ? (nome+": "+MSG_SEM_SERIE_DEV)
+        : (nome+": escolha o número de série de cada unidade devolvida ("+dadas.length+" de "+n+")."));
+      return;
+    }
+    var usadas={},fora=[];
+    dadas.slice(0,n).forEach(function(v){
+      usadas[v]=(usadas[v]||0)+1;
+      if(usadas[v]>(podem[v]||0)&&fora.indexOf(v)<0)fora.push(v);
+    });
+    if(fora.length)
+      recados.push(nome+": a série "+fora.join(", ")+" não está no estoque de "+nomeLocal(loc)+
+        " — confira a etiqueta.");
+  });
+  return recados.join(" ");
+}
+window.__faltaSerieDevMF=function(loc,itens,series,reqId){return faltaSerieNaDevolucao(loc,itens,series,reqId);};
+/* leva para o almoxarifado AS SÉRIES ESCOLHIDAS, uma de cada documento — nunca as da fila */
+async function moverSeriesEscolhidasDev(pid,qtd,loc,lista,r){
+  if(!controlaSeriePid(pid))return 0;
+  await carregarSeries();
+  /* a lista dos documentos é tirada UMA vez: ela encolhe a cada série que muda de local, e
+     procurar de novo deixaria a segunda unidade da série repetida ("123456") de fora */
+  var pool=seriesDoLocal(pid,loc).slice();
+  var usados={},n=0,quem=(r&&r.colaborador)||nomeLocal(loc);
+  for(var i=0;i<(lista||[]).length&&n<qtd;i++){
+    var v=normSerie(lista[i]);
+    if(!v)continue;
+    var d=pool.filter(function(x){return x.serieNorm===v&&!usados[x.id];})[0];
+    if(!d)continue;
+    usados[d.id]=1;
+    if(d.reservada)delete d.reservada;
+    d.serie=String(lista[i]).trim();d.situacao="estoque";d.local=LOC_EMPRESA;
+    d.em=new Date().toISOString();d.por=usuarioAtual;
+    d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+      texto:"Devolvido ao almoxarifado por "+quem+" — recebido por "+usuarioAtual}]);
+    await gravaConf("series",d);
+    n++;
+  }
+  return n;
+}
+/* o que o almoxarifado marcou é diferente do que quem devolveu pediu? (vai para o histórico) */
+function trocasNoAceiteDev(r,series){
+  var fala=[];
+  ((r&&r.itens)||[]).forEach(function(it){
+    if(!it||!it.pid||!controlaSeriePid(it.pid))return;
+    var ped=((r.seriesDev||{})[it.pid]||[]).map(normSerie).filter(Boolean);
+    var rec=(((series||{})[it.pid])||[]).map(normSerie).filter(Boolean);
+    if(!ped.length)return;
+    var sobra=ped.slice();
+    var novas=rec.filter(function(v){var i=sobra.indexOf(v);if(i>=0){sobra.splice(i,1);return false;}return true;});
+    if(novas.length||sobra.length)
+      fala.push(codNomeItem(it)+": pedida "+(ped.join(", ")||"nenhuma")+", recebida "+(rec.join(", ")||"nenhuma"));
+  });
+  return fala.join(" · ");
+}
+/* ===== O PONTO ÚNICO EM QUE A DEVOLUÇÃO MUDA O ESTOQUE DE MÃOS (v697) =====================
+   A trava mora AQUI, onde a quantidade e a série passam para o almoxarifado — assim vale para
+   todo caminho de aceite, inclusive os que ainda não existem. Erro na conta da série bloqueia
+   (v696): nada é gravado e a pessoa é mandada tentar de novo. Havendo a função no banco, a
+   gravação inteira é uma transação só de lá; enquanto ela não estiver aplicada, segue o caminho
+   da tela — com a MESMA conta e a MESMA escrituração. */
+async function receberDevolucaoNoBanco(r,series){
+  var MSG_DEV_NAO_CONF="Não foi possível conferir a série. Tente de novo.";
+  var loc=localDaReq(r),itens=[];
+  /* v696/v697: erro na conta BLOQUEIA — nada é gravado e a pessoa tenta de novo */
+  try{
+    itens=((r&&r.itens)||[]).map(function(i){
+      return {pid:i.pid,nome:i.nome||"",qtd:+(i.atendida!=null?i.atendida:i.qtd)||0};})
+      .filter(function(i){return i.pid&&i.qtd>0;});
+  }catch(eIt){console.warn("os itens da devolução",eIt);
+    return {erro:"serie",msg:MSG_DEV_NAO_CONF};}
+  var pedeSer=false;
+  try{pedeSer=itens.some(function(q){return q&&q.pid&&controlaSeriePid(q.pid);});}
+  catch(ePd){pedeSer=true;}
+  var carrSer=true;
+  try{await carregarSeries();}catch(eCs){carrSer=false;}
+  if(!carrSer&&pedeSer)return {erro:"serie",msg:MSG_DEV_NAO_CONF};
+  var faltaD="";
+  try{faltaD=faltaSerieNaDevolucao(loc,itens,series,r.id);}
+  catch(eFd){console.warn("conferir a série da devolução",eFd);
+    return {erro:"serie",msg:MSG_DEV_NAO_CONF};}
+  if(faltaD)return {erro:"serie",msg:faltaD};
+  var troca="";
+  try{troca=trocasNoAceiteDev(r,series);}catch(eTr){troca="";}
+  if(db&&modoBanco()&&db.devolucaoReceber){
+    var resB=null;
+    try{resB=await db.devolucaoReceber(lojaAtual,r.id,hojeISO(),series||{});}
+    catch(eB){return {erro:"banco",msg:(eB&&eB.message)||String(eB)};}
+    /* v697: o banco recusou por falta de série e a tela não pediu — versão velha guardada neste
+       aparelho. A faixa da versão nova é conferida na hora, como na v696. */
+    if(resB&&resB.erro==="falta_serie"){try{conferirVersaoSistema(true);}catch(eV){}}
+    if(!(resB&&resB.semFuncao)){
+      if(resB&&resB.ok)try{await lerReqFresca(r.id);}catch(eLr){}
+      return resB||{};
+    }
+    /* a função ainda não está no banco: segue pelo caminho da tela */
+  }
+  for(var i=0;i<itens.length;i++){
+    await lancarMov(itens[i].pid,itens[i].qtd,loc,LOC_EMPRESA,"Devolução",r.obs,hojeISO(),"");
+    try{await moverSeriesEscolhidasDev(itens[i].pid,itens[i].qtd,loc,
+      ((series||{})[itens[i].pid])||[],r);}
+    catch(eS){console.warn("série da devolução",eS);}
+  }
+  r.status="concluida";r.recebidaPor=usuarioAtual;r.recebidaEm=hojeISO();
+  r.seriesRec=series||{};r.seriesRecPor=usuarioAtual;r.seriesRecEm=agoraCarimbo();
+  r.historico=(r.historico||[]).concat([{quando:agoraCarimbo(),por:usuarioAtual,
+    texto:"Devolução recebida no almoxarifado"+(troca?" — série trocada na conferência: "+troca:"")}]);
+  await grava("requisicoes",r);
+  return {ok:true};
+}
+window.__receberDevMF=function(r,series){return receberDevolucaoNoBanco(r,series);};
 window.__serieMF={controla:controlaSerie,doLocal:seriesDoLocal,livres:seriesLivresDoLocal,
   faltam:faltamSeriesNoLocal,onde:ondeEstaSerie,por:porSerieNoLocal,devolver:devolverSeriesDoLocal,
   reservas:reservasDeSerie,esquecer:esquecerReservaSerie,caixa:SERBOX,conferir:serBoxConferir,
@@ -36903,7 +37099,7 @@ async function recusarDevolucao__corpo(id){
 }
 /* toque duplo nunca grava duas vezes (30/10) */
 function atenderReq(){return gravacaoSegura("atenderReq",{},atenderReq__corpo,this,arguments);}
-async function atenderReq__corpo(id){
+async function atenderReq__corpo(id,opcDev){
   var r=requisicoes.filter(function(x){return x.id===id;})[0];
   if(!r)return;
   /* 04/11 (regra dele): não existe mais o Separar — o almoxarifado entrega na mão e o dono aceita */
@@ -36945,15 +37141,34 @@ async function atenderReq__corpo(id){
       try{renderEstEmpresa();renderEstColab();}catch(eR){}
       return;
     }
-    for(var i=0;i<r.itens.length;i++){
-      await lancarMov(r.itens[i].pid,r.itens[i].atendida||r.itens[i].qtd,
-        localDaReq(r),LOC_EMPRESA,"Devolução",r.obs,hojeISO(),"");
-      /* v548: a série volta junto com o aparelho */
-      try{await devolverSeriesDoLocal(r.itens[i].pid,r.itens[i].atendida||r.itens[i].qtd,
-        localDaReq(r),LOC_EMPRESA,"Devolvido ao almoxarifado por "+usuarioAtual);}catch(eS){console.warn("série da devolução",eS);}
+    /* ===== v697 (regra dele): QUAL APARELHO ESTÁ VOLTANDO ================================
+       O almoxarifado confere a etiqueta de cada unidade antes de qualquer gravação. As séries
+       que quem devolveu escolheu já vêm marcadas; vindo outra etiqueta, ele marca a que está na
+       mão (desde que esteja no estoque de quem devolve) e a troca fica no histórico. Sem todas,
+       não aceita. */
+    var itsDev=itensComSerieDev(r);
+    if(itsDev.length&&!(opcDev&&opcDev.series)){
+      var carrDev=true;
+      try{await carregarSeries();}catch(eCd){carrDev=false;}
+      if(!carrDev){toast("Não foi possível conferir a série. Tente de novo.");return;}
+      abrirSerieDevolucao(r,itsDev,function(res){
+        if(!res||!res.series)return;
+        try{
+          Promise.resolve(atenderReq(id,{series:res.series})).catch(function(eA){
+            toast("Deu um erro depois de marcar a série: "+((eA&&eA.message)||eA)+". Nada foi lançado.");
+          });
+        }catch(eA2){
+          toast("Deu um erro depois de marcar a série: "+((eA2&&eA2.message)||eA2)+". Nada foi lançado.");
+        }
+      });
+      return;
     }
-    r.status="concluida";r.recebidaPor=usuarioAtual;r.recebidaEm=hojeISO();
-    await grava("requisicoes",r);
+    var resDev=await receberDevolucaoNoBanco(r,(opcDev&&opcDev.series)||{});
+    if(resDev&&resDev.erro){
+      toast(resDev.msg||"A devolução não foi recebida. Nada foi lançado.");
+      try{renderEstEmpresa();renderEstColab();renderEstAfazer();}catch(eR2){}
+      return;
+    }
     avisoVerde("Devolução recebida — "+(r.itens||[]).map(function(i){return (i.atendida||i.qtd)+"× "+codNomeItem(i);}).join(", ")+
       " de volta no almoxarifado, fora do estoque de "+(r.colaborador||"quem devolveu")+".");
     try{renderSino();}catch(eS){}
@@ -37947,19 +38162,36 @@ function reqParaOutro(){
   try{return meusLocaisEst().indexOf(loc)<0;}catch(e){return false;}
 }
 function itensSerieDoEstModal(){
+  /* v697 (regra dele): a DEVOLUÇÃO também escolhe a série, unidade por unidade — quem devolve
+     diz qual aparelho está entregando, na lista do estoque DELE. */
+  if(esModo==="dev")
+    return (esItens||[]).filter(function(i){return controlaSeriePid(i.pid);})
+      .map(function(i){return {pid:i.pid,nome:i.nome,qtd:+i.qtd||0};});
   if(!reqParaOutro())return [];
   return (esItens||[]).filter(function(i){return controlaSeriePid(i.pid);})
     .map(function(i){return {pid:i.pid,nome:i.nome,qtd:+i.qtd||0};});
+}
+/* de qual estoque sai o aparelho desta janela: na devolução, o de quem devolve */
+function origemSerieDoEstModal(){
+  if(esModo==="dev")return esLocal||locColab(esColab||usuarioAtual);
+  return LOC_EMPRESA;
 }
 function renderEsSeries(){
   var w=$("es_serBox");if(!w)return;
   var its=itensSerieDoEstModal();
   if(!its.length){w.innerHTML="";return;}
-  w.innerHTML='<div class="note"><b>Número de série de cada purificador que você vai entregar</b>'+
-    '<div class="t-sub">Você está requisitando para outra pessoa: informe agora qual aparelho vai. '+
-    "A série fica reservada para esta requisição e quem recebe só confere.</div></div>"+
+  var dev=(esModo==="dev"),org=origemSerieDoEstModal();
+  w.innerHTML='<div class="note"><b>'+(dev
+      ?"Número de série de cada purificador que você está devolvendo"
+      :"Número de série de cada purificador que você vai entregar")+"</b>"+
+    '<div class="t-sub">'+(dev
+      ?("Escolha na lista qual aparelho está voltando para o almoxarifado. O almoxarifado confere "+
+        "a etiqueta ao receber.")
+      :("Você está requisitando para outra pessoa: informe agora qual aparelho vai. "+
+        "A série fica reservada para esta requisição e quem recebe só confere."))+
+    "</div></div>"+
     '<div id="es_serCx"></div>';
-  serBoxMontar($("es_serCx"),its,"",LOC_EMPRESA,{exigir:true,reqId:""});
+  serBoxMontar($("es_serCx"),its,"",org,{exigir:true,reqId:""});
 }
 
 function quemJaFezAf(r){
@@ -38092,6 +38324,11 @@ var SP={req:null,itens:[],escolhidas:{},precisa:{},ao:null};
 function abrirSeriePegar(r,itens,ao){
   SP={req:r,itens:itens||[],escolhidas:{},precisa:{},ao:ao||null};
   (SP.itens||[]).forEach(function(x){SP.precisa[x.pid]=+x.precisa||0;SP.escolhidas[x.pid]=[];});
+  /* v697: a janela é a mesma da devolução — volta sempre com os textos da requisição */
+  if($("sq_tit"))$("sq_tit").textContent="Qual caixa você pegou?";
+  if($("sq_nota"))$("sq_nota").textContent="Marque a série que está na etiqueta da caixa que você tirou da prateleira. É ela que vai para o seu estoque e é por ela que a garantia do cliente responde.";
+  if($("sq_ok"))$("sq_ok").textContent="Peguei estas";
+  if($("sq_fora"))$("sq_fora").hidden=false;
   $("sq_sub").textContent=(r&&r.obs)||"Requisição";
   $("sq_busca").value="";
   $("sq_alerta").innerHTML="";
@@ -38104,7 +38341,102 @@ function abrirSeriePegar(r,itens,ao){
   setTimeout(function(){var e=$("sq_busca");if(e)e.focus();},80);
   return true;
 }
+/* ===== A MESMA JANELA, PARA O ACEITE DA DEVOLUÇÃO (v697, regra dele) ======================
+   O almoxarifado confere a etiqueta de cada aparelho que está voltando. As séries que quem
+   devolveu escolheu já vêm marcadas; vindo outra etiqueta, ele marca a que está na mão, desde
+   que esteja no estoque de quem devolve. Aqui cada linha é um DOCUMENTO de série — é assim que
+   duas unidades com a série repetida ("123456", v668) podem ser marcadas as duas. */
+function abrirSerieDevolucao(r,itens,ao){
+  SP={req:r,itens:itens||[],escolhidas:{},ids:{},precisa:{},ao:ao||null,dev:true,
+      loc:localDaReq(r)};
+  (SP.itens||[]).forEach(function(x){
+    SP.precisa[x.pid]=+x.precisa||0;SP.escolhidas[x.pid]=[];SP.ids[x.pid]=[];});
+  /* as séries pedidas por quem devolveu já vêm marcadas */
+  (SP.itens||[]).forEach(function(x){
+    var pedidas=((r&&r.seriesDev&&r.seriesDev[x.pid])||[]);
+    var ls=seriesParaDevolverReq(x.pid,SP.loc,(r&&r.id)||""),usados={};
+    pedidas.forEach(function(s){
+      var v=normSerie(s);if(!v)return;
+      var cand=ls.filter(function(o){return normSerie(o.serie)===v;});
+      var k=usados[v]||0,o=cand[k];
+      if(!o)return;
+      usados[v]=k+1;
+      if(SP.ids[x.pid].length>=(+x.precisa||0))return;
+      SP.ids[x.pid].push(o.id);SP.escolhidas[x.pid].push(o.serie);
+    });
+  });
+  if($("sq_tit"))$("sq_tit").textContent="Qual aparelho está voltando?";
+  if($("sq_nota"))$("sq_nota").textContent="Confira a etiqueta de cada aparelho que está sendo entregue e marque a série. Vindo outra etiqueta, marque a que está na mão: a troca fica no histórico. Sem todas, a devolução não é recebida.";
+  if($("sq_ok"))$("sq_ok").textContent="Recebi estas";
+  if($("sq_fora"))$("sq_fora").hidden=true;
+  $("sq_sub").textContent="Devolução de "+((r&&r.colaborador)||nomeLocal(SP.loc))+
+    ((r&&r.motivoDev)?" · "+r.motivoDev:"");
+  $("sq_busca").value="";
+  $("sq_alerta").innerHTML="";
+  pintarSeriePegar();
+  SP.repEstava=false;
+  $("serPegarModal").hidden=false;
+  setTimeout(function(){var e=$("sq_busca");if(e)e.focus();},80);
+  return true;
+}
+window.__serieDevMF={abrir:abrirSerieDevolucao,estado:function(){return SP;}};
+/* a lista de séries desta janela: o almoxarifado, na requisição; o estoque de quem devolve, na
+   devolução */
+function listaSeriePegar(pid){
+  if(SP.dev)return seriesParaDevolverReq(pid,SP.loc,(SP.req&&SP.req.id)||"");
+  return seriesParaPegarReq(pid,SP.req&&SP.req.id,(SP.req&&SP.req.pedidoId)||"");
+}
+function pintarSerieDevolucao(){
+  var alvo=$("sq_lista");if(!alvo)return;
+  var q=normSerie(($("sq_busca")||{}).value||"");
+  var pedidasDe=function(pid){
+    return ((SP.req&&SP.req.seriesDev&&SP.req.seriesDev[pid])||[]).map(normSerie).filter(Boolean);};
+  alvo.innerHTML=(SP.itens||[]).map(function(x){
+    var ls=listaSeriePegar(x.pid);
+    var vis=ls.filter(function(o){return !q||normSerie(o.serie).indexOf(q)>=0;});
+    var jaN=(SP.ids[x.pid]||[]).length,ped=pedidasDe(x.pid);
+    return '<div class="sect" style="margin-top:8px"><p class="sect-t">'+esc(x.nome||"")+
+      " · marque "+(+x.precisa||0)+(+x.precisa===1?" série":" séries")+
+      ' <span class="t-sub">('+jaN+" marcada"+(jaN===1?"":"s")+")</span></p>"+
+      (vis.length?vis.map(function(o){
+        var m=(SP.ids[x.pid]||[]).indexOf(o.id)>=0;
+        var foiPedida=ped.indexOf(normSerie(o.serie))>=0;
+        return '<label class="sq-l" style="display:flex;gap:10px;align-items:flex-start;padding:7px 0;border-bottom:1px solid var(--linha);cursor:pointer">'+
+          '<input type="checkbox" class="sq-c" data-sqpid="'+esc(x.pid)+'" data-sqdid="'+esc(o.id)+'"'+
+          (m?" checked":"")+' style="width:22px;height:22px;flex:none">'+
+          "<span><b>"+esc(o.serie)+"</b>"+
+          (foiPedida?'<div class="t-sub">Escolhida por quem devolveu</div>':"")+
+          (o.noPedido?'<div class="t-sub" style="color:var(--crit)">Esta série está no pedido '+esc(o.noPedido)+
+            " — confira se o aparelho é mesmo este.</div>":"")+
+          "</span></label>";
+      }).join("")
+      :'<div class="note warn">'+(q?"Nenhuma série com esses números."
+          :esc(MSG_SEM_SERIE_DEV))+"</div>")+
+      "</div>";
+  }).join("");
+  Array.prototype.forEach.call(alvo.querySelectorAll(".sq-c"),function(c){
+    c.onchange=function(){
+      var pid=c.getAttribute("data-sqpid"),did=c.getAttribute("data-sqdid");
+      var L=SP.ids[pid]||(SP.ids[pid]=[]),i=L.indexOf(did);
+      if(c.checked){
+        if(i<0){
+          if(L.length>=(+SP.precisa[pid]||0)){
+            c.checked=false;
+            toast("Você já marcou "+SP.precisa[pid]+" — desmarque uma para trocar.");return;
+          }
+          L.push(did);
+        }
+      }else if(i>=0)L.splice(i,1);
+      /* as séries vão na ordem em que foram marcadas */
+      var ls=listaSeriePegar(pid);
+      SP.escolhidas[pid]=L.map(function(idd){
+        var o=ls.filter(function(y){return y.id===idd;})[0];return o?o.serie:"";}).filter(Boolean);
+      pintarSeriePegar();
+    };
+  });
+}
 function pintarSeriePegar(){
+  if(SP.dev)return pintarSerieDevolucao();
   var alvo=$("sq_lista");if(!alvo)return;
   var q=normSerie(($("sq_busca")||{}).value||"");
   alvo.innerHTML=(SP.itens||[]).map(function(x){
@@ -38164,7 +38496,20 @@ function marcarSerieLida(v){
   var achou=false;
   (SP.itens||[]).forEach(function(x){
     if(achou)return;
-    var ls=seriesParaPegarReq(x.pid,SP.req&&SP.req.id,(SP.req&&SP.req.pedidoId)||"");
+    var ls=listaSeriePegar(x.pid);
+    /* v697: na devolução a conta é por documento — a etiqueta lida duas vezes marca o segundo
+       documento da mesma série (a "123456" dos aparelhos antigos) */
+    if(SP.dev){
+      var LD=SP.ids[x.pid]||(SP.ids[x.pid]=[]);
+      var o2=ls.filter(function(y){return normSerie(y.serie)===n&&LD.indexOf(y.id)<0;})[0];
+      if(!o2)return;
+      if(LD.length<(+SP.precisa[x.pid]||0)){
+        LD.push(o2.id);
+        SP.escolhidas[x.pid]=LD.map(function(idd){
+          var y=ls.filter(function(z){return z.id===idd;})[0];return y?y.serie:"";}).filter(Boolean);
+      }
+      achou=true;return;
+    }
     var o=ls.filter(function(y){return normSerie(y.serie)===n;})[0];
     if(!o)return;
     var L=SP.escolhidas[x.pid]||(SP.escolhidas[x.pid]=[]);
@@ -38172,7 +38517,9 @@ function marcarSerieLida(v){
     achou=true;
   });
   pintarSeriePegar();
-  if(!achou)$("sq_alerta").innerHTML='<div class="note warn"><b>Esta série não está na lista do almoxarifado.</b> Confira a etiqueta, ou use o botão de avisar o almoxarifado.</div>';
+  if(!achou)$("sq_alerta").innerHTML=SP.dev
+    ?('<div class="note warn"><b>Esta série não está no estoque de quem devolve.</b> Confira a etiqueta.</div>')
+    :('<div class="note warn"><b>Esta série não está na lista do almoxarifado.</b> Confira a etiqueta, ou use o botão de avisar o almoxarifado.</div>');
   else $("sq_alerta").innerHTML="";
   return achou;
 }
@@ -91466,7 +91813,9 @@ function ligar(){
       return (SP.escolhidas[x.pid]||[]).length<(+SP.precisa[x.pid]||0);});
     if(falta.length){
       $("sq_alerta").innerHTML='<div class="note crit"><b>Falta marcar a série de '+
-        esc(falta[0].nome||"")+".</b> Sem a série da caixa, o produto não sai do almoxarifado.</div>";
+        esc(falta[0].nome||"")+".</b> "+(SP.dev
+          ?"Sem a série de cada aparelho, a devolução não é recebida."
+          :"Sem a série da caixa, o produto não sai do almoxarifado.")+"</div>";
       return;
     }
     $("serPegarModal").hidden=true;

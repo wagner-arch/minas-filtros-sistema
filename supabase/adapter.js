@@ -1455,6 +1455,34 @@
       return (r && r.data) || {};
     };
 
+    /* ---------- RECEBER A DEVOLUÇÃO NO ALMOXARIFADO (16/12, v697) --------
+       O almoxarifado aceita a devolução: a quantidade e AS SÉRIES CONFERIDAS
+       passam do estoque de quem devolveu para o almoxarifado na MESMA
+       transação do banco. Sem a série de cada unidade de produto que
+       controla série, a função não grava nada. Ver
+       supabase/devolucao-serie.sql.
+       >>> Enquanto essa função não estiver aplicada no banco, a chamada
+       devolve { semFuncao: true } e o sistema segue pelo caminho da tela,
+       sem banner de falha e sem susto para quem está recebendo. */
+    adapter.devolucaoReceber = async function (loja, reqId, data, series) {
+      if (!ehTexto(loja) || !ehTexto(reqId)) {
+        throw anotar(ErroBanco("devolucaoReceber(loja, reqId): os dois são obrigatórios.", "receber a devolução", null));
+      }
+      var resp = await comSessao(function () {
+        return rpc("devolucao_receber", {
+          p_loja: loja, p_req_id: reqId,
+          p_data: data || "", p_series: series || {} });
+      });
+      if (resp && resp.error) {
+        var txt = String((resp.error.code || "") + " " + (resp.error.message || "") + " " + (resp.error.hint || ""));
+        if (/PGRST202|42883|could not find the function|does not exist|not find the function/i.test(txt)) {
+          return { semFuncao: true };
+        }
+      }
+      var r = conferir(resp, "receber a devolução", true);
+      return (r && r.data) || {};
+    };
+
     /* o saldo FRESCO de um produto num estoque, e quanto dele está
        separado para encomenda. É com estes dois que a tela monta a
        pergunta "O almoxarifado tem X. Pegar X agora?" antes de pegar. */
