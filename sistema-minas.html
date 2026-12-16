@@ -7145,6 +7145,7 @@ img{max-width:100%}
           </div>
           <div class="help" style="margin-top:8px">A hora extra entra no banco de horas normalmente. O almoço vale pela duração: o horário em que se sai para o almoço não mexe no saldo; almoço mais curto que o da ficha vira crédito marcado "almoço curto — conferir", e mais longo vira dívida. Variação de até 5 minutos na entrada, na duração do almoço e na saída, e 10 no dia, não mexe no saldo (CLT art. 58 §1º). A tolerância acima vale só para o prêmio de assiduidade.</div>
           <div id="u_jornadaNota"></div>
+          <div id="u_vigencias"></div>
         </div>
 
         <div class="sect" id="u_secAcesso" hidden>
@@ -40049,7 +40050,7 @@ function listaUsuariosParaGravar(){
    como está no banco ("abra de novo"). Campos protegidos não somem numa edição; os históricos
    (…Hist) só crescem; cada gravação deixa na ficha quem, quando e por qual tela (gravHist). */
 var USUARIOS_BASE=null,USUARIOS_APAGAR=[],FICHAS_NOVAS=[],ultimoConflitoUsuarios=[];
-var FICHA_PROTEGIDA=["cadastradoEm","emailAcesso","email","funcao","perfil","estoques","loja","ambas","facial","bateponto","estoqueFavorito"];
+var FICHA_PROTEGIDA=["cadastradoEm","emailAcesso","email","funcao","perfil","estoques","loja","ambas","facial","bateponto","estoqueFavorito","jornadas"];
 /* o que o próprio cadastro pode esvaziar de propósito (o campo está na tela dele) */
 var FICHA_ESVAZIA_CADASTRO=["email","funcao","estoques","facial"];
 function copiaFicha(o){return o==null?o:JSON.parse(JSON.stringify(o));}
@@ -40599,7 +40600,7 @@ function renderUsuarios(){
     .sort(function(a,b2){return ordAZ(a.u.nome,b2.u.nome);})
     .forEach(function(x){
     var u=x.u,i=x.i;
-    var j=jornadaDe(u.nome);
+    var j=jornadaDe(u.nome,hojeISO());
     var premios=(+u.assiduidade||0)+(+u.desempenho||0);
     var tr=document.createElement("tr");tr.className="clickable";
     tr.innerHTML="<td>"+(u.facial?'<img class="face-mini" src="'+u.facial+'" alt="" style="margin-right:9px"> ':"")+"<div class=\"t-main\" style=\"display:inline-block;vertical-align:middle\">"+esc(u.nome)+'</div><div class="t-sub">'+
@@ -41263,6 +41264,7 @@ function abrirUsuario(i){
   $("u_entrada").value=u.entrada||j.entrada;$("u_almocoIni").value=u.almocoIni||j.almocoIni;
   $("u_almocoFim").value=u.almocoFim||j.almocoFim;$("u_saida").value=u.saida||j.saida;
   $("u_tolerancia").value=(u.tolerancia==null?2:u.tolerancia);
+  try{prepararVigenciasUs(u);}catch(eVg){console.warn("horário com data",eVg);}   /* v694 */
   /* v687: vazio fica vazio (antes virava "Sim" na tela e ia ao banco no próximo Salvar) */
   $("u_bateponto").value=(u.bateponto==="sim"||u.bateponto==="nao")?u.bateponto:"";
   $("u_telasNovas").value=(u.telasNovas===true)?"sim":"nao";$("u_telasNovas").disabled=!ehAdministrador();
@@ -41333,6 +41335,132 @@ function renderFilhos(){
     try{ligarDataBR(el.id,{rotulo:"Nascimento do filho"});}catch(e){}});
   Array.prototype.forEach.call(b.querySelectorAll("[data-frm]"),function(bt){
     bt.onclick=function(){usFilhos.splice(+bt.getAttribute("data-frm"),1);renderFilhos();};});
+}
+/* ===== v694: o horário com data de início, no cadastro =====
+   "Mudar o horário a partir de [data]" cria uma vigência NOVA; as antigas nunca são apagadas nem
+   alteradas. Na primeira mudança, o horário de antes vira a vigência "antes" (desde 2000-01-01), para os
+   dias passados continuarem com ele. Com vigências, os campos de cima mostram o horário de hoje e ficam
+   travados (mudar é pelo botão); ao salvar, eles são gravados com o horário que vale HOJE. */
+var usJorNova=null;
+function camposJornadaUs(){return ["u_entrada","u_almocoIni","u_almocoFim","u_saida","u_tolerancia"];}
+function txtHorarioVig(v){
+  return (v.entrada||"—")+" – "+(v.almocoIni||"—")+" · "+(v.almocoFim||"—")+" – "+(v.saida||"—")+
+    " · tolerância "+(v.tolerancia==null||v.tolerancia===""?"—":v.tolerancia)+" min";
+}
+function txtSegundaVig(v){
+  var s=v&&v.dias&&typeof v.dias==="object"&&v.dias["1"];
+  if(!s)return "";
+  return (s.entrada||v.entrada||"—")+" às "+(s.saida||v.saida||"—");
+}
+function prepararVigenciasUs(u){
+  usJorNova=null;
+  var tem=vigenciasJornada(u).length>0;
+  if(tem){
+    var h=horarioDoDia(u,hojeISO(),true);
+    JORNADA_DIAS_CAMPOS.forEach(function(k){$("u_"+k).value=h[k]||"";});
+    $("u_tolerancia").value=(h.tolerancia==null?2:h.tolerancia);
+  }
+  camposJornadaUs().forEach(function(id){$(id).disabled=tem;});
+  try{notaJornada();}catch(e){}
+  renderVigenciasUs();
+}
+function renderVigenciasUs(){
+  var w=$("u_vigencias");if(!w)return;
+  var u=editandoUs||{},L=vigenciasJornada(u).slice(),hj=hojeISO();
+  if(usJorNova)L=L.concat([usJorNova]);
+  var vale=null;L.forEach(function(v){if(v.desde<=hj&&(!vale||v.desde>=vale.desde))vale=v;});
+  var h='<p class="sect-t" style="margin-top:14px">Horário com data de início</p>';
+  if(L.length){
+    var linhas=L.map(function(v,i){return {v:v,i:i};})
+      .sort(function(a,b){return a.v.desde.localeCompare(b.v.desde)||a.i-b.i;})
+      .map(function(x){var v=x.v;
+        var sit=v===usJorNova?'<span class="p-warn">nova · grava ao Salvar</span>':
+          (v===vale?'<span class="p-ok">vale hoje</span>':(v.desde>hj?"a partir de "+dataBR(v.desde):""));
+        return "<tr><td>"+(v.desde===JORNADA_INICIO_ANTIGO?"antes":esc(dataBR(v.desde)))+"</td><td>"+esc(txtHorarioVig(v))+
+          "</td><td>"+esc(txtSegundaVig(v)||"igual")+"</td><td>"+sit+"</td></tr>";});
+    h+='<div class="tw"><table><thead><tr><th>Desde</th><th>Horário</th><th>Segunda-feira</th><th></th></tr></thead><tbody>'+
+      linhas.join("")+"</tbody></table></div>"+
+      '<div class="help">Os campos de cima mostram o horário que vale hoje. Cada dia do ponto é calculado com o horário que valia nele; '+
+      "nenhum horário antigo é apagado.</div>";
+  }else{
+    h+='<div class="help">Um horário só para todos os dias. Para mudar o horário sem refazer a conta dos dias que já passaram, use o botão abaixo.</div>';
+  }
+  if(!usJorNova){
+    h+='<div class="actions" style="margin-top:8px"><button class="btn ghost" type="button" id="u_jorMudar">Mudar o horário a partir de uma data</button></div>';
+  }else{
+    var n=usJorNova,sg=(n.dias&&n.dias["1"])||{};
+    h+='<div class="note" style="margin-top:8px"><b>Novo horário</b> (as vigências antigas continuam como estão)</div>'+
+      '<div class="grid g4" style="margin-top:8px">'+
+      '<div class="fld"><label for="u_jnDesde">A partir de</label><input id="u_jnDesde" type="date" value="'+esc(n.desde||"")+'"></div>'+
+      '<div class="fld"><label for="u_jnTol">Tolerância (min)</label><input id="u_jnTol" type="number" min="0" step="1" value="'+esc(String(n.tolerancia==null?"":n.tolerancia))+'"></div></div>'+
+      '<div class="grid g4" style="margin-top:8px">'+
+      '<div class="fld"><label for="u_jnEntrada">Entrada</label><input id="u_jnEntrada" type="time" value="'+esc(n.entrada||"")+'"></div>'+
+      '<div class="fld"><label for="u_jnAlmocoIni">Saída para almoço</label><input id="u_jnAlmocoIni" type="time" value="'+esc(n.almocoIni||"")+'"></div>'+
+      '<div class="fld"><label for="u_jnAlmocoFim">Retorno do almoço</label><input id="u_jnAlmocoFim" type="time" value="'+esc(n.almocoFim||"")+'"></div>'+
+      '<div class="fld"><label for="u_jnSaida">Saída</label><input id="u_jnSaida" type="time" value="'+esc(n.saida||"")+'"></div></div>'+
+      '<p class="sect-t" style="margin-top:10px">Segunda-feira diferente (opcional)</p>'+
+      '<div class="grid g4">'+
+      '<div class="fld"><label for="u_jnSegEntrada">Entrada na segunda</label><input id="u_jnSegEntrada" type="time" value="'+esc(sg.entrada||"")+'"></div>'+
+      '<div class="fld"><label for="u_jnSegSaida">Saída na segunda</label><input id="u_jnSegSaida" type="time" value="'+esc(sg.saida||"")+'"></div></div>'+
+      '<div class="help">Fica valendo ao clicar em Salvar. Os dias antes da data continuam com o horário que valia neles.</div>'+
+      '<div class="actions" style="margin-top:8px"><button class="btn ghost" type="button" id="u_jorDesistir">Desistir do novo horário</button></div>';
+  }
+  w.innerHTML=h;
+  var bm=$("u_jorMudar");
+  if(bm)bm.onclick=function(){
+    var tem=vigenciasJornada(editandoUs||{}).length>0;
+    var b=tem?horarioDoDia(editandoUs,hojeISO(),true):{entrada:$("u_entrada").value,almocoIni:$("u_almocoIni").value,
+      almocoFim:$("u_almocoFim").value,saida:$("u_saida").value,tolerancia:$("u_tolerancia").value};
+    usJorNova={desde:hojeISO(),entrada:b.entrada||"",almocoIni:b.almocoIni||"",almocoFim:b.almocoFim||"",saida:b.saida||"",
+      tolerancia:(b.tolerancia==null||b.tolerancia==="")?2:+b.tolerancia};
+    camposJornadaUs().forEach(function(id){$(id).disabled=true;});
+    renderVigenciasUs();
+  };
+  var bd=$("u_jorDesistir");
+  if(bd)bd.onclick=function(){usJorNova=null;var tem=vigenciasJornada(editandoUs||{}).length>0;
+    camposJornadaUs().forEach(function(id){$(id).disabled=tem;});renderVigenciasUs();};
+  if(usJorNova){
+    var liga=function(){
+      var n=usJorNova;if(!n)return;
+      n.desde=$("u_jnDesde").value;n.entrada=$("u_jnEntrada").value;n.almocoIni=$("u_jnAlmocoIni").value;
+      n.almocoFim=$("u_jnAlmocoFim").value;n.saida=$("u_jnSaida").value;
+      var t=parseInt($("u_jnTol").value,10);n.tolerancia=isNaN(t)?2:t;
+      var se=$("u_jnSegEntrada").value,ss=$("u_jnSegSaida").value;
+      if(se||ss){n.dias={"1":{}};if(se)n.dias["1"].entrada=se;if(ss)n.dias["1"].saida=ss;}else delete n.dias;
+    };
+    ["u_jnDesde","u_jnTol","u_jnEntrada","u_jnAlmocoIni","u_jnAlmocoFim","u_jnSaida","u_jnSegEntrada","u_jnSegSaida"]
+      .forEach(function(id){var e=$(id);if(e){e.oninput=liga;e.onchange=liga;}});
+  }
+}
+/* o que impede gravar o novo horário ("" = pode) */
+function erroVigenciaNovaUs(){
+  var n=usJorNova;if(!n)return "";
+  if(!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(n.desde||""))return "Escolha a data a partir da qual o novo horário vale.";
+  if(n.desde<=JORNADA_INICIO_ANTIGO)return "A data do novo horário não pode ser tão antiga.";
+  if(!n.entrada||!n.saida)return "O novo horário precisa da entrada e da saída.";
+  if(minutos(n.saida)<=minutos(n.entrada))return "No novo horário, a saída tem de ser depois da entrada.";
+  if(n.almocoIni&&n.almocoFim&&minutos(n.almocoFim)<=minutos(n.almocoIni))return "No novo horário, o retorno do almoço tem de ser depois da saída para o almoço.";
+  var sg=n.dias&&n.dias["1"];
+  if(sg&&minutos(sg.saida||n.saida)<=minutos(sg.entrada||n.entrada))return "Na segunda-feira, a saída tem de ser depois da entrada.";
+  return "";
+}
+/* no Salvar: acrescenta a vigência nova (lista NOVA, as antigas intactas) e grava os campos de sempre com o horário de HOJE */
+function aplicarVigenciasNoSalvar(u,antes){
+  var L=vigenciasJornada(u).length?(u.jornadas||[]).slice():[];
+  if(usJorNova){
+    if(!L.length){
+      /* primeira mudança: o horário de antes vira a vigência "antes", para os dias passados */
+      L.push({desde:JORNADA_INICIO_ANTIGO,entrada:antes.entrada||"",almocoIni:antes.almocoIni||"",almocoFim:antes.almocoFim||"",
+        saida:antes.saida||"",tolerancia:(antes.tolerancia==null||antes.tolerancia==="")?2:+antes.tolerancia});
+    }
+    var n=copiaFicha(usJorNova);n.criadaEm=agoraCarimbo();n.criadaPor=usuarioAtual;
+    L.push(n);
+  }
+  if(!L.length)return;
+  u.jornadas=L;
+  var h=horarioDoDia(u,hojeISO(),true);
+  JORNADA_DIAS_CAMPOS.forEach(function(k){u[k]=h[k]||"";});
+  u.tolerancia=(h.tolerancia==null||h.tolerancia==="")?2:+h.tolerancia;
 }
 function notaJornada(){
   var j={entrada:$("u_entrada").value,almocoIni:$("u_almocoIni").value,
@@ -53917,14 +54045,46 @@ function pontoEmOutraEmpresa(n){
 function msgPontoOutraEmpresa(n){
   return "Seu ponto é batido na "+nomeLojaId(lojaDoPonto(n||usuarioAtual))+". Entre por ela para bater o ponto.";
 }
-function jornadaDe(n){
+/* ===== v694 (16/12/2026, regra dele): HORÁRIO COM DATA DE INÍCIO E POR DIA DA SEMANA =====
+   O cadastro pode ter "jornadas": [{desde:"AAAA-MM-DD", entrada, almocoIni, almocoFim, saida, tolerancia,
+   dias:{"1":{entrada:"08:00"}}}]. O horário de um dia = a vigência com o MAIOR "desde" que seja menor ou
+   igual ao dia (empate: a que vem depois na lista), com a troca do dia da semana aplicada ("dias": 1 =
+   segunda … 5 = sexta; troca entrada, almocoIni, almocoFim e saida). Campo que falta na vigência vem do
+   cadastro. Sem "jornadas", ou dia antes de todas: os campos de sempre (entrada, almocoIni, almocoFim,
+   saida, tolerancia), EXATAMENTE como antes. bateponto, cobra, temJornada, outraEmpresa e lojaPonto não
+   dependem da vigência. Os campos de sempre continuam gravados com o horário que vale HOJE. */
+var JORNADA_DIAS_CAMPOS=["entrada","almocoIni","almocoFim","saida"];
+var JORNADA_INICIO_ANTIGO="2000-01-01";   /* a vigência do horário de antes, criada na primeira mudança */
+function vigenciasJornada(u){
+  var L=(u&&Array.isArray(u.jornadas))?u.jornadas:[];
+  return L.filter(function(v){return v&&typeof v==="object"&&/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(String(v.desde||""));});
+}
+function vigenciaDoDia(u,dia){
+  var best=null;
+  vigenciasJornada(u).forEach(function(v){if(v.desde<=dia&&(!best||v.desde>=best.desde))best=v;});
+  return best;
+}
+/* semDia: o horário BASE da vigência, sem a troca do dia da semana (cabeçalho do espelho, cadastro) */
+function horarioDoDia(u,dia,semDia){
+  var v=dia?vigenciaDoDia(u,dia):null;if(!v)return u;
+  var tr={};
+  if(!semDia&&v.dias&&typeof v.dias==="object"){tr=v.dias[String(new Date(dia+"T12:00:00").getDay())]||{};}
+  var h={desde:v.desde,diaDiferente:false};
+  JORNADA_DIAS_CAMPOS.forEach(function(k){if(tr[k]){h[k]=tr[k];h.diaDiferente=true;}else h[k]=v[k]||u[k]||"";});
+  h.tolerancia=(v.tolerancia==null||v.tolerancia==="")?u.tolerancia:v.tolerancia;
+  return h;
+}
+function jornadaDe(n,dia){return jornadaCalc(n,dia,false);}
+function jornadaCalc(n,dia,semDia){
   var u=usuarioPor(n)||{};
   var fora=pontoEmOutraEmpresa(n);
-  return {entrada:u.entrada||JORNADA_PADRAO.entrada,
-    almocoIni:u.almocoIni||JORNADA_PADRAO.almocoIni,
-    almocoFim:u.almocoFim||JORNADA_PADRAO.almocoFim,
-    saida:u.saida||JORNADA_PADRAO.saida,
-    tolerancia:(u.tolerancia==null?JORNADA_PADRAO.tolerancia:+u.tolerancia),
+  var h=horarioDoDia(u,dia||hojeISO(),semDia);
+  return {entrada:h.entrada||JORNADA_PADRAO.entrada,
+    almocoIni:h.almocoIni||JORNADA_PADRAO.almocoIni,
+    almocoFim:h.almocoFim||JORNADA_PADRAO.almocoFim,
+    saida:h.saida||JORNADA_PADRAO.saida,
+    tolerancia:(h.tolerancia==null?JORNADA_PADRAO.tolerancia:+h.tolerancia),
+    vigencia:(h!==u&&h.desde)||null,diaDiferente:!!h.diaDiferente,
     bate:(u.bateponto||"sim")==="sim"&&!fora,
     /* 03/11: só cobra quem tem jornada no cadastro E "Bate ponto: sim" — de qualquer função */
     temJornada:!!(u.entrada&&u.saida),
@@ -54029,6 +54189,7 @@ var TOL_LEI_MARC=5,TOL_LEI_DIA=10,ALMOCO_MINIMO_LEI=60;
 function desviosDia(quem,p,j){
   var out=[];
   if(!p)return out;
+  j=j||jornadaDe(quem,p.data);   /* v694: o horário daquele dia */
   MARCACOES.forEach(function(m){
     var b=p[m.k];if(!b||!b.hora)return;
     var hc=(m.k==="checkin"||m.k==="checkout")?horaQueConta(p,m.k,quem):b.hora;
@@ -54050,7 +54211,7 @@ function desviosDia(quem,p,j){
 }
 /* o atraso que conta para o PRÊMIO: só entrada e volta do almoço, só o que passa da tolerância do cadastro */
 function atrasosDoDia(quem,p,j){
-  j=j||jornadaDe(quem);
+  j=j||jornadaDe(quem,p&&p.data);   /* v694 */
   var out=[];
   if(!p)return out;
   MARCACOES.forEach(function(m){
@@ -54073,7 +54234,7 @@ function almocoCurtoDia(p,j){
 }
 /* atraso: só conta o que passa da tolerância, e só no check-in e no retorno do almoço */
 function calcDia(quem,p){
-  var j=jornadaDe(quem);
+  var j=jornadaDe(quem,p&&p.data);   /* v694: cada dia com o horário que valia nele */
   var r={atraso:0,trabalhado:0,carga:cargaDiaria(j),saldo:0,faltas:0};
   /* 03/11: sem jornada ou "Bate ponto: não" — a batida fica registrada, nada é cobrado */
   if(!j.cobra){r.carga=0;r.naoCobra=true;r.trabalhado=p?horasDoDia(p,quem):0;return r;}
@@ -54149,7 +54310,7 @@ function resumoPonto(quem,c){
   var cur=new Date(d0),h=hojeISO();
   while(cur<=fim){
     var k=iso(cur);
-    if(k<h&&ehDiaUtil(k)&&!feriadoEm(k)&&jornadaDe(quem).cobra&&!pontoDe(quem,k)){r.faltas++;r.saldo-=cargaDiaria(jornadaDe(quem));}
+    if(k<h&&ehDiaUtil(k)&&!feriadoEm(k)&&jornadaDe(quem,k).cobra&&!pontoDe(quem,k)){r.faltas++;r.saldo-=cargaDiaria(jornadaDe(quem,k));}
     cur.setDate(cur.getDate()+1);
   }
   return r;
@@ -54231,8 +54392,8 @@ function motivoTravaPonto(quem){
   if(!quem||!travaPontoLigada())return null;
   if(perfilDe(quem)==="Administrador")return null;
   try{if(prestadorLogado(quem))return null;}catch(e){}
-  var j=jornadaDe(quem);if(!j.cobra)return null;
   var a=agoraBrasilia();
+  var j=jornadaDe(quem,a.data);if(!j.cobra)return null;   /* v694: o horário de hoje */
   if(a.data<TRAVA_PONTO_INICIO)return null;
   if(!(a.dia>=1&&a.dia<=5))return null;
   if(feriadoEm(a.data))return null;
@@ -54365,7 +54526,7 @@ var LEMBRETE_MARCS=["checkin","almocoFim"],LEMBRETE_ANTES=[5,3,1];
 function lembretesDevidos(nome,ag){
   if(!lembretePontoLigado())return [];
   var u=usuarioPor(nome);if(!u||u.ativo===false)return [];
-  var j=jornadaDe(nome);if(!j.cobra)return [];
+  var j=jornadaDe(nome,ag.data);if(!j.cobra)return [];   /* v694 */
   if(!ehDiaUtil(ag.data)||feriadoEm(ag.data))return [];
   var p=pontoDe(nome,ag.data);
   if(p&&["folga","ferias","justificada","falta"].indexOf(p.tipo)>=0)return [];
@@ -54512,7 +54673,7 @@ function abrirAutorizarLembrete(){
 }
 function iniciarLembretePonto(){
   if(/#ponto$/.test(location.hash||"")){try{ir("ponto");}catch(e){}}
-  if(!jornadaDe(usuarioAtual).cobra||!lembretePontoLigado())return;
+  if(!jornadaDe(usuarioAtual,hojeISO()).cobra||!lembretePontoLigado())return;
   registrarCelularPonto(false);
   /* o aplicativo pega o endereço do Firebase alguns segundos depois de abrir */
   setTimeout(function(){registrarCelularPonto(false);},15000);
@@ -54530,7 +54691,7 @@ try{if("serviceWorker" in navigator)navigator.serviceWorker.addEventListener("me
 /* ---- a nota no Cartão de Ponto ---- */
 function renderLembreteNota(){
   var w=$("po_lembreteNota");if(!w)return;
-  if(!lembretePontoLigado()||!jornadaDe(usuarioAtual).cobra){w.innerHTML="";return;}
+  if(!lembretePontoLigado()||!jornadaDe(usuarioAtual,hojeISO()).cobra){w.innerHTML="";return;}
   var e=estadoLembreteCelular(),h="",bt="";
   if(e.tipo==="computador"){w.innerHTML="";return;}
   if(e.permissao==="autorizado")h='<div class="note ok" style="margin:0 0 10px"><b>Lembretes de ponto ligados neste celular.</b> '+esc(TEXTO_SILENCIOSO)+"</div>";
@@ -54732,7 +54893,7 @@ function travaPedidoPonto(data){
   if(!data)return "Escolha o dia.";
   if(data>a.data)return "O dia não pode ser no futuro.";
   if(data<a.data||ehAdministrador())return "";
-  var j=jornadaDe(usuarioAtual);
+  var j=jornadaDe(usuarioAtual,a.data);   /* v694 */
   if(!j.temJornada)return "";
   if(minutos(a.hm)<minutos(j.saida))return "O pedido de ajuste de hoje libera às "+j.saida+", depois do seu expediente.";
   return "";
@@ -54888,7 +55049,7 @@ async function marcarRespostasVistas(){
 /* ---- visão Equipe (só quem ajusta o ponto) ---- */
 var poAba="meu",poSel={};
 function situacaoDoDia(nome,dia){
-  var j=jornadaDe(nome),p=pontoDe(nome,dia),fer=feriadoEm(dia);
+  var j=jornadaDe(nome,dia),p=pontoDe(nome,dia),fer=feriadoEm(dia);
   /* 17/11: quem tem `ambas` só bate na empresa do cadastro — aqui não é falta nem "não bateu" */
   if(j.outraEmpresa)return {t:"ponto na "+nomeLojaId(j.lojaPonto),c:"p-mut"};
   if(!j.cobra)return {t:"não bate ponto",c:"p-mut"};
@@ -54908,7 +55069,7 @@ function situacaoDoDia(nome,dia){
   return d.atraso?{t:"atrasado · "+d.atraso+" min",c:"p-warn"}:{t:"no horário",c:"p-ok"};
 }
 function linhaEquipe(nome,dia,c){
-  var p=pontoDe(nome,dia),j=jornadaDe(nome),r=resumoPonto(nome,c),sit=situacaoDoDia(nome,dia);
+  var p=pontoDe(nome,dia),j=jornadaDe(nome,dia),r=resumoPonto(nome,c),sit=situacaoDoDia(nome,dia);
   var bats=MARCACOES.map(function(m){var b=p&&p[m.k];return b?esc(b.hora)+(b.ajustado||b.lancado?"*":""):"—";}).join(" · ");
   var origens={};MARCACOES.forEach(function(m){var t=textoOrigem(p&&p[m.k]);if(t)origens[t.replace("pelo ","")]=1;});
   /* 01/12: almoço curto do DIA escolhido e o total do MÊS, para conferir */
@@ -55071,8 +55232,30 @@ var CSS_ESPELHO=
   ".espelho .esp-assin{display:flex;gap:40px;margin-top:38px}"+
   ".espelho .esp-assin>div{flex:1;border-top:1px solid #1b2430;padding-top:3px;font-size:11px;line-height:1.35}"+
   ".espelho .esp-assin b{display:block;font-size:11.5px}";
+/* v694: o dia que representa o mês (o último dia, ou hoje se o mês ainda não acabou) */
+function diaRefMes(c){
+  var h=hojeISO(),d0=new Date(c+"-01T00:00:00"),ult=iso(new Date(d0.getFullYear(),d0.getMonth()+1,0));
+  if(ult<h)return ult;
+  return (c+"-01">h)?c+"-01":h;
+}
+function mudancasHorarioMes(nome,c){
+  var u=usuarioPor(nome)||{},ini=c+"-01",d0=new Date(ini+"T00:00:00"),fim=iso(new Date(d0.getFullYear(),d0.getMonth()+1,0)),vis={};
+  return vigenciasJornada(u).map(function(v){return v.desde;})
+    .filter(function(d){if(d<ini||d>fim||d===JORNADA_INICIO_ANTIGO||vis[d])return false;vis[d]=1;return true;}).sort();
+}
+function textoMudouHorarioMes(nome,c){
+  var L=mudancasHorarioMes(nome,c);
+  return L.length?" · horário mudou em "+L.map(function(d){return d.slice(8,10)+"/"+d.slice(5,7);}).join(", "):"";
+}
+function textoSegundaEspelho(nome,c){
+  var v=vigenciaDoDia(usuarioPor(nome)||{},diaRefMes(c));
+  var s=v&&v.dias&&typeof v.dias==="object"&&v.dias["1"];
+  if(!s||!(s.entrada||s.saida))return "";
+  return " (segunda "+(s.entrada||v.entrada)+" às "+(s.saida||v.saida)+")";
+}
 function htmlEspelhoPonto(nome,c){
-  var j=jornadaDe(nome),r=resumoPonto(nome,c),u=usuarioPor(nome)||{};
+  /* v694: o cabeçalho mostra o horário vigente no mês (o base, sem a troca do dia da semana); cada linha usa o DAQUELE dia */
+  var j=jornadaCalc(nome,diaRefMes(c),true),r=resumoPonto(nome,c),u=usuarioPor(nome)||{};
   var d0=new Date(c+"-01T00:00:00"),fim=new Date(d0.getFullYear(),d0.getMonth()+1,0),cur=new Date(d0),L=[],trabDias=0;
   var SEM=["dom","seg","ter","qua","qui","sex","sáb"],h=hojeISO();
   var TIPO={falta:"Falta",justificada:"Falta justificada",folga:"Folga",ferias:"Férias"};
@@ -55095,7 +55278,7 @@ function htmlEspelhoPonto(nome,c){
       /* dia sem batida: o texto ocupa as colunas das batidas */
       var txt=semReg?"Falta · sem registro":(p&&p.tipo&&TIPO[p.tipo])?TIPO[p.tipo]+(fer?" · feriado: "+fer.nome:""):
         fer?"Feriado · "+fer.nome:(w===6?"Sábado":(w===0?"Domingo":""));
-      var sd=semReg?-cargaDiaria(j):(j.cobra&&dd&&dd.carga?dd.saldo:null);
+      var sd=semReg?-cargaDiaria(jornadaDe(nome,k)):(j.cobra&&dd&&dd.carga?dd.saldo:null);
       L.push(tr+dia+'<td colspan="6">'+esc(txt)+'</td><td class="n">'+(j.cobra?saldoCel(sd):"")+'</td><td class="esp-obs"></td></tr>');
     }else{
       var cel=function(m){var b=p[m];return b&&b.hora?esc(b.hora):"—";};
@@ -55118,7 +55301,7 @@ function htmlEspelhoPonto(nome,c){
     cur.setDate(cur.getDate()+1);
   }
   var frase=j.outraEmpresa?"o ponto é batido na "+nomeLojaId(j.lojaPonto):"não bate ponto";
-  var jornadaTxt=j.cobra?j.entrada+" às "+j.saida+" · almoço de "+hmEspelho(duracaoAlmoco(j)):frase;
+  var jornadaTxt=j.cobra?j.entrada+" às "+j.saida+textoSegundaEspelho(nome,c)+" · almoço de "+hmEspelho(duracaoAlmoco(j))+textoMudouHorarioMes(nome,c):frase;
   function quadro(rot,num,sub,classe){
     return '<div class="esp-quadro'+(classe?" "+classe:"")+'"><div class="esp-rot">'+rot+'</div><div class="esp-num">'+esc(num)+
       '</div><div class="esp-sub">'+esc(sub)+"</div></div>";}
@@ -55212,7 +55395,9 @@ window.__calcDiaMF=function(q,p){return calcDia(q,p);};
 window.__resumoPontoMF=function(q,c){return resumoPonto(q,c);};
 window.__pontosMF=function(){return pontos;};
 window.__baterPontoMF=function(k){return baterPonto(k);};
-window.__jornadaDeMF=function(n){return jornadaDe(n);};
+window.__jornadaDeMF=function(n,d){return jornadaDe(n,d);};
+window.__jornadaMF={vigencias:function(n){return vigenciasJornada(usuarioPor(n)||{});},base:function(n,d){return jornadaCalc(n,d,true);},
+  refMes:function(c){return diaRefMes(c);},mudou:function(n,c){return mudancasHorarioMes(n,c);}};
 window.__pontoOutraEmpresaMF=function(n){return pontoEmOutraEmpresa(n);};
 window.__lojaDoPontoMF=function(n){return lojaDoPonto(n);};
 window.__situacaoDoDiaMF=function(n,d){return situacaoDoDia(n,d);};
@@ -55492,7 +55677,7 @@ function abonoDe(quem,data,tipo,marc){
 function penalidadesAssiduidade(quem,c){
   var lista=[],B=BENEFICIOS.assid,vistos={};
   /* 03/11: quem não é cobrado no ponto não tem falta nem atraso no prêmio */
-  if(!jornadaDe(quem).cobra)return lista;
+  if(!jornadaDe(quem,diaRefMes(c)).cobra)return lista;
   diasDoPontoMes(quem,c).forEach(function(p){
     vistos[p.data]=1;
     var d=calcDia(quem,p);
@@ -56497,7 +56682,7 @@ async function baterPonto__corpo(k){
   var hb;
   try{hb=await horaOficialPonto();}
   catch(eH){$("po_status").innerHTML='<div class="note crit"><b>'+esc(MSG_HORA_PONTO)+'</b></div>';toast("Batida não registrada.");return false;}
-  var quem=usuarioAtual,hoje=hb.data,j=jornadaDe(quem),m=MARCACOES.filter(function(x){return x.k===k;})[0];
+  var quem=usuarioAtual,hoje=hb.data,j=jornadaDe(quem,hb.data),m=MARCACOES.filter(function(x){return x.k===k;})[0];
   /* 03/11: todos podem bater; quem não é cobrado fica só registrado */
   var p=pontoDe(quem,hoje);
   if(p&&p[k]){
@@ -56929,7 +57114,7 @@ function renderPonto(){
   var c=sc.value||compAtual();
 
   /* painel de hoje é sempre do usuário logado */
-  var j=jornadaDe(usuarioAtual),hoje=hojeISO(),p=pontoDe(usuarioAtual,hoje);
+  var hoje=hojeISO(),j=jornadaDe(usuarioAtual,hoje),p=pontoDe(usuarioAtual,hoje);
   $("po_relogio").textContent=(modoBanco()&&desvioServidor!=null)?agoraBrasilia().hm:agoraHM();
   $("po_dataHoje").textContent=dataBR(hoje)+(ehDiaUtil(hoje)?" · dia útil":" · fim de semana");
   $("po_jornada").textContent=(j.outraEmpresa?"ponto na "+nomeLojaId(j.lojaPonto)
@@ -57133,7 +57318,7 @@ function abrirHistDoDia(data,marc){
    descontado e o valor final. SÓ MOSTRA: a conta é a `premioAssiduidade` de sempre. */
 function renderPontoPremio(quem,c){
   var w=$("poPremioW");if(!w)return;
-  var j=jornadaDe(quem),pa=premioAssiduidade(quem,c),B=BENEFICIOS.assid;
+  var j=jornadaDe(quem,diaRefMes(c)),pa=premioAssiduidade(quem,c),B=BENEFICIOS.assid;
   var linhas=pa.penalidades.slice().sort(function(a,b){return String(a.data).localeCompare(String(b.data));});
   var descTotal=arred(pa.descFalta+pa.descAtraso);
   w.innerHTML='<div style="padding:0 14px 14px">'+
@@ -57204,7 +57389,7 @@ function quandoAjTxt(q){q=String(q||"");return q?dataBR(q.slice(0,10))+(q.length
    a mesma do dia (`calcDia` e `premioAssiduidade`), refeita com o horário de antes e com o de agora. */
 function efeitoAjuste(p,a,quem){
   if(!p||!a||a.marc==="situacao")return "";
-  var j=jornadaDe(quem),prev=previstoMarcacao(a.marc,j,p);
+  var j=jornadaDe(quem,p.data),prev=previstoMarcacao(a.marc,j,p);   /* v694 */
   if(!prev)return "";
   var pr=minutos(prev),de=a.de?minutos(a.de):null,pa=a.para?minutos(a.para):null,out=[];
   var m=MARCACOES.filter(function(x){return x.k===a.marc;})[0];
@@ -57384,7 +57569,7 @@ function abrirAjustePonto(quem,data){
   pjQuem=quem;pjData=data||hojeISO();
   var p=pontoDe(quem,pjData)||{};
   $("pj_titulo").textContent="Ajustar dia · "+quem;
-  $("pj_sub").textContent=jornadaDe(quem).entrada+" – "+jornadaDe(quem).saida;
+  var jPj=jornadaDe(quem,pjData);$("pj_sub").textContent=jPj.entrada+" – "+jPj.saida;
   $("pj_data").value=pjData;$("pj_tipo").value=p.tipo||"normal";
   $("pj_checkin").value=(p.checkin&&p.checkin.hora)||"";
   $("pj_almocoIni").value=(p.almocoIni&&p.almocoIni.hora)||"";
@@ -85517,7 +85702,7 @@ function avisarPontoAoApp(){
   try{
     if(!temAppMF()||!window.MFApp.cobrarPonto)return;
     if(!ehVendedorRastreado(usuarioAtual))return;   /* o lembrete é de quem vai para a rua */
-    var j=jornadaDe(usuarioAtual);
+    var j=jornadaDe(usuarioAtual,hojeISO());
     if(j&&(!j.cobra||feriadoEm(hojeISO())))return;  /* quem não é cobrado, ou feriado, não recebe o lembrete */
     var hoje=hojeISO();
     var falta=diaUtil(hoje)&&!(batidaRastreio(usuarioAtual,hoje)||{}).entrada;
@@ -86909,7 +87094,7 @@ async function conferirRastreioDesligado(){
     if(!termoRastreioAssinado(u.nome)&&!velho)return;
     /* 17/11 (v573): o horário é o DA PESSOA — a jornada do cadastro, quando ela tem uma;
        sem jornada, o horário útil da empresa. Fora dele, e no almoço, não se cobra nada. */
-    var j=jornadaDe(u.nome),ini=co.horaIni,fim=co.horaFim;
+    var j=jornadaDe(u.nome,hojeISO()),ini=co.horaIni,fim=co.horaFim;   /* v694: o horário de hoje */
     if(j.temJornada&&!j.outraEmpresa){ini=j.entrada;fim=j.saida;}
     if(agora<ini||agora>fim)return;
     if(j.temJornada&&agora>=j.almocoIni&&agora<=j.almocoFim)return;
@@ -91141,7 +91326,11 @@ function ligar(){
     /* v687: "Bate ponto" não é mais preenchido sozinho com "Sim" — vazio, a pessoa escolhe */
     if(!$("u_bateponto").value){$("u_alerta").innerHTML='<div class="note crit"><b>Escolha se este colaborador bate ponto.</b></div>';
       try{$("u_bateponto").focus();}catch(e){}return;}
+    /* v694: o novo horário com data confere antes de tudo */
+    var erroVg=erroVigenciaNovaUs();
+    if(erroVg){$("u_alerta").innerHTML='<div class="note crit"><b>'+esc(erroVg)+'</b></div>';return;}
     var u=editandoUs||{ativo:true,cadastradoEm:hojeISO()};
+    var jorAntes={entrada:u.entrada,almocoIni:u.almocoIni,almocoFim:u.almocoFim,saida:u.saida,tolerancia:u.tolerancia};
     if(!editandoUs)FICHAS_NOVAS.push(u);
     var nomeAntigo=u.nome;
     u.nome=n;u.perfil=$("u_perfil").value;u.ativo=($("u_ativo").value==="sim");
@@ -91168,6 +91357,9 @@ function ligar(){
     ["salario","vr","assiduidade","desempenho"].forEach(function(k){u[k]=numMF($("u_"+k).value)||0;});
     ["entrada","almocoIni","almocoFim","saida"].forEach(function(k){u[k]=$("u_"+k).value;});
     u.tolerancia=parseInt($("u_tolerancia").value,10);if(isNaN(u.tolerancia))u.tolerancia=2;
+    /* v694: ficha nova não tem "antes" no banco — o horário de antes é o digitado */
+    if(!editandoUs)jorAntes={entrada:u.entrada,almocoIni:u.almocoIni,almocoFim:u.almocoFim,saida:u.saida,tolerancia:u.tolerancia};
+    aplicarVigenciasNoSalvar(u,jorAntes);usJorNova=null;
     u.bateponto=$("u_bateponto").value;
     /* v517: a chave das telas novas só muda pelo Administrador (a tela trava o campo para os outros) */
     if(ehAdministrador()){
