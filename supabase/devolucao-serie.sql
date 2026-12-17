@@ -37,6 +37,34 @@
 --    · o histórico da série fica com quem devolveu, quem recebeu e a
 --      data, e o da requisição também.
 --
+--  O AJUSTE DE 17/12 (a troca na conferência não pode se perder)
+--  ---------------------------------------------------------------
+--  Na conferência da v697 ele viu que, com a função aplicada, o histórico
+--  da devolução sairia só "Devolução recebida no almoxarifado": a frase
+--  da TROCA (o almoxarifado recebeu uma série diferente da que quem
+--  devolveu escolheu) existia apenas no caminho da tela. O estoque ficava
+--  certo, mas sumia o rastro de que o aparelho pedido era um e o que
+--  chegou foi outro — e foi esse tipo de troca que gerou a confusão. A
+--  função passa então a fazer a MESMA conta da tela (a contaTrocaDev) e a
+--  escrever as MESMAS frases:
+--    · no histórico da devolução: "Devolução recebida no almoxarifado —
+--      série trocada na conferência: <cód · nome>: pedida A, B, recebida
+--      C, D", itens separados por " · " e "nenhuma" quando vazio;
+--    · no histórico de CADA série recebida que não estava entre as
+--      pedidas: " — série trocada na conferência (pedida <as pedidas que
+--      não vieram>)", emendado na linha "Devolvido ao almoxarifado
+--      por ... — recebido por ...";
+--    · lista COM REPETIÇÃO: a série repetida dos aparelhos antigos
+--      ("123456") em duas unidades NÃO vira troca falsa;
+--    · devolução sem série pedida (de antes da v697): não há troca a
+--      registrar, igual à tela;
+--    · erro na conta da troca NÃO bloqueia o recebimento e não grava pela
+--      metade: grava sem a frase e devolve 'trocaNaoConferida': true, e a
+--      tela mostra um aviso discreto para o almoxarifado conferir.
+--  O código e o nome do item saem da est_cod_nome_item, que é a mesma
+--  conta do codNomeItem/prodAtualItem da tela (produto juntado na limpeza
+--  incluído) — é o que faz a frase sair igual caractere por caractere.
+--
 --  O QUE ESTE ARQUIVO NÃO FAZ
 --  ---------------------------------------------------------------
 --    · não muda NENHUM dado: nenhuma série, movimento ou devolução
@@ -56,7 +84,8 @@
 --    função do banco cuida dele — conferido em 16/12 na pg_proc). Não há,
 --    portanto, definição anterior para copiar. Mesmo assim o bloco
 --    abaixo guarda a definição que existir, para o caso de este arquivo
---    ser rodado uma segunda vez depois de alguma correção.
+--    ser rodado uma segunda vez depois de alguma correção. O mesmo vale
+--    para a est_cod_nome_item, que também nasce aqui.
 --
 --  COMO A TELA SE COMPORTA ANTES DE ISTO SER APLICADO
 --  ---------------------------------------------------------------
@@ -83,8 +112,69 @@ begin
                        'FUNCTION backup.devolucao_receber_20261216');
     raise notice 'copia guardada em backup.devolucao_receber_20261216';
   end if;
+
+  select pg_get_functiondef(p.oid) into d
+    from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+   where n.nspname = 'public' and p.proname = 'est_cod_nome_item'
+   limit 1;
+  if d is null then
+    raise notice 'est_cod_nome_item ainda nao existe: nada a copiar (esperado na primeira vez).';
+  else
+    execute replace(d, 'FUNCTION public.est_cod_nome_item',
+                       'FUNCTION backup.est_cod_nome_item_20261217');
+    raise notice 'copia guardada em backup.est_cod_nome_item_20261217';
+  end if;
 end
 $copia$;
+
+
+-- ---------------------------------------------------------------------
+--  O CÓDIGO E O NOME DO ITEM, DO JEITO DA TELA
+--    É o codNomeItem em cima do prodAtualItem: o cadastro do produto
+--    manda, o item só entra se o cadastro não tiver; produto juntado na
+--    limpeza vale pelo que ficou; sem nome nenhum, "produto". A frase da
+--    troca tem de sair IGUAL à da tela, por isso esta conta mora aqui.
+-- ---------------------------------------------------------------------
+create or replace function public.est_cod_nome_item(
+  p_pid  text,
+  p_cod  text default '',
+  p_nome text default '')
+returns text
+language plpgsql
+stable
+as $$
+declare p jsonb; j jsonb; jid text; q jsonb; c text; nm text;
+begin
+  select data into p
+    from public.docs
+   where colecao = 'produtos' and id = p_pid
+   limit 1;
+
+  if p is not null and coalesce(jsonb_typeof(p->'juntadoEm'),'null') <> 'null' then
+    j := p->'juntadoEm';
+    if jsonb_typeof(j) = 'object' then jid := j->>'id'; else jid := p->>'juntadoEm'; end if;
+    if coalesce(jid,'') <> '' then
+      select data into q from public.docs
+       where colecao = 'produtos' and id = jid limit 1;
+    end if;
+    if q is null and jsonb_typeof(j) = 'object' and coalesce(j->>'cod','') <> '' then
+      select data into q from public.docs
+       where colecao = 'produtos'
+         and data->>'cod' = j->>'cod'
+         and coalesce(jsonb_typeof(data->'juntadoEm'),'null') = 'null'
+       limit 1;
+    end if;
+    if q is not null then p := q; end if;
+  end if;
+
+  c  := coalesce(nullif(p->>'cod',''),  nullif(coalesce(p_cod,''),''),  '');
+  nm := coalesce(nullif(p->>'nome',''), nullif(coalesce(p_nome,''),''), 'produto');
+  return case when c <> '' then c || ' · ' else '' end || nm;
+end
+$$;
+
+revoke all on function public.est_cod_nome_item(text, text, text) from public, anon;
+grant execute on function public.est_cod_nome_item(text, text, text) to authenticated;
 
 
 -- ---------------------------------------------------------------------
@@ -120,6 +210,17 @@ declare
   sdoc     jsonb;
   sid      text;
   n_ser    int;
+  ix_rec   int;
+  ip       int;
+  ix       int;
+  ped_ser  text[];
+  rec_ser  text[];
+  sobra    text[];
+  eh_nova  boolean[];
+  troca_itens text[] := '{}'::text[];
+  troca_txt   text   := '';
+  troca_ok    boolean := true;
+  compl    text;
   movid    text;
   agora    text;
   hoje     text;
@@ -219,12 +320,67 @@ begin
       end if;
     end if;
 
+    -- A TROCA NA CONFERÊNCIA (ajuste de 17/12): o que quem devolveu
+    -- escolheu (seriesDev, gravado no pedido) contra o que o almoxarifado
+    -- marcou (p_series). É a MESMA conta da contaTrocaDev da tela: lista
+    -- com repetição, para a série repetida dos aparelhos antigos em duas
+    -- unidades não virar troca falsa. Sem série pedida (devolução de
+    -- antes da v697) não há troca a registrar.
+    -- ERRO AQUI NÃO BLOQUEIA e não grava pela metade: o bloco tem a sua
+    -- própria rede, e o pior que acontece é gravar sem a frase, com
+    -- 'trocaNaoConferida' na resposta.
+    ped_ser := '{}'::text[]; rec_ser := '{}'::text[];
+    sobra   := '{}'::text[]; eh_nova := '{}'::boolean[];
+    if pede_ser then
+      begin
+        select coalesce(array_agg(public.est_serie_norm(t.v) order by t.o), '{}'::text[])
+          into ped_ser
+          from jsonb_array_elements_text(coalesce(req->'seriesDev'->pid,'[]'::jsonb))
+               with ordinality as t(v,o)
+         where coalesce(btrim(t.v),'') <> '';
+
+        select coalesce(array_agg(public.est_serie_norm(t.v) order by t.o), '{}'::text[])
+          into rec_ser
+          from jsonb_array_elements_text(coalesce(p_series->pid,'[]'::jsonb))
+               with ordinality as t(v,o)
+         where coalesce(btrim(t.v),'') <> '';
+
+        if coalesce(array_length(ped_ser,1),0) > 0 then
+          sobra := ped_ser;
+          for ip in 1 .. coalesce(array_length(rec_ser,1),0) loop
+            ix := array_position(sobra, rec_ser[ip]);
+            if ix is null then
+              eh_nova := eh_nova || true;
+            else
+              sobra   := sobra[1:ix-1] || sobra[ix+1:coalesce(array_length(sobra,1),0)];
+              eh_nova := eh_nova || false;
+            end if;
+          end loop;
+          if coalesce(array_length(sobra,1),0) > 0
+             or exists(select 1 from unnest(eh_nova) z where z) then
+            troca_itens := troca_itens || (
+              public.est_cod_nome_item(pid, item->>'cod', item->>'nome') ||
+              ': pedida '   || coalesce(nullif(array_to_string(ped_ser, ', '),''), 'nenhuma') ||
+              ', recebida ' || coalesce(nullif(array_to_string(rec_ser, ', '),''), 'nenhuma'));
+          end if;
+        end if;
+      exception when others then
+        troca_ok := false;
+        sobra := '{}'::text[]; eh_nova := '{}'::boolean[];
+      end;
+    end if;
+
     -- AS SÉRIES, uma por uma, ANTES do movimento. A função NÃO escolhe
     -- nenhuma: ela só confere e move as que vieram da tela.
     if p_series ? pid then
       n_ser := 0;
+      ix_rec := 0;
       for serie in select * from jsonb_array_elements_text(p_series->pid) loop
         exit when n_ser >= quer;
+        -- série em branco não conta (a tela faz igual): o que falta é
+        -- cobrado embaixo, pela conta de quantas entraram
+        continue when coalesce(btrim(serie),'') = '';
+        ix_rec := ix_rec + 1;
 
         -- A SÉRIE TEM DE ESTAR NO ESTOQUE DE QUEM DEVOLVE. A busca já sai
         -- filtrada por local e situação: é isso que faz a série repetida
@@ -272,6 +428,14 @@ begin
               'msg','Esta série é de um aparelho que já está com cliente.'))::text;
         end if;
 
+        -- esta série entrou no lugar de uma que foi pedida? então a linha
+        -- do histórico dela leva o complemento (o mesmo texto da tela)
+        compl := '';
+        if coalesce(array_length(eh_nova,1),0) >= ix_rec and eh_nova[ix_rec] then
+          compl := ' — série trocada na conferência (pedida ' ||
+                   coalesce(nullif(array_to_string(sobra, ', '),''), 'nenhuma') || ')';
+        end if;
+
         -- e a série volta para o almoxarifado
         update public.docs
            set data = (sdoc - 'reservada') || jsonb_build_object(
@@ -283,7 +447,7 @@ begin
                    jsonb_build_array(jsonb_build_object(
                      'quando', hoje, 'por', quem,
                      'texto',  'Devolvido ao almoxarifado por ' || dono ||
-                               ' — recebido por ' || quem))),
+                               ' — recebido por ' || quem || compl))),
                atualizado_em = now()
          where colecao = 'series' and id = sid;
         n_ser := n_ser + 1;
@@ -325,6 +489,9 @@ begin
         'msg','Esta devolução não tem item nenhum para receber.'))::text;
   end if;
 
+  -- a frase da troca, do jeito da tela: itens separados por " · "
+  troca_txt := coalesce(nullif(array_to_string(troca_itens, ' · '),''), '');
+
   -- os itens ficam marcados recebidos, e a devolução fecha
   novos := '[]'::jsonb;
   for it in select * from jsonb_array_elements(coalesce(req->'itens','[]'::jsonb)) loop
@@ -348,7 +515,10 @@ begin
     'historico', coalesce(req->'historico','[]'::jsonb) ||
       jsonb_build_array(jsonb_build_object(
         'quando', agora, 'por', quem,
-        'texto', 'Devolução recebida no almoxarifado')));
+        'texto', 'Devolução recebida no almoxarifado' ||
+                 case when troca_txt <> ''
+                      then ' — série trocada na conferência: ' || troca_txt
+                      else '' end)));
 
   update public.docs
      set data = req, atualizado_em = now()
@@ -364,8 +534,12 @@ begin
     return jsonb_build_object('erro','falhou','msg',e_msg,'codigo',e_cod);
   end;
 
+  -- a conta da troca não fechou: o recebimento vale, e a tela mostra um
+  -- aviso discreto para o almoxarifado conferir o histórico
   return jsonb_build_object('ok', true, 'quem', quem, 'origem', origem,
-    'itens', saida);
+    'itens', saida)
+    || case when troca_ok then '{}'::jsonb
+            else jsonb_build_object('trocaNaoConferida', true) end;
 end
 $$;
 
@@ -445,6 +619,56 @@ grant execute on function public.devolucao_receber(text, text, text, jsonb) to a
 --     esperado {"erro":"nao_e_seu","msg":"Só o almoxarifado recebe devolução."}
 --
 -- (i) DEVOLUÇÃO JÁ RECEBIDA: {"erro":"ja","status":"concluida"} e nada grava.
+--
+-- (j) A TROCA NA CONFERÊNCIA FICA ESCRITA (ajuste de 17/12). Uma
+--     devolução de ensaio em que quem devolveu escolheu <SERIE_X> e o
+--     almoxarifado recebeu <SERIE_Y> (as duas no estoque de quem
+--     devolve), as duas do mesmo purificador:
+--     begin;
+--       select public.devolucao_receber('mf', '<REQ_PEDIU_X>', '2026-12-17',
+--              jsonb_build_object('<PID>', jsonb_build_array('<SERIE_Y>')));
+--       -- esperado: {"ok":true, ...} e SEM "trocaNaoConferida"
+--       select data->'historico'->-1->>'texto' from public.docs
+--        where colecao = 'requisicoes' and id = '<REQ_PEDIU_X>';
+--       -- esperado, igualzinho ao da tela:
+--       --   Devolução recebida no almoxarifado — série trocada na
+--       --   conferência: <cód · nome>: pedida <SERIE_X>, recebida <SERIE_Y>
+--       select data->'historico'->-1->>'texto' from public.docs
+--        where colecao = 'series' and loja = 'mf'
+--          and data->>'serieNorm' = public.est_serie_norm('<SERIE_Y>');
+--       -- esperado:
+--       --   Devolvido ao almoxarifado por <quem devolveu> — recebido por
+--       --   <quem> — série trocada na conferência (pedida <SERIE_X>)
+--       select data->'historico'->-1->>'texto' from public.docs
+--        where colecao = 'series' and loja = 'mf'
+--          and data->>'serieNorm' = public.est_serie_norm('<SERIE_X>');
+--       -- esperado: a linha ANTIGA (a série X nem saiu do lugar)
+--     rollback;
+--
+-- (k) SEM TROCA, NENHUMA FRASE. Duas provas:
+--     · pedida = recebida
+--     begin;
+--       select public.devolucao_receber('mf', '<REQ_PEDIU_X>', '2026-12-17',
+--              jsonb_build_object('<PID>', jsonb_build_array('<SERIE_X>')));
+--       select data->'historico'->-1->>'texto' from public.docs
+--        where colecao = 'requisicoes' and id = '<REQ_PEDIU_X>';
+--       -- esperado: Devolução recebida no almoxarifado   (e mais nada)
+--       select data->'historico'->-1->>'texto' from public.docs
+--        where colecao = 'series' and loja = 'mf'
+--          and data->>'serieNorm' = public.est_serie_norm('<SERIE_X>');
+--       -- esperado: Devolvido ao almoxarifado por ... — recebido por ...
+--       --           (sem o complemento da troca)
+--     rollback;
+--     · a série repetida dos aparelhos antigos, duas unidades, pedida e
+--       recebida igual: NÃO é troca
+--     begin;
+--       select public.devolucao_receber('mf', '<REQ_2_SEMINOVOS_PEDIU_123456>',
+--              '2026-12-17',
+--              jsonb_build_object('<PID>', jsonb_build_array('123456','123456')));
+--       select data->'historico'->-1->>'texto' from public.docs
+--        where colecao = 'requisicoes' and id = '<REQ_2_SEMINOVOS_PEDIU_123456>';
+--       -- esperado: Devolução recebida no almoxarifado   (e mais nada)
+--     rollback;
 
 
 -- =====================================================================
@@ -456,6 +680,10 @@ grant execute on function public.devolucao_receber(text, text, text, jsonb) to a
 --  continua valendo.
 --
 --    drop function if exists public.devolucao_receber(text, text, text, jsonb);
+--    drop function if exists public.est_cod_nome_item(text, text, text);
+--
+--  (a est_cod_nome_item também nasce aqui e só a devolucao_receber a usa;
+--   apagar as duas não mexe em mais nada do banco.)
 --
 --  Tendo sido rodado uma segunda vez (com a cópia guardada), para voltar
 --  à versão anterior:
@@ -472,5 +700,14 @@ grant execute on function public.devolucao_receber(text, text, text, jsonb) to a
 --      end if;
 --      execute replace(d, 'FUNCTION backup.devolucao_receber_20261216',
 --                         'FUNCTION public.devolucao_receber');
+--
+--      select pg_get_functiondef(p.oid) into d
+--        from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+--       where n.nspname = 'backup' and p.proname = 'est_cod_nome_item_20261217'
+--       limit 1;
+--      if d is not null then
+--        execute replace(d, 'FUNCTION backup.est_cod_nome_item_20261217',
+--                           'FUNCTION public.est_cod_nome_item');
+--      end if;
 --    end
 --    $volta$;

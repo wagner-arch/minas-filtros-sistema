@@ -34780,25 +34780,55 @@ function faltaSerieNaDevolucao(loc,itens,series,reqId){
   return recados.join(" ");
 }
 window.__faltaSerieDevMF=function(loc,itens,series,reqId){return faltaSerieNaDevolucao(loc,itens,series,reqId);};
+/* ===== A CONTA DA TROCA NA CONFERÊNCIA (v698, 17/12, regra dele) =========================
+   UMA conta só, usada pelo histórico da devolução E pelo histórico de cada série — e a MESMA
+   que a função do banco faz por dentro (supabase/devolucao-serie.sql), para a frase sair igual
+   pelos dois caminhos. Lista COM REPETIÇÃO: a série repetida dos aparelhos antigos ("123456")
+   em duas unidades não pode virar troca falsa. Devolução de antes da v697 não tem série pedida:
+   não há troca a registrar. */
+function contaTrocaDev(ped,rec){
+  var sobra=(ped||[]).slice(),ehNova=[],novas=[];
+  (rec||[]).forEach(function(v){
+    var i=sobra.indexOf(v);
+    if(i>=0){sobra.splice(i,1);ehNova.push(false);}
+    else {ehNova.push(true);novas.push(v);}
+  });
+  return {sobra:sobra,novas:novas,ehNova:ehNova,houve:!!(novas.length||sobra.length)};
+}
+/* o complemento que entra no histórico da série que o almoxarifado pôs no lugar da pedida */
+function textoTrocaSerieDev(sobra){
+  return " — série trocada na conferência (pedida "+((sobra||[]).join(", ")||"nenhuma")+")";
+}
 /* leva para o almoxarifado AS SÉRIES ESCOLHIDAS, uma de cada documento — nunca as da fila */
-async function moverSeriesEscolhidasDev(pid,qtd,loc,lista,r){
+async function moverSeriesEscolhidasDev(pid,qtd,loc,lista,r,est){
   if(!controlaSeriePid(pid))return 0;
   await carregarSeries();
   /* a lista dos documentos é tirada UMA vez: ela encolhe a cada série que muda de local, e
      procurar de novo deixaria a segunda unidade da série repetida ("123456") de fora */
   var pool=seriesDoLocal(pid,loc).slice();
   var usados={},n=0,quem=(r&&r.colaborador)||nomeLocal(loc);
+  /* erro na conta da troca NÃO bloqueia o recebimento: grava sem o complemento e avisa */
+  var conta=null;
+  try{
+    var ped=(((r&&r.seriesDev)||{})[pid]||[]).map(normSerie).filter(Boolean);
+    if(ped.length)conta=contaTrocaDev(ped,(lista||[]).map(normSerie).filter(Boolean));
+  }catch(eCt){conta=null;if(est)est.ok=false;}
+  var k=-1;
   for(var i=0;i<(lista||[]).length&&n<qtd;i++){
     var v=normSerie(lista[i]);
     if(!v)continue;
+    k++;  /* anda junto com a lista limpa da contaTrocaDev, não com a que foi gravada */
     var d=pool.filter(function(x){return x.serieNorm===v&&!usados[x.id];})[0];
     if(!d)continue;
     usados[d.id]=1;
     if(d.reservada)delete d.reservada;
     d.serie=String(lista[i]).trim();d.situacao="estoque";d.local=LOC_EMPRESA;
     d.em=new Date().toISOString();d.por=usuarioAtual;
+    var compl="";
+    try{if(conta&&conta.ehNova[k])compl=textoTrocaSerieDev(conta.sobra);}
+    catch(eCp){compl="";if(est)est.ok=false;}
     d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
-      texto:"Devolvido ao almoxarifado por "+quem+" — recebido por "+usuarioAtual}]);
+      texto:"Devolvido ao almoxarifado por "+quem+" — recebido por "+usuarioAtual+compl}]);
     await gravaConf("series",d);
     n++;
   }
@@ -34812,9 +34842,7 @@ function trocasNoAceiteDev(r,series){
     var ped=((r.seriesDev||{})[it.pid]||[]).map(normSerie).filter(Boolean);
     var rec=(((series||{})[it.pid])||[]).map(normSerie).filter(Boolean);
     if(!ped.length)return;
-    var sobra=ped.slice();
-    var novas=rec.filter(function(v){var i=sobra.indexOf(v);if(i>=0){sobra.splice(i,1);return false;}return true;});
-    if(novas.length||sobra.length)
+    if(contaTrocaDev(ped,rec).houve)
       fala.push(codNomeItem(it)+": pedida "+(ped.join(", ")||"nenhuma")+", recebida "+(rec.join(", ")||"nenhuma"));
   });
   return fala.join(" · ");
@@ -34846,8 +34874,10 @@ async function receberDevolucaoNoBanco(r,series){
   catch(eFd){console.warn("conferir a série da devolução",eFd);
     return {erro:"serie",msg:MSG_DEV_NAO_CONF};}
   if(faltaD)return {erro:"serie",msg:faltaD};
-  var troca="";
-  try{troca=trocasNoAceiteDev(r,series);}catch(eTr){troca="";}
+  /* v698: erro na conta da troca NÃO bloqueia nem grava pela metade — grava sem a frase e
+     avisa o almoxarifado para conferir (o banco faz igual, com 'trocaNaoConferida') */
+  var troca="",est={ok:true};
+  try{troca=trocasNoAceiteDev(r,series);}catch(eTr){troca="";est.ok=false;}
   if(db&&modoBanco()&&db.devolucaoReceber){
     var resB=null;
     try{resB=await db.devolucaoReceber(lojaAtual,r.id,hojeISO(),series||{});}
@@ -34864,7 +34894,7 @@ async function receberDevolucaoNoBanco(r,series){
   for(var i=0;i<itens.length;i++){
     await lancarMov(itens[i].pid,itens[i].qtd,loc,LOC_EMPRESA,"Devolução",r.obs,hojeISO(),"");
     try{await moverSeriesEscolhidasDev(itens[i].pid,itens[i].qtd,loc,
-      ((series||{})[itens[i].pid])||[],r);}
+      ((series||{})[itens[i].pid])||[],r,est);}
     catch(eS){console.warn("série da devolução",eS);}
   }
   r.status="concluida";r.recebidaPor=usuarioAtual;r.recebidaEm=hojeISO();
@@ -34872,7 +34902,7 @@ async function receberDevolucaoNoBanco(r,series){
   r.historico=(r.historico||[]).concat([{quando:agoraCarimbo(),por:usuarioAtual,
     texto:"Devolução recebida no almoxarifado"+(troca?" — série trocada na conferência: "+troca:"")}]);
   await grava("requisicoes",r);
-  return {ok:true};
+  return est.ok?{ok:true}:{ok:true,trocaNaoConferida:true};
 }
 window.__receberDevMF=function(r,series){return receberDevolucaoNoBanco(r,series);};
 window.__serieMF={controla:controlaSerie,doLocal:seriesDoLocal,livres:seriesLivresDoLocal,
@@ -37171,6 +37201,9 @@ async function atenderReq__corpo(id,opcDev){
     }
     avisoVerde("Devolução recebida — "+(r.itens||[]).map(function(i){return (i.atendida||i.qtd)+"× "+codNomeItem(i);}).join(", ")+
       " de volta no almoxarifado, fora do estoque de "+(r.colaborador||"quem devolveu")+".");
+    /* v698: a gravação andou, só a conta da troca não fechou — aviso discreto, sem travar nada */
+    if(resDev&&resDev.trocaNaoConferida)
+      try{toast("Recebido. Não deu para conferir a troca da série: confira o histórico.");}catch(eTn){}
     try{renderSino();}catch(eS){}
   }
   renderEstEmpresa();renderEstColab();renderProdutos();
