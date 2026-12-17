@@ -15897,10 +15897,35 @@ var ACESSORIO_SEM_TROCA=/^\s*(registro|conex|mangueira|valvula|uniao\b|adaptador
 function chaveGrupoManut(g){
   try{return chaveRegraGrupo(g||"");}catch(e){return semAcento(String(g||"")).toLowerCase().trim();}
 }
+/* v700 (lentidão): a chave de cada um dos grupos sem manutenção era recalculada para CADA aparelho
+   (24 mil × 14 conversões de texto a cada conta das trocas de refil). A lista é fixa: a chave dela
+   é feita uma vez. E, durante o mesmo trecho de código, a resposta de cada produto é guardada
+   (950 produtos em vez de 24 mil aparelhos) — some no fim do trecho, como o índice dos movimentos,
+   então mudança no cadastro do produto ou na configuração dos grupos vale no clique seguinte. */
+var _chavesSemManut=null,_foraManutMemo=null;
+function chavesSemManut(){
+  if(!_chavesSemManut||_chavesSemManut.__de!==GRUPOS_SEM_MANUT){
+    var c={};Object.keys(GRUPOS_SEM_MANUT).forEach(function(n){c[chaveGrupoManut(n)]=1;});
+    Object.defineProperty(c,"__de",{value:GRUPOS_SEM_MANUT,enumerable:false});
+    _chavesSemManut=c;
+  }
+  return _chavesSemManut;
+}
 function produtoForaDaManut(p){
   if(!p)return false;
+  if(_foraManutMemo&&_foraManutMemo.has(p))return _foraManutMemo.get(p);
+  var r=produtoForaDaManutConta(p);
+  if(typeof WeakMap==="function"){
+    if(!_foraManutMemo){_foraManutMemo=new WeakMap();
+      var fim=function(){_foraManutMemo=null;};
+      if(typeof queueMicrotask==="function")queueMicrotask(fim);else Promise.resolve().then(fim);}
+    _foraManutMemo.set(p,r);
+  }
+  return r;
+}
+function produtoForaDaManutConta(p){
   var k=chaveGrupoManut(p.grupo);
-  if(k&&(GRUPOS_SEM_MANUT[k]||Object.keys(GRUPOS_SEM_MANUT).some(function(n){return chaveGrupoManut(n)===k;})))return true;
+  if(k&&(GRUPOS_SEM_MANUT[k]||chavesSemManut()[k]))return true;
   if(pedeManutProduto(p))return false;
   return ACESSORIO_SEM_TROCA.test(semAcento(String(p.nome||"")).toLowerCase());
 }
@@ -26466,13 +26491,39 @@ function nomeLocal(l){
   if(l==="ajuste")return "Ajuste";
   return l||"—";
 }
+/* ÍNDICE DOS MOVIMENTOS (v700, lentidão de 17/12; aprovado pelo Wagner).
+   saldoEm e saidasLiquidas varriam os ~3.600 movimentos a CADA pergunta, e o sino pergunta isso
+   para cada item de cada pedido (pecasAguardando): milhões de passos por clique. Agora os
+   movimentos são agrupados uma vez por "empresa|produto" e por "empresa|documento", e a conta
+   percorre só o grupo — NA MESMA ORDEM da lista e com as MESMAS conferências exatas (===), então
+   o resultado é idêntico, até a última casa (prova: rot-lent-igual).
+   O índice vale só durante o mesmo trecho de código (some no fim dele, por microtarefa) e é
+   refeito na hora se a lista for trocada, mudar de tamanho ou de primeiro/último movimento: movimento novo, apagado ou estornado
+   nunca fica de fora. Nenhuma regra mudou. */
+var IDX_MOV={lista:null,n:-1,vivo:false,prod:null,doc:null};
+function indiceMov(){
+  var I=IDX_MOV;
+  if(I.vivo&&I.lista===movEst&&I.n===movEst.length&&I.pri===movEst[0]&&I.ult===movEst[movEst.length-1])return I;
+  var prod={},doc={};
+  for(var i=0;i<movEst.length;i++){
+    var m=movEst[i];if(!m)continue;
+    var kp=m.loja+"|"+m.produtoId;(prod[kp]||(prod[kp]=[])).push(m);
+    var kd=m.loja+"|"+m.doc;(doc[kd]||(doc[kd]=[])).push(i);
+  }
+  IDX_MOV={lista:movEst,n:movEst.length,pri:movEst[0],ult:movEst[movEst.length-1],vivo:true,prod:prod,doc:doc};
+  var fim=function(){IDX_MOV.vivo=false;};
+  if(typeof queueMicrotask==="function")queueMicrotask(fim);else Promise.resolve().then(fim);
+  return IDX_MOV;
+}
+window.__indiceMovMF=function(){return indiceMov();};
 function saldoEm(pid,local){
-  var s=0;
-  movEst.forEach(function(m){
-    if(m.loja!==lojaAtual||m.produtoId!==pid)return;
+  var s=0,L=indiceMov().prod[lojaAtual+"|"+pid]||[];
+  for(var i=0;i<L.length;i++){
+    var m=L[i];
+    if(m.loja!==lojaAtual||m.produtoId!==pid)continue;
     if(m.destino===local)s+=(+m.qtd||0);
     if(m.origem===local)s-=(+m.qtd||0);
-  });
+  }
   return s;
 }
 function saldoEmLoja(pid,local,loja){
@@ -32145,7 +32196,10 @@ function etapaVenda(p){
 /* o que já saiu do estoque por este pedido, líquido de estornos e ajustes, por produto e local */
 function saidasLiquidas(p){
   var doc="Pedido "+p.numero,est="Estorno do pedido "+p.numero,aj="Ajuste do pedido "+p.numero,m={};
-  movEst.forEach(function(x){
+  /* v700: só os movimentos destes três documentos, na ordem da lista (índice dos movimentos) */
+  var I=indiceMov(),pos=[].concat(I.doc[p.loja+"|"+doc]||[],I.doc[p.loja+"|"+est]||[],I.doc[p.loja+"|"+aj]||[]);
+  if(pos.length>1)pos.sort(function(a,b){return a-b;});
+  pos.map(function(i){return I.lista[i];}).forEach(function(x){
     if(x.loja!==p.loja)return;
     if(x.destino==="venda"&&(x.doc===doc||x.doc===aj)){var k=x.produtoId+"|"+x.origem;m[k]=(m[k]||0)+(+x.qtd||0);}
     if(x.origem==="venda"&&(x.doc===est||x.doc===aj)){var k2=x.produtoId+"|"+x.destino;m[k2]=(m[k2]||0)-(+x.qtd||0);}
@@ -90289,7 +90343,7 @@ function renderEssencial(){
   try{document.body.classList.toggle("sem-export",!podeExportar());desenharMarcaDagua();}catch(e){}
   try{esquecerMeusLeads();}catch(e){}
   try{renderDash();}catch(e){console.warn("painel",e);}
-  try{avisarSolicitacoes();avisarRetiradas();avisarDescontos();avisarPosseVeiculo();}catch(e){}
+  try{renderSino();}catch(e){}   /* v700: as quatro avisar…() eram o mesmo renderSino() */
   try{renderSino();}catch(e){}
   try{checarAgenda();}catch(e){}
 }
@@ -90351,10 +90405,9 @@ function render(){
   desenhaTela("aniver",renderAniversariantes);
   desenhaTela("funil",renderFunil);
   try{desenhaTela("solic",renderSolic);}catch(e){console.warn("solicitações",e);}
-  try{avisarSolicitacoes();}catch(e){console.warn(e);}
-  try{avisarRetiradas();}catch(e){console.warn(e);}
-  try{avisarDescontos();}catch(e){console.warn(e);}
-  try{avisarPosseVeiculo();}catch(e){console.warn(e);}
+  /* v700 (lentidão, 17/12): as quatro avisar…() eram, cada uma, só renderSino() — o sino inteiro era
+     refeito 4 vezes seguidas com os mesmos dados. Agora uma vez só: o resultado é o mesmo. */
+  try{renderSino();}catch(e){console.warn(e);}
   try{desenhaTela("fin",renderFin);}catch(e){console.warn("aprovação financeira",e);}
   try{
     desenhaTela("pgto",renderPgto);desenhaTela("tipos",renderTipos);
