@@ -5898,6 +5898,7 @@ img{max-width:100%}
       <div class="afx-chips" id="spFiltros" role="tablist" aria-label="Tipo de pendência"></div>
       <div class="afx-ctrl">
         <label class="est-quem" id="spEstWrap">Estoque <select id="spEst"></select></label>
+        <button class="btn mut sm" type="button" id="spRetiradas">Séries retiradas na conferência</button>
         <label class="afx-busca"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="spBusca" type="search" placeholder="Produto, série, pedido ou pessoa" aria-label="Buscar"></label>
       </div>
       <div id="spLista"></div>
@@ -32385,16 +32386,20 @@ async function levarSeriesParaCliente(p){
         if(seriesCad[k].loja===p.loja&&seriesCad[k].serieNorm===nrm){d=seriesCad[k];break;}
       if(!d)continue;                                   /* sem cadastro: nada a mover */
       if(d.situacao==="cliente")continue;               /* já saiu do estoque */
-      if(d.situacao!=="estoque")continue;
-      if(loc&&d.local!==loc)continue;                   /* não é o estoque de onde o item saiu */
+      /* v704: a que saiu na conferência em venda aguardando aprovação vai agora para o cliente */
+      var veioAguard=(d.situacao===SIT_VENDA_AGUARD&&(d.vendaAguard||{}).pedidoId===p.id);
+      if(d.situacao!=="estoque"&&!veioAguard)continue;
+      if(loc&&d.local!==loc&&!veioAguard)continue;      /* não é o estoque de onde o item saiu */
       d.situacao="cliente";d.local="cliente:"+(p.clienteId||"");
       d.clienteId=p.clienteId||"";d.cliente=p.cliente||"";
       d.equipId=(eq&&eq.id)||it.equipId||"";
       d.pedidoId=p.id;d.pedidoNumero=p.numero||"";
       d.em=new Date().toISOString();d.por=usuarioAtual;
       if(d.reservada)delete d.reservada;
+      if(veioAguard)delete d.vendaAguard;
       d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
-        texto:"Saiu de "+nomeLocal(loc)+" para o cliente "+(p.cliente||"")+" · pedido "+(p.numero||"")}]);
+        texto:(veioAguard?"Venda aprovada: a série que já tinha saído na conferência foi para o cliente ":
+          "Saiu de "+nomeLocal(loc)+" para o cliente ")+(p.cliente||"")+" · pedido "+(p.numero||"")}]);
       try{await gravaConf("series",d);feitas++;}
       catch(eG){console.warn("série para o cliente",eG);}
     }
@@ -32530,22 +32535,26 @@ async function ligarSerieAoAparelho(e){
      A conferência baixou a série como "saiu sem série identificada" porque não achou venda nem
      aparelho. Depois o técnico leu a etiqueta no aparelho do cliente: as duas se LIGAM, a série
      deixa de estar baixada e passa a estar no cliente, e fica no histórico DAS DUAS. */
-  if(serieBaixadaSemId(d)){
-    var ondeEstava=d.baixadaDe||d.local||"";
+  /* v704: a série que saiu para "conferir a etiqueta" também se liga sozinha */
+  var etiq704=(d.situacao===SIT_CONF_ETIQ);
+  if(serieBaixadaSemId(d)||etiq704){
+    var ondeEstava=etiq704?((d.retiradaConf||{}).de||d.local||""):(d.baixadaDe||d.local||"");
+    var comoEstava=etiq704?("separada para conferir a etiqueta (parecida com "+((d.parecida||{}).serie||"")+")"):("baixada ("+MOTIVO_SEM_ID+")");
+    if(etiq704)delete d.parecida;
     d.situacao="cliente";d.local="cliente:"+(e.clienteId||"");
     d.clienteId=e.clienteId||"";d.cliente=e.cliente||"";
     d.equipId=e.id;
-    d.baixaMotivoAntes=d.baixaMotivo;delete d.baixaMotivo;
+    if(!etiq704){d.baixaMotivoAntes=d.baixaMotivo;delete d.baixaMotivo;}
     d.baixaLigadaEm=new Date().toISOString();d.baixaLigadaPor=usuarioAtual;
     d.em=new Date().toISOString();d.por=usuarioAtual;
     d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
-      texto:"Estava baixada ("+MOTIVO_SEM_ID+") e apareceu no aparelho de "+
+      texto:"Estava "+comoEstava+" e apareceu no aparelho de "+
         (e.cliente||"um cliente")+": as duas foram ligadas"+
         (ondeEstava?(" · tinha saído de "+nomeLocal(ondeEstava)):"")}]);
     await gravaConf("series",d);
     e.historico=(e.historico||[]).concat([{data:hojeISO(),hora:agoraHM(),tecnico:usuarioAtual,cobranca:"",
-      texto:"Série "+(d.serie||"")+" ligada a este aparelho: ela estava baixada no estoque como \""+
-        MOTIVO_SEM_ID+"\""}]);
+      texto:"Série "+(d.serie||"")+" ligada a este aparelho: ela estava "+(etiq704?comoEstava:
+        ("baixada no estoque como \""+MOTIVO_SEM_ID+"\""))}]);
     try{await gravaConf("equipamentos",e);}catch(eG){console.warn("histórico do aparelho ligado",eG);}
     try{esquecerReservaSerie();}catch(eR){}
     return true;
@@ -33936,7 +33945,8 @@ async function lancarEntrada__corpo(){
       await gravaConf("movest",m);movEst.push(m);movsF.push(m);andamentoSalvando(++k,nPassos);}
     for(var j=0;j<e.itens.length;j++){var it2=e.itens[j];
       for(var z=0;z<it2.series.length;z++){var sr=it2.series[z],n=normSerie(sr);
-        var ja=seriesCad.filter(function(d){return d.produtoId===it2.pid&&d.serieNorm===n;})[0];
+        /* v704: só a série DESTA empresa (quem entra nas duas tem as duas na memória) */
+        var ja=seriesCad.filter(function(d){return serieDaLoja(d)&&d.produtoId===it2.pid&&d.serieNorm===n;})[0];
         var antes=ja?JSON.parse(JSON.stringify(ja)):null;
         var d=ja||{id:uid(),loja:lojaAtual,serie:sr,serieNorm:n,produtoId:it2.pid,produto:it2.nome,criadoEm:new Date().toISOString(),historico:[]};
         d.situacao="estoque";d.local=LOC_EMPRESA;d.entradaId=e.id;d.entradaNota=e.nota;d.em=new Date().toISOString();d.por=usuarioAtual;
@@ -34213,7 +34223,8 @@ async function registrarSeriesInv(inv){
   try{
     for(var i=0;i<lista.length;i++){
       var x=lista[i],n=normSerie(x.s);
-      var ja=seriesCad.filter(function(d){return d.produtoId===x.it.pid&&d.serieNorm===n;})[0];
+      /* v704: só a série DESTA empresa (o "empresa" das duas lojas não é o mesmo lugar) */
+      var ja=seriesCad.filter(function(d){return serieDaLoja(d)&&d.produtoId===x.it.pid&&d.serieNorm===n;})[0];
       var antes=ja?JSON.parse(JSON.stringify(ja)):null;
       var d=ja||{id:uid(),loja:lojaAtual,serie:x.s,serieNorm:n,produtoId:x.it.pid,produto:x.it.nome||"",criadoEm:new Date().toISOString(),historico:[]};
       d.situacao="estoque";d.local=inv.local;d.inventarioId=inv.id;d.inventarioNumero=inv.numero;d.em=new Date().toISOString();d.por=usuarioAtual;
@@ -34336,7 +34347,9 @@ function seriesLivresDoLocal(pid,loc,pedidoId,reqId){
 function faltamSeriesNoLocal(pid,loc){
   var saldo=+saldoEm(pid,loc)||0;
   if(saldo<=0)return 0;
-  return Math.max(0,saldo-seriesDoLocal(pid,loc).length);
+  /* v704: a que saiu em venda aguardando aprovação não falta — ela está na conta */
+  var n=0;try{n=seriesNaContaDoLocal(pid,loc);}catch(e){n=seriesDoLocal(pid,loc).length;}
+  return Math.max(0,saldo-n);
 }
 /* onde esta série já está? ("" = livre)
    v570 (correção urgente de 17/11): quando a peça está SAINDO de um estoque para outro — a
@@ -34359,6 +34372,12 @@ function ondeEstaSerie(n,ignorarId,pedidoId,opc){
     return serieDaLoja(x)&&x.serieNorm===n&&x.situacao==="cliente";})[0];
   if(dc)return "no cliente "+(dc.cliente||"sem nome")+
     (dc.pedidoNumero?" · pedido "+dc.pedidoNumero:"");
+  /* v704: a que saiu na conferência para uma venda aguardando aprovação não entra em outro lugar
+     (a de "conferir a etiqueta" fica como a baixada: se aparecer num aparelho, liga sozinha) */
+  var dv=seriesCad.filter(function(x){
+    return serieDaLoja(x)&&x.serieNorm===n&&x.situacao===SIT_VENDA_AGUARD&&serieRetiradaVendaValida(x)&&
+      (x.vendaAguard||{}).pedidoId!==pedidoId;})[0];
+  if(dv)return "saiu na venda aguardando aprovação, pedido "+((dv.vendaAguard||{}).pedidoNumero||"");
   var r=serieOcupada(n,pedidoId);
   if(r)return "reservada no pedido "+(r.pedido.numero||"sem número");
   /* v586: reservada pelo almoxarifado para uma requisição */
@@ -34416,6 +34435,8 @@ function serieBaixadaSemId(d){
 function rotuloSituacaoSerie(d){
   if(!d)return "";
   if(d.situacao==="baixada")return "Baixada: "+(d.baixaMotivo||"sem motivo anotado");
+  if(d.situacao===SIT_VENDA_AGUARD)return "Saiu em venda aguardando aprovação · pedido "+((d.vendaAguard||{}).pedidoNumero||"");
+  if(d.situacao===SIT_CONF_ETIQ)return "Separada para conferir a etiqueta (parecida com "+((d.parecida||{}).serie||"")+")";
   if(d.situacao==="cliente")return "No cliente "+(d.cliente||"sem nome")+
     (d.pedidoNumero?" · pedido "+d.pedidoNumero:"");
   return "Em estoque em "+nomeLocal(d.local||"");
@@ -34481,6 +34502,11 @@ function destinoSerieSobra(d){
 /* marca a série como VENDIDA para aquele cliente (nada é apagado) */
 async function marcarSerieVendida(d,ped,eq,origem){
   if(!d)return false;
+  mudarSerieVendida(d,ped,eq,origem);
+  await gravaConf("series",d);
+  return true;
+}
+function mudarSerieVendida(d,ped,eq,origem){
   var cliId=(ped&&ped.clienteId)||(eq&&eq.clienteId)||"";
   var cliNome=(ped&&ped.cliente)||(eq&&eq.cliente)||"";
   d.situacao="cliente";d.local="cliente:"+cliId;
@@ -34493,12 +34519,15 @@ async function marcarSerieVendida(d,ped,eq,origem){
     texto:(origem||"Conferência de séries")+": marcada como vendida para "+(cliNome||"o cliente")+
       (ped?(" · pedido "+(ped.numero||"")):"")+(eq?" · aparelho do cadastro":"")+
       textoEmprestimoSerie(d)}]);
-  await gravaConf("series",d);
-  return true;
 }
 /* BAIXA a série que não foi achada em lugar nenhum: é um ESTADO, não um apagamento */
 async function baixarSerieSemId(d,origem){
   if(!d)return false;
+  mudarSerieBaixada(d,origem);
+  await gravaConf("series",d);
+  return true;
+}
+function mudarSerieBaixada(d,origem){
   d.situacao="baixada";d.baixaMotivo=MOTIVO_SEM_ID;
   d.baixadaEm=new Date().toISOString();d.baixadaPor=usuarioAtual;
   d.baixadaDe=d.local||"";
@@ -34508,9 +34537,424 @@ async function baixarSerieSemId(d,origem){
   d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
     texto:(origem||"Conferência de séries")+": baixada — "+MOTIVO_SEM_ID+
       " (estava em "+nomeLocal(d.baixadaDe)+")"+textoEmprestimoSerie(d)}]);
-  await gravaConf("series",d);
+}
+/* ====================================================================
+   v704 (17/12, regra dele): NA CONFERÊNCIA DE SÉRIES, NO ESTOQUE FICA SÓ O QUE FOI CONFIRMADO
+   NA PRATELEIRA — e a quantidade anda junto com a série.
+   --------------------------------------------------------------------
+   · Cada série NÃO marcada sai da conta daquele estoque na hora, para o lugar certo: venda
+     aprovada ou aparelho de cliente → cliente (marcarSerieVendida); venda AINDA NÃO APROVADA →
+     situação própria "vendaAguardando", ligada ao pedido (vai para o cliente na aprovação; se a
+     venda cair, vira pendência — nunca volta sozinha); PARECIDA com série de venda ou cliente →
+     "conferirEtiqueta", numa lista própria das Pendências de Série; nada achado → baixada.
+   · Nada se apaga: é tudo mudança de situação, com histórico, e a marca `retiradaConf` (de qual
+     estoque saiu, para onde foi, quem e quando) alimenta o histórico "Séries retiradas na
+     conferência".
+   · QUANTIDADE E SÉRIE JUNTAS: marcou mais ou menos do que o saldo → nasce um PEDIDO de ajuste de
+     quantidade (coleção `ajustesqtd`), que só vale com a aprovação do Administrador, como o ajuste
+     do inventário; aprovado, lança o movimento de ajuste (nunca deixa negativo); recusado, o
+     aviso volta. Enquanto espera, a tela diz "ajuste de quantidade aguardando aprovação".
+   · A série que saiu em venda aguardando aprovação CONTINUA NA CONTA do estoque de onde saiu: o
+     saldo só baixa na aprovação (v567), e é na aprovação que ela vai para o cliente.
+   · Ninguém é cobrado por série retirada: nada disto nasce no nome do vendedor.
+   ==================================================================== */
+var SIT_VENDA_AGUARD="vendaAguardando",SIT_CONF_ETIQ="conferirEtiqueta";
+/* o pedido da série que saiu em venda aguardando aprovação */
+function pedidoDaSerieAguard(d){
+  var va=(d&&d.vendaAguard)||{};
+  if(!va.pedidoId)return null;
+  return (pedidos||[]).filter(function(x){return x&&x.id===va.pedidoId;})[0]||null;
+}
+/* a venda dela ainda vale? (não foi cancelada e o item continua com esta série) */
+function serieRetiradaVendaValida(d){
+  if(!d||d.situacao!==SIT_VENDA_AGUARD)return false;
+  var p=pedidoDaSerieAguard(d);
+  if(!p||(d.loja&&p.loja!==d.loja)||p.status==="Cancelada"||p.cancelado)return false;
+  var n=d.serieNorm||normSerie(d.serie);
+  return (p.itens||[]).some(function(it){
+    var l=[];try{l=seriesDoItem(it);}catch(e){l=[];}
+    return l.some(function(s){return normSerie(s)===n;});});
+}
+/* quantas séries contam para o saldo deste estoque: as da prateleira e as que saíram numa venda
+   que ainda não foi aprovada (o saldo dela só baixa na aprovação) */
+function seriesNaContaDoLocal(pid,loc){
+  var n=0;
+  (seriesCad||[]).forEach(function(d){
+    if(!serieDaLoja(d)||d.produtoId!==pid||d.local!==loc)return;
+    if(d.situacao==="estoque"||serieRetiradaVendaValida(d))n++;
+  });
+  return n;
+}
+function seriesAguardNoLocal(pid,loc){
+  return (seriesCad||[]).filter(function(d){
+    return serieDaLoja(d)&&d.produtoId===pid&&d.local===loc&&serieRetiradaVendaValida(d);});
+}
+/* ---------- o pedido de ajuste de quantidade (só vale com o Administrador) ---------- */
+var ajustesQtd=[],ajQtdLido=false,ajQtdLendo=null;
+async function carregarAjustesQtd(forcar){
+  if(ajQtdLido&&!forcar)return;
+  if(ajQtdLendo)return ajQtdLendo;
+  if(!db){ajQtdLido=true;return;}
+  ajQtdLendo=(async function(){
+    try{var s=await col("ajustesqtd").limit(5000).get();
+      ajustesQtd=s.docs.map(function(d){var o=d.data()||{};o.id=d.id;return o;});ajQtdLido=true;}
+    catch(e){console.warn("ajustes de quantidade",e);}
+    ajQtdLendo=null;
+  })();
+  return ajQtdLendo;
+}
+function ajustesQtdPendentes(pid,loc){
+  return (ajustesQtd||[]).filter(function(a){
+    return a&&a.loja===lojaAtual&&a.status==="aguardando"&&(!pid||a.pid===pid)&&(!loc||a.local===loc);});
+}
+function somaAjustePendente(pid,loc){
+  return ajustesQtdPendentes(pid,loc).reduce(function(s,a){return s+(+a.qtd||0);},0);
+}
+function podeAprovarAjusteQtd(){try{return ehAdministrador();}catch(e){return false;}}
+function novoAjusteQtd(pid,loc,qtd,motivo,origem){
+  var p=prodPorId(pid)||{};
+  return {id:uid(),loja:lojaAtual,pid:pid,produto:codNomeItem({pid:pid,cod:p.cod,nome:p.nome}),
+    local:loc,qtd:qtd,motivo:motivo||"Conferência de séries",
+    pedidoPor:usuarioAtual,pedidoEm:new Date().toISOString(),status:"aguardando",origem:origem||{},
+    historico:[{quando:hojeISO(),por:usuarioAtual,
+      texto:"Pedido de ajuste: "+(qtd>0?"+":"")+qtd+" · "+(motivo||"Conferência de séries")}]};
+}
+/* a frase do saldo quando a quantidade não bate com as séries (null = bate) */
+function situacaoQtdSeries(pid,loc){
+  var sal=0;try{sal=+saldoEm(pid,loc)||0;}catch(e){sal=0;}
+  var com=seriesNaContaDoLocal(pid,loc),dif=sal-com;
+  if(!dif)return null;
+  var pend=somaAjustePendente(pid,loc);
+  return {saldo:sal,com:com,dif:dif,pend:pend,coberto:!!pend&&sal+pend===com};
+}
+function decidirAjusteQtd(){return gravacaoSegura("decidirAjusteQtd",{},decidirAjusteQtd__corpo,this,arguments);}
+async function decidirAjusteQtd__corpo(id,aprovar,motivo){
+  if(!podeAprovarAjusteQtd()){toast("Só o Administrador aprova ou recusa o ajuste de quantidade.");return false;}
+  try{await carregarAjustesQtd();}catch(eL){}
+  var a=(ajustesQtd||[]).filter(function(x){return x&&x.id===id&&x.loja===lojaAtual;})[0];
+  if(!a||a.status!=="aguardando"){toast("Este ajuste já foi decidido.");return false;}
+  var antes=copiaReg(a),lista=[],m=null,q=+a.qtd||0;
+  if(aprovar){
+    /* a mesma regra do ajuste do inventário (v574): nenhum ajuste deixa o estoque negativo */
+    var sal=+saldoEm(a.pid,a.local)||0;
+    if(sal+q<0){toast("Este ajuste deixaria o estoque negativo ("+sal+" "+q+"). Nada foi lançado.");return false;}
+    m={id:"ajq-"+a.id,loja:lojaAtual,produtoId:a.pid,qtd:Math.abs(q),
+      origem:q>0?"ajuste":a.local,destino:q>0?a.local:"ajuste",
+      doc:"Ajuste de quantidade · "+(a.motivo||"Conferência de séries"),
+      obs:"pedido por "+(a.pedidoPor||"")+" em "+dataBR(String(a.pedidoEm||"").slice(0,10))+
+        " · aprovado por "+usuarioAtual+" · diferença "+(q>0?"+":"")+q,
+      ajusteQtdId:a.id,centroId:"",data:hojeISO(),por:usuarioAtual,em:new Date().toISOString()};
+    a.status="aprovado";a.movId=m.id;
+    lista.push({colecao:"movest",obj:m});
+  }else{
+    var mt=String(motivo||"").trim();
+    if(!mt){toast("Escreva o motivo da recusa.");return false;}
+    a.status="recusado";a.recusaMotivo=mt;
+  }
+  a.decididoPor=usuarioAtual;a.decididoEm=new Date().toISOString();
+  a.historico=(a.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:aprovar?("Aprovado: ajuste "+(q>0?"+":"")+q+" lançado no "+nomeEstoqueInv(a.local)):("Recusado: "+a.recusaMotivo)}]);
+  lista.push({colecao:"ajustesqtd",obj:a});
+  try{await gravaJuntosConf(lista);}
+  catch(e){voltarReg(a,antes);toast(RECUSA_BANCO+" Motivo do banco: "+motivoBanco(e));return false;}
+  if(m)movEst.push(m);
+  toast(aprovar?("Ajuste aprovado: "+(q>0?"+":"")+q+" no "+nomeEstoqueInv(a.local)+"."):"Ajuste recusado. O aviso da quantidade volta.");
+  try{render();}catch(eR){}
+  try{renderPendSerie();}catch(eP){}
+  try{pintarSeriesDoSaldo();}catch(eS){}
   return true;
 }
+window.__ajusteQtdMF={lista:function(){return ajustesQtd;},pendentes:function(pid,loc){return ajustesQtdPendentes(pid,loc);},
+  decidir:function(id,ap,mt){return decidirAjusteQtd(id,ap,mt);},situacao:function(pid,loc){return situacaoQtdSeries(pid,loc);},
+  conta:function(pid,loc){return seriesNaContaDoLocal(pid,loc);}};
+/* ---------- as mudanças de situação, num lugar só (o registro muda, nada se apaga) ---------- */
+function marcaRetiradaConf(d,loc,para,texto,confId){
+  d.retiradaConf={confId:confId||"",em:new Date().toISOString(),dia:hojeISO(),por:usuarioAtual,
+    de:loc,para:para,texto:texto||""};
+}
+function mudarSerieParaAguard(d,ped,origem){
+  d.situacao=SIT_VENDA_AGUARD;
+  d.vendaAguard={pedidoId:ped.id,pedidoNumero:ped.numero||"",cliente:ped.cliente||"",
+    clienteId:ped.clienteId||"",em:new Date().toISOString(),por:usuarioAtual};
+  if(d.reservada)delete d.reservada;
+  if(d.naoAchada)delete d.naoAchada;
+  d.em=new Date().toISOString();d.por=usuarioAtual;
+  d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:(origem||"Conferência de séries")+": saiu de "+nomeLocal(d.local||"")+
+      " em venda aguardando aprovação · pedido "+(ped.numero||"")+(ped.cliente?" · "+ped.cliente:"")+
+      " — vai para o cliente na aprovação"+textoEmprestimoSerie(d)}]);
+}
+function mudarSerieParaEtiqueta(d,pa,origem){
+  d.situacao=SIT_CONF_ETIQ;
+  d.parecida={serie:pa.serie||"",onde:pa.onde||"",
+    pedidoId:(pa.pedido&&pa.pedido.id)||"",pedidoNumero:(pa.pedido&&pa.pedido.numero)||"",
+    cliente:(pa.pedido&&pa.pedido.cliente)||pa.cliente||"",
+    clienteId:(pa.pedido&&pa.pedido.clienteId)||(pa.equip&&pa.equip.clienteId)||"",
+    equipId:(pa.equip&&pa.equip.id)||""};
+  if(d.reservada)delete d.reservada;
+  if(d.naoAchada)delete d.naoAchada;
+  d.em=new Date().toISOString();d.por=usuarioAtual;
+  d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:(origem||"Conferência de séries")+": saiu de "+nomeLocal(d.local||"")+
+      " para conferir a etiqueta — parecida com "+(pa.serie||"")+
+      (d.parecida.pedidoNumero?" · pedido "+d.parecida.pedidoNumero:"")+
+      (d.parecida.cliente?" · "+d.parecida.cliente:"")+textoEmprestimoSerie(d)}]);
+}
+/* ---------- a lista "Séries para conferir a etiqueta" e a venda que caiu (Pendências de Série) ---------- */
+function pendSerieConfEtiq(){
+  var out=[];
+  (seriesCad||[]).forEach(function(d){
+    if(!serieDaLoja(d)||d.situacao!==SIT_CONF_ETIQ)return;
+    var pa=d.parecida||{},rc=d.retiradaConf||{};
+    out.push({tipo:"confetiq",chave:"confetiq:"+d.id,serieId:d.id,
+      produto:d.produto||((prodPorId(d.produtoId)||{}).nome)||"",pid:d.produtoId,serie:d.serie||"",
+      texto:"Parecida com "+(pa.serie||"")+(pa.onde==="venda"?" (série de venda)":" (série de aparelho de cliente)"),
+      onde:"saiu de "+nomeEstoqueInv(rc.de||d.local||"")+" na conferência de séries",
+      quem:rc.por||"",pedido:pa.pedidoNumero||"",pedidoId:pa.pedidoId||"",cliente:pa.cliente||"",
+      clienteId:pa.clienteId||"",equipId:pa.equipId||"",local:rc.de||d.local||"",
+      em:rc.dia||"",dias:diasDesde(rc.dia||""),dif:1,ref:{serieId:d.id}});
+  });
+  return out;
+}
+function pendSerieVendaCaiu(){
+  var out=[];
+  (seriesCad||[]).forEach(function(d){
+    if(!serieDaLoja(d)||d.situacao!==SIT_VENDA_AGUARD||serieRetiradaVendaValida(d))return;
+    var va=d.vendaAguard||{},p=pedidoDaSerieAguard(d),rc=d.retiradaConf||{};
+    var caiu=(!p||p.status==="Cancelada"||p.cancelado)?"a venda foi cancelada":"o item da venda foi trocado";
+    out.push({tipo:"vendacaiu",chave:"vendacaiu:"+d.id,serieId:d.id,
+      produto:d.produto||((prodPorId(d.produtoId)||{}).nome)||"",pid:d.produtoId,serie:d.serie||"",
+      texto:"Saiu do estoque numa venda aguardando aprovação e "+caiu,
+      onde:"tinha saído de "+nomeEstoqueInv(d.local||"")+" · ela não volta sozinha para o estoque",
+      quem:rc.por||va.por||"",pedido:va.pedidoNumero||"",pedidoId:(p&&p.id)||"",cliente:va.cliente||"",
+      clienteId:va.clienteId||"",local:d.local||"",
+      em:String(va.em||"").slice(0,10),dias:diasDesde(String(va.em||"").slice(0,10)),dif:1,ref:{serieId:d.id}});
+  });
+  return out;
+}
+function pendSerieAjusteQtd(){
+  return ajustesQtdPendentes().map(function(a){
+    return {tipo:"ajusteqtd",chave:"ajusteqtd:"+a.id,ajusteId:a.id,produto:a.produto||"",pid:a.pid,serie:"",
+      texto:"Ajuste de quantidade "+(a.qtd>0?"+":"")+a.qtd+" aguardando aprovação do Administrador",
+      onde:nomeEstoqueInv(a.local)+" · "+(a.motivo||"Conferência de séries"),
+      quem:a.pedidoPor||"",local:a.local,em:String(a.pedidoEm||"").slice(0,10),
+      dias:diasDesde(String(a.pedidoEm||"").slice(0,10)),dif:a.qtd,ref:{ajusteId:a.id}};
+  });
+}
+/* ---------- uma janelinha só para pedir o motivo (devolver, baixar, ligar, recusar) ---------- */
+function pedirMotivoSerie(titulo,texto,botao,aoConfirmar){
+  var m=$("srtModal");
+  if(!m){m=document.createElement("div");m.className="modal";m.id="srtModal";document.body.appendChild(m);}
+  m.innerHTML='<div class="box" style="width:min(520px,100%)"><h3>'+esc(titulo)+"</h3>"+
+    '<div class="sub" style="margin-bottom:8px">'+texto+"</div>"+
+    '<div class="fld"><label for="srt_motivo">Motivo</label><input id="srt_motivo" autocomplete="off" placeholder="o que você conferiu"></div>'+
+    '<div id="srt_alerta"></div>'+
+    '<div class="actions"><button class="btn" type="button" id="srt_ok">'+esc(botao||"Confirmar")+"</button>"+
+    '<button class="btn mut" type="button" id="srt_nao">Cancelar</button></div></div>';
+  m.hidden=false;
+  $("srt_nao").onclick=function(){m.hidden=true;};
+  $("srt_ok").onclick=async function(){
+    var mt=String($("srt_motivo").value||"").trim();
+    if(!mt){$("srt_alerta").innerHTML='<div class="note crit">Escreva o motivo.</div>';return;}
+    $("srt_ok").disabled=true;
+    var ok=false;try{ok=await aoConfirmar(mt);}catch(e){ok=false;toast(String((e&&e.message)||e));}
+    if(ok)m.hidden=true;else if($("srt_ok"))$("srt_ok").disabled=false;
+  };
+  try{$("srt_motivo").focus();}catch(e2){}
+}
+/* ---------- devolver ao estoque a série retirada (a caixa apareceu) ----------
+   Volta para o estoque de onde saiu, com motivo e histórico. Se a retirada tinha tirado a série da
+   conta do saldo (cliente, conferir a etiqueta ou baixada), nasce junto o pedido de ajuste +1, pela
+   mesma regra. A que saiu em venda aguardando aprovação nunca saiu da conta: volta sem ajuste. */
+function podeDevolverRetirada(){try{return podeInformarSeries();}catch(e){return false;}}
+function devolverSerieRetirada(){return gravacaoSegura("devolverSerieRetirada",{},devolverSerieRetirada__corpo,this,arguments);}
+async function devolverSerieRetirada__corpo(id,motivo){
+  if(!podeDevolverRetirada()){toast("Só o almoxarifado, o Gerente e o Administrador devolvem série ao estoque.");return false;}
+  var mt=String(motivo||"").trim();
+  if(!mt){toast("Escreva o motivo.");return false;}
+  try{await carregarSeries();}catch(eC){toast("Não deu para ler as séries no banco.");return false;}
+  try{await carregarAjustesQtd();}catch(eA){}
+  var d=(seriesCad||[]).filter(function(x){return x&&x.id===id&&serieDaLoja(x);})[0];
+  if(!d){toast("Série não encontrada.");return false;}
+  if(d.situacao==="estoque"){toast("Esta série já está em estoque.");return false;}
+  var rc=d.retiradaConf||{},de=rc.de||d.baixadaDe||d.local||"";
+  if(!de||String(de).indexOf("cliente:")===0){toast("Não sei de qual estoque esta série saiu.");return false;}
+  var n=normSerie(d.serie||d.serieNorm);
+  if(!serieRepetivel(n)){
+    var outra=(seriesCad||[]).filter(function(x){return x&&x.id!==d.id&&serieDaLoja(x)&&x.serieNorm===n&&x.situacao==="estoque";})[0];
+    if(outra){toast("Já existe outra série "+(d.serie||"")+" em estoque ("+nomeLocal(outra.local||"")+").");return false;}
+  }
+  var semAjuste=(d.situacao===SIT_VENDA_AGUARD);
+  var c=copiaReg(d),antesTxt=rotuloSituacaoSerie(d);
+  c.situacao="estoque";c.local=de;
+  ["vendaAguard","parecida","baixaMotivo","baixadaEm","baixadaPor","baixadaDe","clienteId","cliente",
+   "equipId","pedidoId","pedidoNumero","naoAchada","reservada"].forEach(function(k){if(k in c)delete c[k];});
+  c.retiradaConf=Object.assign({},rc,{devolvidaEm:new Date().toISOString(),devolvidaPor:usuarioAtual,devolvidaMotivo:mt});
+  c.em=new Date().toISOString();c.por=usuarioAtual;
+  c.historico=(c.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:"Devolvida ao estoque "+nomeLocal(de)+" ("+mt+") · antes: "+antesTxt+
+      (semAjuste?"":" · pedido de ajuste de quantidade +1 para o Administrador")}]);
+  var lista=[{colecao:"series",obj:c}],aj=null;
+  if(!semAjuste){
+    aj=novoAjusteQtd(d.produtoId,de,1,"Série devolvida ao estoque: "+(d.serie||""),{tipo:"devolverRetirada",serieId:d.id});
+    lista.push({colecao:"ajustesqtd",obj:aj});
+  }
+  try{await gravaJuntosConf(lista);}
+  catch(e){toast(RECUSA_BANCO+" Motivo do banco: "+motivoBanco(e));return false;}
+  voltarReg(d,c);
+  if(aj)ajustesQtd.push(aj);
+  try{esquecerReservaSerie();}catch(eR){}
+  toast("Série devolvida ao "+nomeEstoqueInv(de)+(aj?". O ajuste +1 aguarda o Administrador.":"."));
+  try{renderPendSerie();pintarRetiradas();pintarSeriesDoSaldo();renderEstSaldo();}catch(eP){}
+  return true;
+}
+/* a série da venda que caiu, baixada: ela continuava no saldo (que só baixa na aprovação), então
+   a baixa pede junto o ajuste −1 */
+function baixarSerieVendaCaiu(){return gravacaoSegura("baixarSerieVendaCaiu",{},baixarSerieVendaCaiu__corpo,this,arguments);}
+async function baixarSerieVendaCaiu__corpo(id,motivo){
+  if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador baixam séries.");return false;}
+  var mt=String(motivo||"").trim();
+  if(!mt){toast("Escreva o motivo.");return false;}
+  try{await carregarAjustesQtd();}catch(eA){}
+  var d=(seriesCad||[]).filter(function(x){return x&&x.id===id&&serieDaLoja(x);})[0];
+  if(!d||d.situacao!==SIT_VENDA_AGUARD||serieRetiradaVendaValida(d)){toast("Esta série já saiu da lista.");return false;}
+  var c=copiaReg(d),loc=d.local||"";
+  c.situacao="baixada";c.baixaMotivo=MOTIVO_SEM_ID;c.baixadaEm=new Date().toISOString();
+  c.baixadaPor=usuarioAtual;c.baixadaDe=loc;c.em=c.baixadaEm;c.por=usuarioAtual;
+  c.historico=(c.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:"A venda dela caiu e a série foi baixada — "+MOTIVO_SEM_ID+" ("+mt+") · pedido de ajuste −1 para o Administrador"}]);
+  var aj=novoAjusteQtd(d.produtoId,loc,-1,"Série baixada depois que a venda caiu: "+(d.serie||""),{tipo:"vendaCaiu",serieId:d.id});
+  try{await gravaJuntosConf([{colecao:"series",obj:c},{colecao:"ajustesqtd",obj:aj}]);}
+  catch(e){toast(RECUSA_BANCO+" Motivo do banco: "+motivoBanco(e));return false;}
+  voltarReg(d,c);ajustesQtd.push(aj);
+  toast("Série baixada. O ajuste −1 aguarda o Administrador.");
+  try{renderPendSerie();}catch(eP){}
+  return true;
+}
+/* "conferir a etiqueta": o almoxarifado confirma que ela é a do cliente/venda parecida (liga) */
+function ligarSerieEtiqueta(){return gravacaoSegura("ligarSerieEtiqueta",{},ligarSerieEtiqueta__corpo,this,arguments);}
+async function ligarSerieEtiqueta__corpo(id,motivo){
+  if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador mexem nas séries.");return false;}
+  var mt=String(motivo||"").trim();
+  if(!mt){toast("Escreva o motivo.");return false;}
+  var d=(seriesCad||[]).filter(function(x){return x&&x.id===id&&serieDaLoja(x);})[0];
+  if(!d||d.situacao!==SIT_CONF_ETIQ){toast("Esta série já saiu da lista.");return false;}
+  var pa=d.parecida||{};
+  var ped=pa.pedidoId?(pedidos||[]).filter(function(x){return x.id===pa.pedidoId;})[0]:null;
+  var eq=null;try{eq=pa.equipId?equipPorId(pa.equipId):null;}catch(eE){eq=null;}
+  if(!ped&&!eq){toast("A venda ou o aparelho parecido não está mais no sistema.");return false;}
+  var c=copiaReg(d);
+  var cliId=(ped&&ped.clienteId)||(eq&&eq.clienteId)||pa.clienteId||"",cliNome=(ped&&ped.cliente)||(eq&&eq.cliente)||pa.cliente||"";
+  c.situacao="cliente";c.local="cliente:"+cliId;c.clienteId=cliId;c.cliente=cliNome;
+  if(eq&&eq.id)c.equipId=eq.id;
+  if(ped){c.pedidoId=ped.id;c.pedidoNumero=ped.numero||"";}
+  c.em=new Date().toISOString();c.por=usuarioAtual;
+  c.historico=(c.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:"Etiqueta conferida: é a do cliente "+(cliNome||"")+(ped?" · pedido "+(ped.numero||""):"")+
+      " (a anotada era "+(pa.serie||"")+") · "+mt}]);
+  try{await gravaConf("series",c);}
+  catch(e){toast(RECUSA_BANCO+" Motivo do banco: "+motivoBanco(e));return false;}
+  voltarReg(d,c);
+  try{esquecerReservaSerie();}catch(eR){}
+  toast("Série ligada ao cliente "+(cliNome||"")+".");
+  try{renderPendSerie();}catch(eP){}
+  return true;
+}
+/* "conferir a etiqueta" → baixar (ela já saiu da conta na conferência: sem ajuste) */
+function baixarSerieEtiqueta(){return gravacaoSegura("baixarSerieEtiqueta",{},baixarSerieEtiqueta__corpo,this,arguments);}
+async function baixarSerieEtiqueta__corpo(id,motivo){
+  if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador baixam séries.");return false;}
+  var mt=String(motivo||"").trim();
+  if(!mt){toast("Escreva o motivo.");return false;}
+  var d=(seriesCad||[]).filter(function(x){return x&&x.id===id&&serieDaLoja(x);})[0];
+  if(!d||d.situacao!==SIT_CONF_ETIQ){toast("Esta série já saiu da lista.");return false;}
+  var c=copiaReg(d),loc=(d.retiradaConf&&d.retiradaConf.de)||d.local||"";
+  c.situacao="baixada";c.baixaMotivo=MOTIVO_SEM_ID;c.baixadaEm=new Date().toISOString();
+  c.baixadaPor=usuarioAtual;c.baixadaDe=loc;c.em=c.baixadaEm;c.por=usuarioAtual;
+  c.historico=(c.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+    texto:"Etiqueta conferida: baixada — "+MOTIVO_SEM_ID+" ("+mt+")"}]);
+  try{await gravaConf("series",c);}
+  catch(e){toast(RECUSA_BANCO+" Motivo do banco: "+motivoBanco(e));return false;}
+  voltarReg(d,c);
+  toast("Série baixada.");
+  try{renderPendSerie();}catch(eP){}
+  return true;
+}
+/* ---------- o histórico "Séries retiradas na conferência" ---------- */
+var RETF={prod:"",est:"",de:"",ate:""};
+function seriesRetiradas(f){
+  f=f||RETF;
+  var q=semAcento(String(f.prod||"")).toLowerCase().trim();
+  return (seriesCad||[]).filter(function(d){
+    if(!serieDaLoja(d)||!d.retiradaConf)return false;
+    var rc=d.retiradaConf;
+    if(f.est&&rc.de!==f.est)return false;
+    if(f.de&&String(rc.dia||"")<f.de)return false;
+    if(f.ate&&String(rc.dia||"")>f.ate)return false;
+    if(q&&semAcento(String(d.produto||"")+" "+String(d.serie||"")).toLowerCase().indexOf(q)<0)return false;
+    return true;
+  }).sort(function(a,b){return String(b.retiradaConf.em||"").localeCompare(String(a.retiradaConf.em||""));});
+}
+var PARA_RETIRADA={cliente:"para o cliente",aguardando:"venda aguardando aprovação",
+  etiqueta:"conferir a etiqueta",baixada:"baixada ("+MOTIVO_SEM_ID+")"};
+function abrirRetiradas(){
+  if(!podeVerPendSerie()){toast("Esta tela é de quem cuida do estoque e do Administrador.");return false;}
+  var m=$("sretModal");
+  if(!m){m=document.createElement("div");m.className="modal";m.id="sretModal";document.body.appendChild(m);}
+  if(!RETF.ate){RETF.ate=hojeISO();RETF.de=somaDias(hojeISO(),-90);}
+  m.innerHTML='<div class="box" style="width:min(860px,100%)"><h3>Séries retiradas na conferência</h3>'+
+    '<div class="sub">Cada série que saiu de um estoque na conferência de séries: para onde foi, quem confirmou e quando.</div>'+
+    '<div class="grid g4" style="margin-top:10px">'+
+      '<div class="fld"><label for="sret_prod">Produto ou série</label><input id="sret_prod" autocomplete="off"></div>'+
+      '<div class="fld"><label for="sret_est">Estoque</label><select id="sret_est"><option value="">Todos</option>'+
+        locaisComSerie().map(function(l){return '<option value="'+esc(l)+'">'+esc(nomeEstoqueInv(l))+"</option>";}).join("")+"</select></div>"+
+      '<div class="fld"><label for="sret_de">De</label><input type="date" id="sret_de"></div>'+
+      '<div class="fld"><label for="sret_ate">Até</label><input type="date" id="sret_ate"></div>'+
+    "</div>"+
+    '<div id="sret_lista"></div>'+
+    '<div class="actions"><button class="btn mut" type="button" id="sret_fechar">Fechar</button></div></div>';
+  $("sret_prod").value=RETF.prod;$("sret_est").value=RETF.est;$("sret_de").value=RETF.de;$("sret_ate").value=RETF.ate;
+  $("sret_fechar").onclick=function(){m.hidden=true;};
+  $("sret_prod").addEventListener("input",function(){RETF.prod=$("sret_prod").value;pintarRetiradas();});
+  ["sret_est","sret_de","sret_ate"].forEach(function(k){
+    $(k).onchange=function(){RETF.est=$("sret_est").value;RETF.de=$("sret_de").value;RETF.ate=$("sret_ate").value;pintarRetiradas();};});
+  m.hidden=false;
+  pintarRetiradas();
+  carregarSeries().then(pintarRetiradas).catch(function(){});
+  return true;
+}
+function pintarRetiradas(){
+  var w=$("sret_lista");if(!w||!$("sretModal")||$("sretModal").hidden)return;
+  var L=seriesRetiradas(),pode=podeDevolverRetirada();
+  w.innerHTML=L.length?('<table class="tb" style="margin-top:8px"><thead><tr><th>Série</th><th>Saiu de</th><th>Para onde foi</th>'+
+    "<th>Quem confirmou</th><th>Hoje</th><th></th></tr></thead><tbody>"+L.map(function(d){
+      var rc=d.retiradaConf,volta=pode&&d.situacao!=="estoque";
+      return "<tr data-sret=\""+esc(d.id)+'"><td><code>'+esc(d.serie||"")+'</code><div class="t-sub">'+esc(d.produto||"")+"</div></td>"+
+        "<td>"+esc(nomeEstoqueInv(rc.de||""))+"</td>"+
+        "<td>"+esc(PARA_RETIRADA[rc.para]||rc.para||"")+(rc.texto?'<div class="t-sub">'+esc(rc.texto)+"</div>":"")+"</td>"+
+        "<td>"+esc(rc.por||"")+'<div class="t-sub">'+esc(dataBR(rc.dia||""))+"</div></td>"+
+        "<td>"+esc(rotuloSituacaoSerie(d))+(rc.devolvidaEm?'<div class="t-sub">devolvida por '+esc(rc.devolvidaPor||"")+" · "+esc(rc.devolvidaMotivo||"")+"</div>":"")+"</td>"+
+        "<td>"+(volta?'<button class="btn sm" type="button" data-sretv="'+esc(d.id)+'">Devolver ao estoque</button>':"")+"</td></tr>";
+    }).join("")+"</tbody></table>")
+    :'<div class="empty"><div class="big">Nenhuma série retirada</div>Troque o produto, o estoque ou o período.</div>';
+  Array.prototype.forEach.call(w.querySelectorAll("[data-sretv]"),function(b){
+    b.onclick=function(){
+      var id=b.getAttribute("data-sretv"),d=(seriesCad||[]).filter(function(x){return x.id===id;})[0];
+      if(!d)return;
+      pedirMotivoSerie("Devolver ao estoque","A série <code>"+esc(d.serie||"")+"</code> volta para o "+
+        esc(nomeEstoqueInv((d.retiradaConf||{}).de||""))+(d.situacao===SIT_VENDA_AGUARD?".":
+          ". Junto nasce o pedido de ajuste de quantidade +1, que só vale com a aprovação do Administrador."),
+        "Devolver ao estoque",function(mt){return devolverSerieRetirada(id,mt);});
+    };
+  });
+}
+window.__retiradasMF={lista:function(f){return seriesRetiradas(f);},abrir:function(){return abrirRetiradas();},
+  devolver:function(id,mt){return devolverSerieRetirada(id,mt);},
+  baixarCaiu:function(id,mt){return baixarSerieVendaCaiu(id,mt);},
+  ligarEtiq:function(id,mt){return ligarSerieEtiqueta(id,mt);},
+  baixarEtiq:function(id,mt){return baixarSerieEtiqueta(id,mt);},
+  valida:function(d){return serieRetiradaVendaValida(d);}};
+
 /* as séries da OUTRA empresa paradas neste estoque: só para ver */
 function seriesOutraEmpresaNoLocal(pid,loc){
   var o=outraLojaDe(lojaAtual);
@@ -35335,7 +35779,8 @@ function faltasDeSerie(loc){
   });
   var porLocal={};
   seriesCad.forEach(function(d){
-    if(!serieDaLoja(d)||d.situacao!=="estoque"||!quero[d.produtoId])return;
+    if(!serieDaLoja(d)||!quero[d.produtoId])return;
+    if(d.situacao!=="estoque"&&!serieRetiradaVendaValida(d))return;   /* v704 */
     porLocal[d.produtoId+"|"+d.local]=(porLocal[d.produtoId+"|"+d.local]||0)+1;
   });
   var out=[];
@@ -35599,7 +36044,9 @@ function contaSerieQtd(){
   });
   var porLocal={};
   (seriesCad||[]).forEach(function(d){
-    if(!serieDaLoja(d)||d.situacao!=="estoque"||!quero[d.produtoId])return;
+    /* v704: a que saiu em venda aguardando aprovação continua na conta (o saldo só baixa na aprovação) */
+    if(!serieDaLoja(d)||!quero[d.produtoId])return;
+    if(d.situacao!=="estoque"&&!serieRetiradaVendaValida(d))return;
     if(!vale[d.local])return;
     porLocal[d.produtoId+"|"+d.local]=(porLocal[d.produtoId+"|"+d.local]||0)+1;
   });
@@ -35617,7 +36064,11 @@ function contaSerieQtd(){
   return out;
 }
 function pendSerieQtd(){
-  return contaSerieQtd().map(function(x){
+  /* v704: com o ajuste pedido ao Administrador que fecha a conta, a pendência vira "ajuste" */
+  return contaSerieQtd().filter(function(x){
+    var p=somaAjustePendente(x.pid,x.local);
+    return !(p&&x.saldo+p===x.com);
+  }).map(function(x){
     var faltam=x.dif>0;
     return {tipo:"qtd",chave:"qtd:"+x.pid+"|"+x.local,
       produto:x.nome,pid:x.pid,serie:"",
@@ -35658,6 +36109,10 @@ function pendenciasDeSerie(){
   try{L=L.concat(pendSerieQtd());}catch(e){console.warn("pendência de quantidade",e);}
   try{L=L.concat(pendSerieAInformar());}catch(e){console.warn("pendência de série a informar",e);}
   try{L=L.concat(pendSerieNaoAchada());}catch(e){console.warn("pendência de série não achada",e);}
+  /* v704: conferir a etiqueta, a venda aguardando que caiu e o ajuste de quantidade pedido */
+  try{L=L.concat(pendSerieConfEtiq());}catch(e){console.warn("pendência conferir a etiqueta",e);}
+  try{L=L.concat(pendSerieVendaCaiu());}catch(e){console.warn("pendência venda que caiu",e);}
+  try{L=L.concat(pendSerieAjusteQtd());}catch(e){console.warn("pendência ajuste de quantidade",e);}
   return L.filter(function(x){
     if(x.tipo==="qtd"||x.tipo==="parada")return !pendSerieEscondida(x.chave,x.dif);
     return true;
@@ -39455,7 +39910,15 @@ function renderEstSaldo(){
     var qs=0;try{qs=seriesDoLocal(x.p.id,loc).length;}catch(eS){qs=0;}
     var sal=+x.saldo||0;
     if(!qs&&sal<=0)return "";
-    var dif=sal-qs;
+    /* v704: a conta conta também as que saíram em venda aguardando aprovação; com o ajuste
+       pedido ao Administrador, sai o vermelho e entra o aviso de espera */
+    var sq=null;try{sq=situacaoQtdSeries(x.p.id,loc);}catch(eQ){sq=null;}
+    var dif=sq?sq.dif:0,qc=sq?sq.com:qs;
+    if(sq&&sq.coberto)return '<div style="margin-top:5px;font-size:12.5px">'+
+      '<button type="button" class="btn mut sm" data-sdser="'+esc(x.p.id)+'">'+
+        (qs?("Ver as "+qs+(qs===1?" série":" séries")):"Séries")+"</button>"+
+      ' <b style="color:var(--warn)">ajuste de quantidade aguardando aprovação do Administrador</b></div>';
+    qs=qc;
     return '<div style="margin-top:5px;font-size:12.5px">'+
       '<button type="button" class="btn mut sm" data-sdser="'+esc(x.p.id)+'">'+
         (qs?("Ver as "+qs+(qs===1?" série":" séries")):"Séries")+"</button>"+
@@ -39514,17 +39977,20 @@ function abrirSeriesDoSaldo(pid,loc){
   var L=[];try{L=locaisSaldo();}catch(eL){L=[];}
   if(L.indexOf(loc)<0){toast("Você não vê as séries deste estoque.");return;}
   sdSerAberto={pid:pid,loc:loc};
+  /* v704: o ajuste de quantidade pedido aparece no lugar do aviso vermelho */
+  carregarAjustesQtd().then(function(){try{pintarSeriesDoSaldo();}catch(e){}}).catch(function(){});
   $("sdSer_titulo").textContent="Séries de "+(pr.cod||pr.nome||"");
   $("sdSer_sub").textContent=(pr.nome||"")+" · "+(loc===LOC_EMPRESA?"Almoxarifado":nomeLocal(loc));
   $("sdSer_prod").hidden=!ehAdministrador();
   $("sdSerModal").hidden=false;
   if(!seriesLidas&&db){
     $("sdSer_lista").innerHTML='<div class="sub">Lendo as séries…</div>';
-    carregarSeries().then(function(){try{pintarSeriesDoSaldo();lerOutraParaSeries();}catch(e){}}).catch(function(){});
+    carregarSeries().then(function(){try{pintarSeriesDoSaldo();}catch(e){}}).catch(function(){});
     return;
   }
+  /* v704 (regra dele): a lista da OUTRA empresa saiu desta janela — o almoxarifado da Minas
+     Filtros e o da WF são lugares diferentes, e ver as séries de uma na tela da outra confundia */
   pintarSeriesDoSaldo();
-  lerOutraParaSeries();
 }
 /* v666: as séries da outra empresa, lidas só quando esta janela abre (e guardadas 2 minutos pelo
    próprio carregarEstoqueOutra). Sem acesso à outra empresa, a seção simplesmente não aparece. */
@@ -39540,13 +40006,20 @@ function pintarSeriesDoSaldo(){
   if(!x||!$("sdSerModal")||$("sdSerModal").hidden)return;
   var D=[];try{D=seriesDoLocal(x.pid,x.loc);}catch(eD){D=[];}
   var sal=0;try{sal=+saldoEm(x.pid,x.loc)||0;}catch(eS){sal=0;}
-  var dif=sal-D.length;
-  $("sdSer_aviso").innerHTML=dif
+  /* v704: entram na conta as da prateleira e as que saíram em venda ainda não aprovada */
+  var sq=situacaoQtdSeries(x.pid,x.loc),dif=sq?sq.dif:0,com=sq?sq.com:D.length;
+  var aguardN=0;try{aguardN=seriesAguardNoLocal(x.pid,x.loc).length;}catch(eAg){aguardN=0;}
+  $("sdSer_aviso").innerHTML=(sq&&sq.coberto)
+    ?'<div class="note warn"><b>Ajuste de quantidade aguardando aprovação do Administrador ('+(sq.pend>0?"+":"")+sq.pend+
+      ").</b> As séries já estão certas; o saldo muda quando ele aprovar.</div>"
+    :dif
     ?'<div class="note crit"><b>A quantidade não bate com as séries.</b> O saldo deste estoque é '+
-      sal+(sal===1?" unidade":" unidades")+" e há "+D.length+(D.length===1?" série":" séries")+
-      " cadastrada"+(D.length===1?"":"s")+" — "+(dif>0
+      sal+(sal===1?" unidade":" unidades")+" e há "+com+(com===1?" série":" séries")+
+      (aguardN?(" (contando "+aguardN+" que saí"+(aguardN===1?"u":"ram")+" em venda aguardando aprovação)"):"")+
+      " — "+(dif>0
         ?("faltam "+dif+": peça ao almoxarifado para cadastrar (Informar séries do estoque).")
-        :((-dif)+" a mais: alguma não saiu quando devia. Confira com o almoxarifado."))+"</div>"
+        :((-dif)+" a mais: alguma não saiu quando devia. Confira com o almoxarifado."))+
+      (sq.pend?(" Há um ajuste de "+(sq.pend>0?"+":"")+sq.pend+" aguardando o Administrador."):"")+"</div>"
     :"";
   $("sdSer_lista").innerHTML=D.length
     ?('<div class="ser-chips" style="margin-top:8px">'+D.map(function(d){
@@ -39558,21 +40031,15 @@ function pintarSeriesDoSaldo(){
           "</code>"+(oc?" · "+esc(oc):"")+"</span>";
       }).join("")+"</div>")
     :'<div class="empty"><div class="big">Nenhuma série cadastrada</div>Peça ao almoxarifado para cadastrar em Informar séries do estoque.</div>';
-  /* v666: as séries da OUTRA empresa paradas neste estoque — SÓ PARA VER. Não se baixa, não se
-     confere e não entra na conta de "a mais" desta empresa (decisão dele: o acerto é do Oráculo). */
-  var out=[];try{out=seriesOutraEmpresaNoLocal(x.pid,x.loc);}catch(eOe){out=[];}
-  $("sdSer_outra").innerHTML=out.length
-    ?('<div class="note warn" style="margin-top:10px"><b>Séries da outra empresa neste estoque ('+out.length+")</b>"+
-      "<br>São documentos da "+esc(nomeLojaId(outraLojaDe(lojaAtual)))+" parados aqui. Elas <b>não</b> contam na conta acima, "+
-      "não se baixam e não se conferem por esta tela."+
-      '<div class="ser-chips" style="margin-top:6px">'+out.map(function(d){
-        return '<span class="pill p-mut"><code>'+esc(d.serie||"")+"</code></span>";}).join("")+"</div></div>")
-    :"";
+  /* v704: a seção "Séries da outra empresa neste estoque" saiu (regra dele) — em nenhuma tela de
+     estoque uma empresa mostra séries ou quantidades da outra */
+  if($("sdSer_outra"))$("sdSer_outra").innerHTML="";
   /* v666: os dois caminhos que acertam o cadastro, só para quem mexe em série */
   var podeS=false;try{podeS=podeInformarSeries();}catch(eP){podeS=false;}
   var falta=0;try{falta=faltamSeriesNoLocal(x.pid,x.loc);}catch(eF){falta=0;}
   if($("sdSer_conf")){
-    $("sdSer_conf").hidden=!(podeS&&dif<0);
+    /* v704: conferir também quando faltam ou quando bate (a prateleira manda) */
+    $("sdSer_conf").hidden=!(podeS&&D.length>0&&!(sq&&sq.coberto));
     $("sdSer_conf").onclick=function(){abrirConferenciaSeries(x.pid,x.loc);};
   }
   if($("sdSer_add")){
@@ -39584,8 +40051,9 @@ function pintarSeriesDoSaldo(){
 window.__seriesSaldoMF=function(pid,loc){return abrirSeriesDoSaldo(pid,loc);};
 /* ===== v666 · ITEM A: CONFERIR AS SÉRIES (séries a mais do que as unidades) =====
    Vêm marcadas as séries do inventário FECHADO mais recente daquele estoque — a contagem física é
-   o que vale. Quem confere ajusta e confirma, e não dá para confirmar mais marcadas do que
-   unidades. Para cada série NÃO marcada o sistema procura ANTES de baixar. */
+   o que vale. Quem confere ajusta e confirma. Para cada série NÃO marcada o sistema procura ANTES
+   de baixar. v704: no estoque ficam SÓ as marcadas, e marcar mais ou menos do que o saldo pede o
+   ajuste de quantidade ao Administrador (o bloco da v704, perto do baixarSerieSemId). */
 var CSF=null;
 /* as séries do inventário fechado mais recente daquele estoque e produto */
 function seriesUltimoInvLocal(pid,loc){
@@ -39605,102 +40073,131 @@ async function abrirConferenciaSeries(pid,loc){
     toast("Só o almoxarifado, o Gerente e o Administrador conferem séries.");return false;}
   try{await carregarSeries();}
   catch(e){toast("Não deu para ler as séries no banco. Confira a internet e tente de novo.");return false;}
+  try{await carregarAjustesQtd();}catch(eA){}
   var pr=prodPorId(pid)||{},sal=0;
   try{sal=+saldoEm(pid,loc)||0;}catch(eS){sal=0;}
   var ult=seriesUltimoInvLocal(pid,loc);
   var lista=seriesDoLocal(pid,loc).map(function(d){
     var n=normSerie(d.serie||d.serieNorm);
-    return {d:d,n:n,marcada:ult.series.indexOf(n)>=0,destino:destinoSerieSobra(d),escolha:"deixar"};
+    return {d:d,n:n,marcada:ult.series.indexOf(n)>=0,destino:destinoSerieSobra(d)};
   });
   /* nenhum inventário daquele produto: ninguém vem marcado, e a tela diz isso */
-  CSF={pid:pid,loc:loc,saldo:sal,prod:pr,inv:ult.inv,itens:lista};
+  CSF={pid:pid,loc:loc,saldo:sal,prod:pr,inv:ult.inv,itens:lista,
+    jaFora:seriesAguardNoLocal(pid,loc).length};
   $("serConfModal").hidden=false;
   pintarConferenciaSeries();
   return true;
 }
+/* v704: a conta do que acontece ao confirmar (a mesma na tela e na gravação) */
+function contaConferenciaSeries(x){
+  var r={fica:0,cliente:0,aguard:0,etiq:0,baixa:0};
+  x.itens.forEach(function(i){
+    if(i.marcada){r.fica++;return;}
+    var k=i.destino.k;
+    if(k==="vendida")r.cliente++;
+    else if(k==="aguardando")r.aguard++;
+    else if(k==="parecida")r.etiq++;
+    else r.baixa++;
+  });
+  /* QUANTIDADE E SÉRIE JUNTAS: no saldo ficam as da prateleira mais as que saíram em venda ainda
+     não aprovada (as novas e as que já tinham saído); a diferença vira o pedido de ajuste */
+  r.ajuste=r.fica+r.aguard+(x.jaFora||0)-(+x.saldo||0);
+  return r;
+}
 function pintarConferenciaSeries(){
   var x=CSF;if(!x||!$("serConfModal")||$("serConfModal").hidden)return;
-  var marc=x.itens.filter(function(i){return i.marcada;}).length;
   $("csf_sub").textContent=(x.prod.cod?x.prod.cod+" · ":"")+(x.prod.nome||"")+" · "+
     nomeEstoqueInv(x.loc)+" · saldo "+x.saldo+(x.saldo===1?" unidade":" unidades");
-  $("csf_aviso").innerHTML=x.inv
+  var pend=ajustesQtdPendentes(x.pid,x.loc);
+  $("csf_aviso").innerHTML=(pend.length
+    ?'<div class="note crit"><b>Já há um ajuste de quantidade deste produto neste estoque aguardando o Administrador ('+
+      pend.map(function(a){return (a.qtd>0?"+":"")+a.qtd;}).join(", ")+").</b> Ele precisa ser aprovado ou recusado antes de uma nova conferência.</div>":"")+
+    (x.inv
     ?('<div class="note"><b>Vieram marcadas as séries contadas no inventário nº '+
       esc(String(x.inv.numero))+"</b>, de "+esc(dataBR(String(x.inv.fechadoEm||"").slice(0,10)))+
       " — a contagem física é o que vale. Confira a etiqueta de cada caixa antes de confirmar.</div>")
-    :'<div class="note warn"><b>Este estoque não tem inventário fechado deste produto.</b> Nenhuma série veio marcada: marque as que estão na prateleira.</div>';
+    :'<div class="note warn"><b>Este estoque não tem inventário fechado deste produto.</b> Nenhuma série veio marcada: marque as que estão na prateleira.</div>')+
+    '<div class="note"><b>No estoque ficam só as séries marcadas.</b> As outras saem da conta dele na hora.</div>';
   var h='<table class="tb"><thead><tr><th>Está na prateleira</th><th>Série</th>'+
     "<th>O que o sistema achou</th><th>O que vai acontecer</th></tr></thead><tbody>";
   x.itens.forEach(function(i,ix){
     var de=i.destino,aco="",cor="";
     if(i.marcada){aco="fica em estoque";cor="p-ok";}
-    else if(de.k==="aguardando"){aco="NÃO baixa — venda aguardando aprovação";cor="p-warn";}
-    else if(de.k==="vendida"){aco="marcar como vendida";cor="p-acc";}
-    else if(de.k==="parecida"){
-      aco='<select data-csfe="'+ix+'" aria-label="O que fazer com esta série">'+
-        '<option value="deixar"'+(i.escolha==="deixar"?" selected":"")+">deixar como está — vou conferir a etiqueta</option>"+
-        '<option value="baixar"'+(i.escolha==="baixar"?" selected":"")+">baixar: "+esc(MOTIVO_SEM_ID)+"</option></select>";
-      cor="p-warn";
-    }
-    else aco="baixar: "+MOTIVO_SEM_ID;
+    else if(de.k==="aguardando"){aco="sai do estoque: venda aguardando aprovação (vai para o cliente na aprovação)";cor="p-warn";}
+    else if(de.k==="vendida"){aco="sai do estoque: vai para o cliente";cor="p-acc";}
+    else if(de.k==="parecida"){aco="sai do estoque: vai para \"conferir a etiqueta\"";cor="p-warn";}
+    else aco="sai do estoque: baixada — "+MOTIVO_SEM_ID;
     h+="<tr><td><input type=\"checkbox\" data-csfm=\""+ix+'" '+(i.marcada?"checked":"")+
       ' aria-label="A série '+esc(i.d.serie||"")+' está na prateleira"></td>'+
       "<td><code>"+esc(i.d.serie||"")+"</code>"+
       (emprestimoDaSerie(i.d)?' <span class="pill p-mut">empréstimo nº '+esc(String(emprestimoDaSerie(i.d).numero))+"</span>":"")+"</td>"+
       '<td class="t-sub">'+esc(de.texto||"")+"</td>"+
-      '<td><span class="pill '+(cor||"p-mut")+'">'+(de.k==="parecida"&&!i.marcada?aco:esc(aco))+"</span></td></tr>";
+      '<td><span class="pill '+(cor||"p-mut")+'">'+esc(aco)+"</span></td></tr>";
   });
   $("csf_lista").innerHTML=h+"</tbody></table>";
-  var baixar=x.itens.filter(function(i){return !i.marcada&&(i.destino.k==="semid"||(i.destino.k==="parecida"&&i.escolha==="baixar"));}).length;
-  var vend=x.itens.filter(function(i){return !i.marcada&&i.destino.k==="vendida";}).length;
-  var seg=x.itens.filter(function(i){return !i.marcada&&(i.destino.k==="aguardando"||(i.destino.k==="parecida"&&i.escolha==="deixar"));}).length;
-  var passa=marc<=x.saldo;
-  $("csf_resumo").innerHTML='<div class="note '+(passa?"":"crit")+'"><b>'+marc+" marcada(s) para "+
-    x.saldo+(x.saldo===1?" unidade":" unidades")+".</b>"+
-    (passa?"":" Não dá para confirmar mais séries na prateleira do que unidades no saldo: desmarque "+(marc-x.saldo)+".")+
-    "<br>Ao confirmar: "+vend+" marcada(s) como vendida, "+baixar+" baixada(s) e "+seg+" sem mexer."+
-    " O saldo e a quantidade não mudam, e nada é apagado.</div>";
-  $("csf_ok").disabled=!passa;
+  var r=contaConferenciaSeries(x);
+  var ajTxt=r.ajuste
+    ?("<b>Ajuste de quantidade que será pedido: "+(r.ajuste>0?"+":"")+r.ajuste+"</b> — só vale com a aprovação do Administrador.")
+    :"Sem ajuste de quantidade: o saldo já bate com as séries.";
+  $("csf_resumo").innerHTML='<div class="note"><b>Ao confirmar:</b> '+r.fica+" fica"+(r.fica===1?"":"m")+" no estoque · "+
+    r.cliente+" para o cliente · "+r.aguard+" para venda aguardando aprovação · "+
+    r.etiq+" para \"conferir a etiqueta\" · "+r.baixa+" baixada"+(r.baixa===1?"":"s")+
+    (x.jaFora?(" · "+x.jaFora+" já tinha"+(x.jaFora===1?"":"m")+" saído em venda aguardando aprovação"):"")+
+    ".<br>"+ajTxt+" Nenhuma série é apagada e ninguém é cobrado por elas.</div>";
+  $("csf_ok").disabled=!!pend.length;
   Array.prototype.forEach.call($("csf_lista").querySelectorAll("[data-csfm]"),function(c){
     c.onchange=function(){x.itens[+c.getAttribute("data-csfm")].marcada=c.checked;pintarConferenciaSeries();};});
-  Array.prototype.forEach.call($("csf_lista").querySelectorAll("[data-csfe]"),function(s){
-    s.onchange=function(){x.itens[+s.getAttribute("data-csfe")].escolha=s.value;pintarConferenciaSeries();};});
 }
 function confirmarConferenciaSeries(){return travaSalvar("confirmarConferenciaSeries",confirmarConferenciaSeries__corpo,this,arguments);}
 async function confirmarConferenciaSeries__corpo(){
   var x=CSF;
   if(!x)return false;
   if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador conferem séries.");return false;}
-  var marc=x.itens.filter(function(i){return i.marcada;}).length;
-  if(marc>x.saldo){
-    $("csf_aviso").innerHTML='<div class="note crit">Há mais séries marcadas do que unidades no saldo. Desmacar '+(marc-x.saldo)+" antes de confirmar.</div>";
+  try{await carregarAjustesQtd();}catch(eA){}
+  if(ajustesQtdPendentes(x.pid,x.loc).length){
+    $("csf_aviso").innerHTML='<div class="note crit">Já há um ajuste de quantidade deste produto neste estoque aguardando o Administrador. Nada foi gravado.</div>';
     return false;}
-  var fazer=x.itens.filter(function(i){
-    if(i.marcada)return false;
-    if(i.destino.k==="vendida")return true;
-    if(i.destino.k==="semid")return true;
-    return i.destino.k==="parecida"&&i.escolha==="baixar";
+  /* a conta de novo, com o saldo e as séries de agora (outra pessoa pode ter mexido) */
+  try{x.saldo=+saldoEm(x.pid,x.loc)||0;}catch(eS){}
+  x.jaFora=seriesAguardNoLocal(x.pid,x.loc).length;
+  var vivas=x.itens.filter(function(i){return i.d.situacao==="estoque"&&i.d.local===x.loc;});
+  if(vivas.length!==x.itens.length){
+    $("csf_aviso").innerHTML='<div class="note crit">Alguma série deste estoque mudou enquanto a janela estava aberta. Feche e abra a conferência de novo.</div>';
+    return false;}
+  var r=contaConferenciaSeries(x);
+  var sai=x.itens.filter(function(i){return !i.marcada;});
+  if(!sai.length&&!r.ajuste){
+    $("csf_aviso").innerHTML='<div class="note">Nada a mudar: todas as séries ficam e o saldo já bate.</div>';
+    return false;}
+  var confId="csf-"+uid(),origem="Conferência de séries",lista=[],pares=[];
+  sai.forEach(function(i){
+    var c=copiaReg(i.d),de=i.destino,para="baixada",txt="";
+    if(de.k==="vendida"){mudarSerieVendida(c,de.pedido,de.equip,origem);para="cliente";
+      txt=(de.pedido?"pedido "+(de.pedido.numero||"")+" · ":"")+((de.pedido&&de.pedido.cliente)||(de.equip&&de.equip.cliente)||"");}
+    else if(de.k==="aguardando"){mudarSerieParaAguard(c,de.pedido,origem);para="aguardando";
+      txt="pedido "+(de.pedido.numero||"")+(de.pedido.cliente?" · "+de.pedido.cliente:"");}
+    else if(de.k==="parecida"){mudarSerieParaEtiqueta(c,de.parecida,origem);para="etiqueta";
+      txt="parecida com "+(de.parecida.serie||"");}
+    else mudarSerieBaixada(c,origem);
+    marcaRetiradaConf(c,x.loc,para,txt,confId);
+    lista.push({colecao:"series",obj:c});pares.push({d:i.d,c:c});
   });
-  if(!fazer.length){
-    $("csf_aviso").innerHTML='<div class="note">Nada a mudar: todas as séries ficam como estão.</div>';
-    return false;}
-  var feitas=0,erro="";
-  for(var k=0;k<fazer.length;k++){
-    var i=fazer[k];
-    try{
-      if(i.destino.k==="vendida")await marcarSerieVendida(i.d,i.destino.pedido,i.destino.equip,"Conferência de séries");
-      else await baixarSerieSemId(i.d,"Conferência de séries");
-      feitas++;
-    }catch(e){erro=(e&&e.message)||String(e);break;}
+  var aj=null;
+  if(r.ajuste){
+    aj=novoAjusteQtd(x.pid,x.loc,r.ajuste,"Conferência de séries",
+      {tipo:"conferencia",confId:confId,marcadas:r.fica,saldo:x.saldo,aguardando:r.aguard+(x.jaFora||0)});
+    lista.push({colecao:"ajustesqtd",obj:aj});
   }
-  if(erro){
-    $("csf_aviso").innerHTML='<div class="note crit"><b>'+feitas+" série(s) gravada(s) e a seguinte NÃO: </b>"+
-      esc(erro)+" Nada mais foi mexido — confira a lista e tente de novo.</div>";
-    pintarConferenciaSeries();
-    try{esquecerReservaSerie();}catch(e2){}
+  /* tudo numa gravação só: ou muda tudo, ou nada */
+  try{await gravaJuntosConf(lista);}
+  catch(e){
+    avisarRecusaBanco("csf_aviso",e,"Nada foi mexido — as séries e o saldo continuam como estavam.");
     return false;}
+  pares.forEach(function(p){voltarReg(p.d,p.c);});
+  if(aj)ajustesQtd.push(aj);
   $("serConfModal").hidden=true;CSF=null;
   try{esquecerReservaSerie();}catch(e3){}
-  toast(feitas+" série(s) conferida(s). O saldo não mudou.");
+  toast(sai.length+" série(s) saíram do estoque"+(aj?(" · ajuste "+(aj.qtd>0?"+":"")+aj.qtd+" aguardando o Administrador"):"")+".");
   try{pintarSeriesDoSaldo();renderEstSaldo();}catch(eR){}
   try{renderPendSerie();}catch(eP){}
   return true;
@@ -39881,6 +40378,34 @@ function fecharPendSerieJanela(){
   SPJ.pend=null;SPJ.acao="";
 }
 function acaoPendSerie(a,x){
+  /* ===== v704: conferir a etiqueta, venda que caiu e ajuste de quantidade ===== */
+  if(a==="devolver"||a==="ligaretiq"||a==="baixaretiq"||a==="baixarcaiu"){
+    if(!podeInformarSeries()){toast("Só o almoxarifado, o Gerente e o Administrador mexem nas séries.");return;}
+    var dV=(seriesCad||[]).filter(function(y){return y.id===x.serieId;})[0];
+    if(!dV){toast("Esta série não está mais na lista. Abra a tela de novo.");return;}
+    var sv="<code>"+esc(dV.serie||"")+"</code>";
+    if(a==="devolver")pedirMotivoSerie("Devolver ao estoque","A série "+sv+" volta para o "+esc(nomeEstoqueInv((dV.retiradaConf||{}).de||dV.local||""))+
+      (dV.situacao===SIT_VENDA_AGUARD?". Ela nunca saiu da conta do saldo: volta sem ajuste.":
+        ". Junto nasce o pedido de ajuste de quantidade +1, que só vale com a aprovação do Administrador."),
+      "Devolver ao estoque",function(mt){return devolverSerieRetirada(dV.id,mt);});
+    else if(a==="ligaretiq")pedirMotivoSerie("Ligar ao cliente","A série "+sv+" é a do cliente "+esc((dV.parecida||{}).cliente||"")+
+      " — a anotada era "+esc((dV.parecida||{}).serie||"")+". Confira a etiqueta antes.","Ligar",function(mt){return ligarSerieEtiqueta(dV.id,mt);});
+    else if(a==="baixaretiq")pedirMotivoSerie("Baixar a série","A série "+sv+" fica baixada: "+esc(MOTIVO_SEM_ID)+".","Baixar",function(mt){return baixarSerieEtiqueta(dV.id,mt);});
+    else pedirMotivoSerie("Baixar a série","A série "+sv+" fica baixada e nasce o pedido de ajuste −1 (ela ainda estava no saldo), que só vale com a aprovação do Administrador.",
+      "Baixar",function(mt){return baixarSerieVendaCaiu(dV.id,mt);});
+    return;
+  }
+  if(a==="aprovaraj"){
+    if(!podeAprovarAjusteQtd()){toast("Só o Administrador aprova o ajuste de quantidade.");return;}
+    if(!confirm("Lançar o ajuste de quantidade de "+(x.dif>0?"+":"")+x.dif+" em "+(x.produto||"")+" ("+(x.onde||"")+")?"))return;
+    decidirAjusteQtd(x.ajusteId,true);return;
+  }
+  if(a==="recusaraj"){
+    if(!podeAprovarAjusteQtd()){toast("Só o Administrador recusa o ajuste de quantidade.");return;}
+    pedirMotivoSerie("Recusar o ajuste","O ajuste de "+(x.dif>0?"+":"")+x.dif+" não é lançado e o aviso da quantidade volta.","Recusar",
+      function(mt){return decidirAjusteQtd(x.ajusteId,false,mt);});
+    return;
+  }
   if(a==="pedido"){
     var p=(pedidos||[]).filter(function(y){return y.id===x.pedidoId;})[0];
     if(!p){toast("O pedido não está mais na lista.");return;}
@@ -40071,8 +40596,11 @@ window.__pendSerieOkMF=function(){return confirmarPendSerie__corpo();};
 /* ---------- a tela das pendências de série (v644) ---------- */
 var SP_CATS=[["tudo","Todas"],["venda","Venda"],["etiqueta","Etiqueta"],
   ["parada","Série parada"],["qtd","Quantidade não bate"],["ainformar","Série a informar"],
-  ["naoachada","Não achada no inventário"]];
+  ["naoachada","Não achada no inventário"],["confetiq","Conferir a etiqueta"],
+  ["vendacaiu","Venda que caiu"],["ajusteqtd","Ajuste de quantidade"]];
 function ligarPendSerie(){
+  var br=$("spRetiradas");
+  if(br&&!br.__ligado){br.__ligado=true;br.onclick=function(){abrirRetiradas();};}
   var b=$("spBusca");
   if(b&&!b.__ligado){
     b.__ligado=true;
@@ -40108,6 +40636,8 @@ function renderPendSerie(){
       return '<option value="'+esc(l)+'">'+esc(nomeEstoqueInv(l))+"</option>";}).join("");
     sel.value=SERPEND.est||"";
   }
+  /* v704: o pedido de ajuste de quantidade mora na coleção própria — lida uma vez */
+  if(!ajQtdLido&&!ajQtdLendo)carregarAjustesQtd().then(function(){try{renderPendSerie();}catch(e){}}).catch(function(){});
   var todas=pendenciasDeSerie(),L=pendSerieFiltradas();
   /* os quatro cartões de cima */
   var n7=todas.filter(function(x){return (x.dias||0)>=7;}).length;
@@ -40144,15 +40674,32 @@ function renderPendSerie(){
 var SP_NOMES={venda:"Venda com série de outro estoque",etiqueta:"Etiqueta fora do cadastro",
   parada:"Série parada depois da venda",qtd:"Quantidade não bate",
   naoachada:"Série não encontrada no inventário",
-  ainformar:"Venda aprovada com série a informar"};
+  ainformar:"Venda aprovada com série a informar",
+  confetiq:"Série para conferir a etiqueta",vendacaiu:"Série de venda que caiu",
+  ajusteqtd:"Ajuste de quantidade aguardando o Administrador"};
 function cartaoPendSerie(x){
   var grave=(x.tipo==="qtd"||x.tipo==="parada"||(x.dias||0)>=7);
   var cor=grave?"var(--crit)":"var(--warn)";
   var b=[];
   if(x.tipo==="qtd"&&x.dif>0)b.push(["cadastrar","Cadastrar a série"]);
-  if(x.serie&&x.tipo!=="etiqueta")b.push(["mover","Passar a série para outro estoque"]);
+  var novo704=(x.tipo==="confetiq"||x.tipo==="vendacaiu"||x.tipo==="ajusteqtd");
+  if(x.serie&&x.tipo!=="etiqueta"&&!novo704)b.push(["mover","Passar a série para outro estoque"]);
   if(x.tipo==="etiqueta")b.push(["cadastrar","Cadastrar a série"]);
-  if(x.serie&&(x.equipId||x.clienteId))b.push(["cliente","Pôr no aparelho do cliente"]);
+  if(x.serie&&(x.equipId||x.clienteId)&&!novo704)b.push(["cliente","Pôr no aparelho do cliente"]);
+  /* v704: os caminhos das listas novas */
+  if(x.tipo==="confetiq"){
+    b.push(["ligaretiq","É a do cliente: ligar"]);
+    b.push(["devolver","Devolver ao estoque"]);
+    b.push(["baixaretiq","Baixar a série"]);
+  }
+  else if(x.tipo==="vendacaiu"){
+    b.push(["devolver","Devolver ao estoque"]);
+    b.push(["baixarcaiu","Baixar a série"]);
+  }
+  else if(x.tipo==="ajusteqtd"){
+    if(podeAprovarAjusteQtd()){b.push(["aprovaraj","Aprovar o ajuste"]);b.push(["recusaraj","Recusar"]);}
+  }
+  else
   /* v648: a série que ainda não existe não se "confere" — ela se informa */
   if(x.tipo==="ainformar")b.push(["informar","Informar a série"]);
   /* v666: a série que o inventário não achou tem os três caminhos dele */
@@ -66612,17 +67159,43 @@ async function devolverEmprestimo__corpo(id,dados){
     if(q<=0){erro=erro||"Este produto já foi devolvido ou acertado.";return;}
     var disp=saldoEmpresaEmp(i.pid,localSai,quem);
     if(disp<q){erro=erro||("O "+nomeLocal(localSai)+" da "+nomeLojaId(quem)+" tem "+disp+" de "+(it.nome||"")+".");return;}
-    dev.itens.push({pid:i.pid,qtd:q,series:(i.series||[]).slice()});
+    /* v704 (regra dele): produto que pede série volta COM a série de cada unidade, escolhida entre
+       as que estão no estoque de onde sai (pode ser outra que não a emprestada). Sem todas, não grava. */
+    var serOk=[];
+    if(controlaSeriePid(i.pid)){
+      var vistasS={};
+      (i.series||[]).forEach(function(sn){
+        var nS=normSerie(sn);if(!nS)return;
+        if(vistasS[nS]&&!serieRepetivel(nS)){erro=erro||("A série "+sn+" foi escolhida duas vezes.");return;}
+        vistasS[nS]=1;
+        var dS=seriesDaLojaEmp(quem).filter(function(x){return x&&x.loja===quem&&x.produtoId===i.pid&&x.serieNorm===nS&&
+          x.situacao==="estoque"&&x.local===localSai&&!serOk.some(function(o){return o.id===x.id;});})[0];
+        if(!dS){erro=erro||("A série "+sn+" não está no "+nomeLocal(localSai)+" da "+nomeLojaId(quem)+".");return;}
+        if(quem===lojaAtual&&serieOcupada(nS)){erro=erro||("A série "+sn+" está reservada num pedido.");return;}
+        serOk.push(dS);
+      });
+      if(!erro&&serOk.length!==q){
+        erro="Escolha a série de cada unidade de "+(it.nome||"")+": "+q+(q===1?" unidade":" unidades")+" e "+
+          serOk.length+(serOk.length===1?" série escolhida":" séries escolhidas")+". Nada foi gravado.";return;}
+    }
+    if(erro)return;
+    dev.itens.push({pid:i.pid,qtd:q,series:serOk.length?serOk.map(function(x){return x.serie||x.serieNorm;}):(i.series||[]).slice()});
     lista.push({colecao:"movest",obj:movEmprestimo("dev-"+e.id+"-"+(e.devolucoes||[]).length+"-s"+ix,quem,i.pid,q,localSai,"emprestimo:"+paraQuem,doc,
       "Devolução para a "+nomeLojaId(paraQuem),(i.series||[])[0]||"")});
     lista.push({colecao:"movest",obj:movEmprestimo("dev-"+e.id+"-"+(e.devolucoes||[]).length+"-e"+ix,paraQuem,i.pid,q,"emprestimo:"+quem,localEntra,doc,
       "Devolução vinda da "+nomeLojaId(quem),(i.series||[])[0]||"")});
-    (i.series||[]).forEach(function(sn){
-      var dc=seriesDaLojaEmp(quem).filter(function(x){return x.serieNorm===normSerie(sn);})[0];
-      if(!dc)return;
+    /* v704: a série muda de empresa e de lugar NA MESMA gravação da quantidade, com histórico nas duas pontas */
+    var paraMover=serOk.length?serOk:(i.series||[]).map(function(sn){
+      return seriesDaLojaEmp(quem).filter(function(x){return x&&x.loja===quem&&x.produtoId===i.pid&&x.serieNorm===normSerie(sn);})[0];
+    }).filter(Boolean);
+    paraMover.forEach(function(dc){
       var c2=copiaReg(dc);
-      c2.loja=paraQuem;c2.local=localEntra;
-      c2.hist=(c2.hist||[]).concat([{texto:doc+": voltou para a "+nomeLojaId(paraQuem),por:usuarioAtual,quando:agoraCarimbo()}]);
+      c2.loja=paraQuem;c2.local=localEntra;c2.situacao="estoque";
+      if(c2.reservada)delete c2.reservada;
+      c2.em=new Date().toISOString();c2.por=usuarioAtual;
+      var tx=doc+": saiu do "+nomeLocal(localSai)+" da "+nomeLojaId(quem)+" e voltou para o "+nomeLocal(localEntra)+" da "+nomeLojaId(paraQuem);
+      c2.hist=(c2.hist||[]).concat([{texto:tx,por:usuarioAtual,quando:agoraCarimbo()}]);
+      c2.historico=(c2.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,texto:tx}]);
       serDocs.push({orig:dc,novo:c2});
       lista.push({colecao:"series",obj:c2});
     });
@@ -66846,7 +67419,7 @@ function abrirDevolverDaNota(lista){
             '<select id="dvn_l'+ix+'" data-dvnl="'+esc(x.pid)+'">'+
             locaisDaLoja((emp.de||{}).loja).map(function(l){return '<option value="'+esc(l)+'"'+(l===(emp.de||{}).local?" selected":"")+">"+esc(nomeLocal(l))+"</option>";}).join("")+
             "</select></div></div>"+
-          (serie?'<div class="fld"><label for="dvn_s'+ix+'">Séries que voltam (as que acabaram de entrar)</label>'+
+          (serie?'<div class="fld"><label for="dvn_s'+ix+'">Séries que voltam — uma para cada unidade (as que acabaram de entrar)</label>'+
             '<select id="dvn_s'+ix+'" data-dvns="'+esc(x.pid)+'" multiple size="'+Math.min(5,Math.max(2,livres.length||2))+'">'+
             livres.map(function(d){return '<option value="'+esc(d.serieNorm)+'">'+esc(d.serie||d.serieNorm)+"</option>";}).join("")+
             "</select></div>":"")+"</div>";
@@ -67056,7 +67629,7 @@ function abrirDevolucaoEmp(id){
             " há "+saldoEmpresaEmp(it.pid,est.localSai,quem)+"</div>"+
           '<div class="fld"><label for="empd_q'+ix+'">Quantas voltam agora</label>'+
             '<input type="number" min="0" max="'+dev+'" id="empd_q'+ix+'" data-empdq="'+esc(it.pid)+'" value="'+q+'"></div>'+
-          (serie?'<div class="fld"><label for="empd_s'+ix+'">Séries que voltam (pode ser outra)</label>'+
+          (serie?'<div class="fld"><label for="empd_s'+ix+'">Séries que voltam — uma para cada unidade (pode ser outra que não a emprestada)</label>'+
             '<select id="empd_s'+ix+'" data-empds="'+esc(it.pid)+'" multiple size="'+Math.min(5,Math.max(2,livres.length||2))+'">'+
             livres.map(function(d){return '<option value="'+esc(d.serieNorm)+'">'+esc(d.serie||d.serieNorm)+"</option>";}).join("")+
             "</select></div>":"")+"</div>";
