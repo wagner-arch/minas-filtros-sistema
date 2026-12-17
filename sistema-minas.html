@@ -3865,6 +3865,8 @@ img{max-width:100%}
             </div>
             <p class="help" id="r_motivo" hidden></p>
             <div id="v_alerta"></div>
+            <!-- v700: o pedido guardado sozinho na recusa do Finalizar e a venda que mudou depois da assinatura -->
+            <div id="v_rascAviso"></div>
             <div class="actions">
               <button class="btn" type="button" id="v_salvar">Finalizar pedido</button>
               <button class="btn ghost" type="button" id="v_rascunho2">Salvar e continuar depois</button>
@@ -11068,6 +11070,27 @@ img{max-width:100%}
       <button class="btn" type="button" id="ti_novo">Estoque do novo instalador</button>
       <button class="btn ghost" type="button" id="ti_loja">Estoque da Loja</button>
       <button class="btn mut" type="button" id="ti_cancelar">Cancelar a troca do instalador</button>
+    </div>
+  </div>
+</div>
+<!-- v700: item com o estoque escolhido à mão, quando muda quem instala ou quem vende — nada muda sozinho -->
+<div class="modal" id="amaoModal" hidden>
+  <div class="box">
+    <h3>Estoque escolhido à mão</h3>
+    <div id="am_txt"></div>
+    <div class="actions">
+      <button class="btn" type="button" id="am_pronto">Pronto</button>
+    </div>
+  </div>
+</div>
+<!-- v700: o cliente já tem uma venda guardada pela metade -->
+<div class="modal" id="rascRepModal" hidden>
+  <div class="box">
+    <h3>Venda já guardada</h3>
+    <div class="note warn" id="rr_txt"></div>
+    <div class="actions">
+      <button class="btn" type="button" id="rr_continuar">Continuar a guardada</button>
+      <button class="btn ghost" type="button" id="rr_outra">Começar outra</button>
     </div>
   </div>
 </div>
@@ -21087,7 +21110,9 @@ function addItem(){
       if(estAuto)continue;
       /* v595: a origem foi ESCOLHIDA (não é o padrão) — fica marcada, para a troca do
          instalador não mexer nela e para o histórico do pedido dizer de onde saiu */
-      if(locEst!==estoquePadraoVenda())itA.estEscolhido=true;
+      /* v700 (regra dele, 17/12): escolher o estoque ANTES de adicionar é escolha à mão, mesmo
+         quando é o mesmo do padrão — o item herda a escolha e nunca é tratado como "Automático" */
+      itA.estEscolhido=true;
     }else
     /* "meu estoque" não grava nada: o item segue o responsável da venda, como sempre */
     if(locEst===localVendaForm())continue;
@@ -22931,6 +22956,8 @@ function calcular(){
         pillNegItem(i)+
         /* de qual estoque este item sai, e se ainda espera autorização (23/10) */
         seloEstoqueItem(i)+
+        /* v700: escolher o estoque no item depois de adicionar */
+        htmlEstoqueDoItem(i,idx)+
         /* v605: SOB ENCOMENDA — o item é vendido antes de chegar da fábrica */
         (ehEncomenda(i)?" "+pillEnc(i):"")+
         /* v611 (pedido dele): a encomenda se escolhe ANTES de adicionar, no campo "Sai de qual
@@ -23094,6 +23121,9 @@ function calcular(){
   }
   /* v605: marcar e desmarcar "Sob encomenda" — só mexe no item; quem grava é o pedido, então
      funciona igual no modo sem internet */
+  /* v700: o estoque escolhido no item */
+  Array.prototype.forEach.call(tb.querySelectorAll("[data-iest]"),function(sl){sl.onchange=function(){
+    escolherEstoqueDoItem(+sl.getAttribute("data-iest"),sl.value);};});
   Array.prototype.forEach.call(tb.querySelectorAll("[data-encmk]"),function(b){b.onclick=function(){
     var it=itens[+b.getAttribute("data-encmk")];if(!it)return;
     var liga=!ehEncomenda(it);
@@ -23816,11 +23846,12 @@ function recusaSeriesDaVenda(lista,pedAntes,pedidoId){
     if(!loc)return;                      /* sem estoque de origem não há lista para conferir */
     seriesDoItem(i).forEach(function(s){
       var rz=recusaSerieEscolhidaVenda(s,i.pid,loc,pedidoId||"");
-      if(rz)ruins.push(String(s)+" — "+rz);
+      if(rz)ruins.push(rz);
     });
   });
   if(!ruins.length)return "";
-  return "A série é escolhida na lista do estoque de onde o produto sai: "+ruins.join(" · ");
+  /* v700: a mensagem já diz a série, onde procurou e onde ela está */
+  return ruins.join(" · ");
 }
 window.__recusaSeriesVendaMF=function(l,pa,pid){return recusaSeriesDaVenda(l,pa,pid);};
 window.__localSerieItemMF=function(i){return localDaSerieItemVenda(i);};
@@ -24045,6 +24076,16 @@ function faltaManutNaVenda(){
 }
 window.__faltaManutMF=function(){return faltaManutNaVenda();};
 async function salvarPedido(){
+  /* v700: tocar de novo enquanto grava não é recusa — nada é guardado por cima */
+  var ocupadoSP=!!(salvandoPedidoEm&&Date.now()-salvandoPedidoEm<90000);
+  var resSP,erroSP=null;
+  try{resSP=await salvarPedidoTentar();}catch(eSP){erroSP=eSP;}
+  /* gravou: a tela foi limpa (sem assinatura, sem itens) e não há o que guardar */
+  if(!ocupadoSP){try{await guardarRascunhoNaRecusa();}catch(eGr){console.warn("guardar na recusa",eGr);}}
+  if(erroSP)throw erroSP;
+  return resSP;
+}
+async function salvarPedidoTentar(){
   if(salvandoPedidoEm&&Date.now()-salvandoPedidoEm<90000){
     toast("O pedido já está sendo gravado — aguarde um instante.");return null;}
   var fMan=faltaManutNaVenda();
@@ -24645,7 +24686,7 @@ async function salvarPedidoAgora(){
     /* v553: venda com pendência */
     comPendencia:pendVendaForm().tem,pendencia:pendVendaForm().texto,
     pendenciaPor:pendVendaForm().tem?usuarioAtual:"",pendenciaEm:pendVendaForm().tem?new Date().toISOString():"",/* v514: "assinado" só quando há assinatura de verdade (antes ia true sempre) */
-    anexos:anexados,arquivos:arquivos,assinaturaImg:assinaturaParaDoc(),
+    anexos:anexados,arquivos:arquivos,assinaturaImg:assinaturaDaVendaAtual(),
     /* cliente de teste: a marca é COPIADA para dentro do pedido agora, e é ela que vale
        daqui para a frente (v376) */
     teste:marcaTeste(cli)||undefined,
@@ -24659,7 +24700,13 @@ async function salvarPedidoAgora(){
   /* v606: venda sob encomenda paga com sinal — o que falta vira o saldo da encomenda */
   ped.sinalEnc=!!(sinalLigadoVenda()&&r.dif>0.009);
   /* v684: imagem, marca, quando e quem gravados juntos */
-  if(!marcarAssinaturaPedido(ped,ped.assinaturaImg,usuarioAtual)){ped.assinaturaImg="";ped.assinado=false;}
+  if(!marcarAssinaturaPedido(ped,ped.assinaturaImg,(assinaturaColhida&&assinaturaColhida.por)||usuarioAtual,
+      (assinaturaColhida&&assinaturaColhida.em)||undefined)){ped.assinaturaImg="";ped.assinado=false;}
+  /* v700: a venda mudou depois que o cliente assinou — a mesma marca de sempre, e o aviso */
+  var assMudouV=null;
+  try{if(ped.assinaturaImg)assMudouV=assinaturaMudou();}catch(eAm){assMudouV=null;}
+  if(assMudouV)ped.alteradaAposAssinatura={quando:agoraCarimbo(),por:usuarioAtual,de:assMudouV.de,para:+ped.total||assMudouV.para,
+    motivo:"a venda mudou depois da assinatura (itens, valores ou formas de pagamento)"};
   /* v517: quem pagou o frete (o pedido antigo, sem o campo, vale como "cliente") e, a partir de
      hoje, o frete fica fora da meta de faturamento (freteForaMeta) */
   ped.fretePagoPor=freteLojaVenda()>0?"loja":((+ped.frete||0)>0?"cliente":"");
@@ -24957,6 +25004,7 @@ async function salvarPedidoAgora(){
         : (ped.sucataTroca&&ped.sucataTroca.entrouEm?"Sucata da troca no estoque de "+ped.sucataTroca.quem+". Transfira para o almoxarifado amanhã (Meu Estoque › Devolver).":""));
     if(msgSuc)setTimeout(function(){toast(msgSuc);},errSuc?1200:4200);
   }
+  if(assMudouV)setTimeout(function(){toast(MSG_ASS_MUDOU+" (pedido "+ped.numero+").");},3200);   /* v700 */
   /* finalizou a venda: janela com "Enviar Pedido Venda para cliente via WhatsApp" */
   abrirVendaOk(ped);
 }
@@ -25671,27 +25719,60 @@ function montarRascunho(){
   r.total=(itens||[]).reduce(function(a,i){return a+(+i.valor||0)*(i.qtd||1);},0);
   /* o plano informado pelo vendedor ainda não foi gravado no purificador: vai junto (29/10) */
   r.planoInfPend=JSON.parse(JSON.stringify(planoInfPend||{}));r.planoNaoPend=JSON.parse(JSON.stringify(planoNaoPend||{}));
+  /* v700: a assinatura vai junto — imagem, quem colheu, quando e a foto do que foi assinado.
+     Sem assinatura no quadro (o Limpar), o rascunho fica sem ela. */
+  var imgR="";try{imgR=assinaturaFeita?assinaturaDaVendaAtual():"";}catch(eIr){imgR="";}
+  if(imgAssinaturaValida(imgR)){
+    r.assinaturaImg=imgR;
+    r.assinadoPor=(assinaturaColhida&&assinaturaColhida.por)||r.assinadoPor||usuarioAtual;
+    r.assinadoEm=(assinaturaColhida&&assinaturaColhida.em)||r.assinadoEm||agoraCarimbo();
+    r.assinaturaFoto=assinaturaFoto?JSON.parse(JSON.stringify(assinaturaFoto)):null;
+  }else{delete r.assinaturaImg;delete r.assinadoPor;delete r.assinadoEm;delete r.assinaturaFoto;}
   r.salvoEm=agoraCarimbo();r.salvoPor=usuarioAtual;
   return r;
 }
 /* toque duplo nunca grava duas vezes (30/10) */
 function salvarRascunhoVenda(){return travaSalvar("salvarRascunhoVenda",salvarRascunhoVenda__corpo,this,arguments);}
-async function salvarRascunhoVenda__corpo(){
-  if(vendaSemOrigem()){toast("Esta venda precisa nascer de um atendimento ou de uma atividade.");return;}
+async function salvarRascunhoVenda__corpo(opc){
+  /* v700: opc.quieto = guardado sozinho na recusa do Finalizar; quem chamou dá o aviso */
+  var quieto=!!(opc&&opc.quieto===true);
+  if(vendaSemOrigem()){if(!quieto)toast("Esta venda precisa nascer de um atendimento ou de uma atividade.");return false;}
   var c=clienteDaVenda();
-  if(!c){toast("Escolha o cliente antes de guardar o pedido.");irEtapa(1);return;}
+  if(!c){if(!quieto){toast("Escolha o cliente antes de guardar o pedido.");irEtapa(1);}return false;}
+  var antesR=rascunhoAberto?JSON.parse(JSON.stringify(rascunhoAberto)):null;
   var r=montarRascunho(),novo=!rascunhoAberto;
   if(novo)rascunhos.push(r);
   /* v514: gravaConf — a "grava" engolia a falha e a tela dizia "guardado" sem ter guardado */
   try{await gravaConf("rascunhos",r);}
   catch(e){
     if(novo){var kR=rascunhos.indexOf(r);if(kR>=0)rascunhos.splice(kR,1);}
-    toast(RECUSA_BANCO+" O pedido continua na tela. (Motivo: "+motivoBanco(e)+")");return;
+    else if(antesR){Object.keys(r).forEach(function(k){if(!(k in antesR))delete r[k];});Object.assign(r,antesR);}
+    if(!quieto)toast(RECUSA_BANCO+" O pedido continua na tela. (Motivo: "+motivoBanco(e)+")");return false;
   }
   rascunhoAberto=r;
   try{renderPedidos();}catch(e2){}
-  toast("Pedido de "+(r.cliente||"cliente")+" guardado como Incompleto. Ele está em Pedidos e volta de onde você parou.");
+  if(!quieto)toast("Pedido de "+(r.cliente||"cliente")+" guardado como Incompleto"+(r.assinaturaImg?", com a assinatura":"")+
+    ". Ele está em Pedidos e volta de onde você parou.");
+  return true;
 }
+/* v700: o Finalizar foi recusado (por qualquer motivo) com o cliente já tendo assinado — o pedido é
+   guardado sozinho, com a assinatura, e o aviso diz o que aconteceu. Pedido salvo sendo editado não
+   vira rascunho (ele já existe). */
+async function guardarRascunhoNaRecusa(){
+  try{if(typeof pedEditando!=="undefined"&&pedEditando)return false;}catch(eP){}
+  if(!assinaturaFeita||!itens||!itens.length)return false;
+  if(vendaSemOrigem()||!clienteDaVenda())return false;
+  var motivo="";
+  try{var tt=$("toast");if(tt&&!tt.hidden)motivo=String(tt.textContent||"").trim();}catch(eT){}
+  if(motivo===MSG_RASC_RECUSA)motivo="";
+  var ok=false;
+  try{ok=await salvarRascunhoVenda__corpo({quieto:true});}catch(eS){ok=false;}
+  if(!ok)return false;
+  avisoTelaVenda("<b>"+esc(MSG_RASC_RECUSA)+"</b>"+(motivo?"<br>Motivo: "+esc(motivo):""),"warn");
+  toast(MSG_RASC_RECUSA+(motivo?" ("+motivo+")":""));
+  return true;
+}
+window.__guardarNaRecusaMF=function(){return guardarRascunhoNaRecusa();};
 /* descartar também é marcação (30/10): a exclusão era recusada pelo banco para o vendedor */
 async function apagarRascunho(id){
   var r=rascunhos.filter(function(x){return x.id===id;})[0];if(!r)return;
@@ -25733,7 +25814,10 @@ function retomarRascunho(r){
   formas=JSON.parse(JSON.stringify(r.formas||[]));
   if(!formas.length)formas=formasIniciais();
   var c=cliPorId(r.clienteId);
+  rascunhoAberto=r;   /* v700: antes de escolher o cliente — o aviso de venda guardada não é para ela mesma */
+  RASC_REP.pular=true;
   try{if(c)escolherClienteVenda(c);}catch(e){}
+  RASC_REP.pular=false;
   try{
     if($("v_frete"))$("v_frete").value=r.frete?brMF(r.frete):"";
     freteVN=r.freteVN?JSON.parse(JSON.stringify(r.freteVN)):(r.frete?{tem:"sim",quem:"cliente",valor:+r.frete}:{tem:"",quem:"",valor:0});
@@ -25759,9 +25843,29 @@ function retomarRascunho(r){
   }catch(e2){console.warn(e2);}
   rascunhoAberto=r;
   planoInfPend=JSON.parse(JSON.stringify(r.planoInfPend||{}));planoNaoPend=JSON.parse(JSON.stringify(r.planoNaoPend||{}));
+  /* v700: a assinatura guardada volta para o quadro; sem ela, o quadro fica limpo */
+  avisoTelaVenda("");
+  try{
+    if(imgAssinaturaValida(r.assinaturaImg)){
+      desenharAssinaturaSalva(r.assinaturaImg);
+      assinaturaColhida={por:r.assinadoPor||r.salvoPor||"",em:r.assinadoEm||r.salvoEm||""};
+      assinaturaFoto=r.assinaturaFoto?JSON.parse(JSON.stringify(r.assinaturaFoto)):null;
+      var stR=$("v_sigStatus");
+      if(stR)stR.textContent="Assinatura guardada neste pedido"+(assinaturaColhida.por?" (colhida por "+assinaturaColhida.por+
+        (assinaturaColhida.em?" em "+dataHoraRasc(assinaturaColhida.em):"")+")":"")+". Para trocar, toque em Limpar e assine de novo.";
+    }else limparAssinatura();
+  }catch(eAs){console.warn("assinatura do rascunho",eAs);}
+  /* v700: o estoque escolhido à mão volta como estava — a troca de quem instala não é avisada de novo */
+  amaoVisto=chaveAMao();
   renderFormas();calcular();atualizarEtapas();
   irEtapa(r.etapa||1);
-  toast("Pedido de "+(r.cliente||"cliente")+" retomado na etapa "+(r.etapa||1)+". Finalize quando quiser.");
+  toast("Pedido de "+(r.cliente||"cliente")+" retomado na etapa "+(r.etapa||1)+(r.assinaturaImg?", com a assinatura do cliente":"")+". Finalize quando quiser.");
+  try{mostrarAssinaturaMudou();}catch(eMu){}
+}
+/* "2026-12-16 14:22" → "16/12/2026 às 14:22" */
+function dataHoraRasc(s){
+  s=String(s||"");if(!/^\d{4}-\d{2}-\d{2}/.test(s))return s;
+  return s.slice(8,10)+"/"+s.slice(5,7)+"/"+s.slice(0,4)+(s.length>=16?" às "+s.slice(11,16):"");
 }
 function limparPedido(){
   tiInstOriginal=null;tiAntes=null;tiCtx=null;
@@ -25771,6 +25875,7 @@ function limparPedido(){
   eqEndResp={};   /* a resposta de "continua instalado em…?" não passa para a venda seguinte */
   revEnderecos={};revRespondido={};   /* a venda nova nao herda as respostas da anterior (21/10, 22/10) */
   rascunhoAberto=null;   /* venda nova não continua o rascunho anterior */
+  try{if(typeof RASC_REP==="object"&&RASC_REP)RASC_REP.visto="";avisoTelaVenda("");}catch(eAv){}   /* v700 */
   itens=[];formas=formasIniciais();
   pedOrigemOrc=null;   /* venda nova não herda o orçamento da anterior (26/09) */
   /* cada venda nova começa com quem está logado nos papéis (v209): o select guardava o
@@ -25797,6 +25902,7 @@ function limparPedido(){
   limparAssinatura();renderFormas();renderAnexos();
   /* venda nova nunca herda a edição de um pedido salvo */
   try{pedEditando=null;renderBannerEdicao();}catch(e){}
+  try{amaoVisto=chaveAMao();}catch(eAm){}   /* v700 */
 }
 
 /* anexos da venda (regra do Wagner, 12/09): só DOIS campos, cada um imagem ou PDF. O arquivo fica
@@ -25964,6 +26070,65 @@ var assinaturaFeita=false;
    A edição grava então a imagem original, e não o quadro (que podia ir em branco se a imagem ainda
    não tivesse carregado). Um traço novo ou o Limpar desligam. */
 var assinaturaSoRedesenhada=false;
+/* ===== v700 (16/12, demanda dele): A ASSINATURA VAI JUNTO NO PEDIDO GUARDADO PELA METADE =====
+   assinaturaImgGuardada: a imagem que veio do rascunho (ou do pedido) e foi só redesenhada no quadro —
+   é ela que se grava, nunca o quadro (que pode ainda não ter carregado). assinaturaColhida: quem colheu
+   e quando (o primeiro traço). assinaturaFoto: o que estava na tela quando o cliente assinou — total,
+   itens (produto, quantidade, valor) e formas. Mudou depois, a tela avisa e o pedido leva a marca
+   alteradaAposAssinatura de sempre. Nada apaga a assinatura sozinho: só o Limpar. */
+var assinaturaImgGuardada="",assinaturaColhida=null,assinaturaFoto=null;
+var MSG_ASS_MUDOU="A venda mudou depois da assinatura: colha a assinatura de novo";
+var MSG_RASC_RECUSA="O pedido não foi finalizado, mas ficou guardado com a assinatura. Resolva o problema e finalize.";
+function centavosAss(v){return Math.round((+v||0)*100);}
+function totalDaTelaAss(){
+  try{var rc=calcular();if(rc&&rc.total!=null)return +rc.total||0;}catch(e){}
+  return (itens||[]).reduce(function(a,i){return a+(+i.valor||0)*(i.qtd||1);},0);
+}
+function fotoVendaAssinada(){
+  return {total:Math.round(totalDaTelaAss()*100)/100,
+    itens:(itens||[]).map(function(i){return {pid:i.pid||"",nome:i.nome||"",qtd:+(i.qtd||1),valor:Math.round((+i.valor||0)*100)/100};}),
+    formas:(formas||[]).filter(function(f){return f&&(+f.valor||0)!==0;}).map(function(f){
+      return {tipo:f.tipo||"",parc:+(f.parc||1),valor:Math.round((+f.valor||0)*100)/100};})};
+}
+function chaveFotoAss(f){
+  if(!f)return "";
+  var it=(f.itens||[]).map(function(i){return (i.pid||i.nome)+"|"+(+i.qtd||1)+"|"+centavosAss(i.valor);}).sort();
+  var fo=(f.formas||[]).map(function(x){return x.tipo+"|"+(+x.parc||1)+"|"+centavosAss(x.valor);}).sort();
+  return centavosAss(f.total)+"#"+it.join(";")+"#"+fo.join(";");
+}
+/* null = nada mudou (ou não há o que comparar); senão {de,para} com os totais */
+function assinaturaMudou(){
+  if(!assinaturaFeita||!assinaturaFoto)return null;
+  var agora=fotoVendaAssinada();
+  if(chaveFotoAss(agora)===chaveFotoAss(assinaturaFoto))return null;
+  return {de:+assinaturaFoto.total||0,para:+agora.total||0};
+}
+/* a imagem que vale agora: a guardada (só redesenhada) ou o quadro */
+function assinaturaDaVendaAtual(){
+  if(assinaturaSoRedesenhada&&assinaturaImgGuardada)return assinaturaImgGuardada;
+  return assinaturaParaDoc();
+}
+function avisoTelaVenda(html,cls){
+  var w=$("v_rascAviso");if(!w)return;
+  w.innerHTML=html?'<div class="note '+(cls||"warn")+'" style="margin-top:8px">'+html+"</div>":"";
+}
+function mostrarAssinaturaMudou(){
+  var m=assinaturaMudou();if(!m)return false;
+  avisoTelaVenda("<b>"+esc(MSG_ASS_MUDOU)+".</b> Quando assinou: "+BRL(m.de)+" · agora: "+BRL(m.para)+".","crit");
+  try{toast(MSG_ASS_MUDOU+".");}catch(e){}
+  return true;
+}
+window.__assRascMF={foto:function(){return assinaturaFoto;},mudou:function(){return assinaturaMudou();},
+  colhida:function(){return assinaturaColhida;},feita:function(){return assinaturaFeita;},
+  guardada:function(){return assinaturaImgGuardada;},
+  /* SÓ OS ROTEIROS: o mesmo que o primeiro traço do cliente no quadro faz */
+  assinar:function(){var c=$("v_sig");if(!c)return false;var x=c.getContext("2d");x.lineWidth=2.4;
+    x.strokeStyle="#000";x.beginPath();x.moveTo(20,20);x.lineTo(120,60);x.stroke();
+    assinaturaSoRedesenhada=false;
+    if(!assinaturaFeita){assinaturaFeita=true;assinaturaColhida={por:usuarioAtual,em:agoraCarimbo()};assinaturaFoto=fotoVendaAssinada();}
+    return true;},
+  limpar:function(){limparAssinatura();return true;},
+  msgMudou:MSG_ASS_MUDOU,msgRecusa:MSG_RASC_RECUSA};
 /* a assinatura vai para os documentos da venda: traço escuro sobre fundo transparente
    (no tema escuro o traço sai claro e sumiria no papel) */
 function assinaturaParaDoc(canvasId,feita){
@@ -25981,6 +26146,8 @@ function limparAssinatura(){
   var c=$("v_sig");if(!c)return;
   var x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);
   assinaturaFeita=false;assinaturaSoRedesenhada=false;$("v_sigStatus").textContent="Assine com o dedo ou com o mouse.";
+  assinaturaImgGuardada="";assinaturaColhida=null;assinaturaFoto=null;   /* v700 */
+  try{var wA=$("v_rascAviso");if(wA&&/assinatura/.test(wA.textContent||""))wA.innerHTML="";}catch(eA){}
 }
 function ligarAssinatura(){
   var c=$("v_sig");if(!c)return;
@@ -25993,7 +26160,11 @@ function ligarAssinatura(){
   function ini(e){e.preventDefault();cor();desenhando=true;var p=pos(e);x.beginPath();x.moveTo(p.x,p.y);}
   function mov(e){if(!desenhando)return;e.preventDefault();var p=pos(e);x.lineTo(p.x,p.y);x.stroke();
     assinaturaSoRedesenhada=false;
-    if(!assinaturaFeita){assinaturaFeita=true;try{atualizarEtapas();}catch(er){}$("v_sigStatus").textContent="Assinado — será replicado no Pedido, na Garantia Fiduciária e na Declaração.";}}
+    if(!assinaturaFeita){assinaturaFeita=true;
+      /* v700: quem colheu, quando, e a foto do que o cliente está assinando */
+      assinaturaColhida={por:usuarioAtual,em:agoraCarimbo()};
+      try{assinaturaFoto=fotoVendaAssinada();}catch(eF){assinaturaFoto=null;}
+      try{atualizarEtapas();}catch(er){}$("v_sigStatus").textContent="Assinado — será replicado no Pedido, na Garantia Fiduciária e na Declaração.";}}
   function fim(){desenhando=false;}
   c.addEventListener("mousedown",ini);c.addEventListener("mousemove",mov);
   window.addEventListener("mouseup",fim);
@@ -26890,6 +27061,10 @@ function itensForaDoInstalador(lista,inst){
        peça passa para o estoque de quem instala "mesmo que quem vende tenha escolhido o próprio
        estoque antes" (a v595 deixava ela parada). Estoque da Loja e almoxarifado continuam fora:
        a Loja é a exceção combinada, e o que não é permitido a revisão devolve para o padrão. */
+    /* v700 (17/12, decisão dele — opção A): o item escolhido À MÃO fica onde está. Só o "Automático"
+       vai sozinho para quem instala; o escolhido à mão é AVISADO (conferirItensAMao) e só muda se a
+       pessoa mandar. */
+    if(i&&i.estEscolhido&&i.estoque)return false;
     return !!i&&!!i.pid&&!ehPlano(i)&&!ehServico(i)&&String(i.estoque||"").indexOf("colab:")===0&&
       i.estoque!==alvo&&!(alvoFav&&i.estoque===alvoFav&&!itemForaDoFavorito(i));});
 }
@@ -27163,7 +27338,27 @@ function estoquesMarcadosVenda(vend){
   });
   return out;
 }
+/* v700 (17/12, decisão dele — opção A): A ESCOLHA À MÃO VENCE. Com instalação e instalador
+   escolhido, a lista "Sai do estoque de" passa a mostrar TAMBÉM os estoques marcados na ficha de quem
+   vende. O "Automático" continua sendo o de quem instala (estoquesPermitidosVendaBase, a v619): só o
+   item em "Automático" vai sozinho para quem instala. */
 function estoquesPermitidosVenda(vend){
+  var L=estoquesPermitidosVendaBase(vend);
+  var t=temInstalacaoVenda(),comInst=(t==="sim"||t==="agora"),ins=instaladorForm();
+  if(comInst&&ins)estoquesMarcadosVenda(vend||quemVendeForm()).forEach(function(l){if(l&&L.indexOf(l)<0)L.push(l);});
+  return L;
+}
+/* o que a escolha à mão aceita: a lista de hoje e o que quem vende pode usar sem instalação
+   (a caixinha dele, a Loja marcada, os marcados na ficha) */
+function origemAMaoPermitida(loc){
+  if(!loc||loc==="meu")return true;
+  if(origemPermitidaVenda(loc))return true;
+  var v=quemVendeForm();
+  if(loc===locColab(v))return true;
+  if(ehLocalLoja(loc)&&loc===locLoja(lojaAtual)&&marcadoNaLoja(v))return true;
+  return estoquesMarcadosVenda(v).indexOf(loc)>=0;
+}
+function estoquesPermitidosVendaBase(vend){
   var v=vend||quemVendeForm(),out=[],vis={};
   function poe(l){if(l&&!vis[l]){vis[l]=1;out.push(l);}}
   var t=temInstalacaoVenda(),comInst=(t==="sim"||t==="agora"),ins=instaladorForm();
@@ -27221,7 +27416,7 @@ function estoquePadraoVenda(semFav){
      v689: vale o FAVORITO de quem pega a peça — com instalação, o de quem vai instalar; no balcão,
      o de quem vende —, e só quando aquele estoque está entre os permitidos desta venda. */
   if(comInst&&ins){
-    var LP=estoquesPermitidosVenda(vend);
+    var LP=estoquesPermitidosVendaBase(vend);   /* v700: o Automático continua o da v619 */
     if(!semFav){var fvI=favoritoNaVenda(ins,LP);if(fvI)return fvI;}
     return (!LP.length||LP.indexOf(locColab(ins))>=0)?locColab(ins):LP[0];
   }
@@ -27257,6 +27452,113 @@ function podeRequisitarNaVenda(){
   var t=temInstalacaoVenda(),vend=quemVendeForm(),ins=instaladorForm();
   return t==="sim"||(t==="agora"&&!!ins&&ins!==vend);
 }
+/* ===== v700 (17/12, decisão dele — opção A): O ESTOQUE ESCOLHIDO NO ITEM NÃO SE PERDE =====
+   Escolhido à mão (no campo antes de adicionar, ou no próprio item depois): i.estoque + i.estEscolhido,
+   mais a autorização (autEstoque) quando o estoque é de outra pessoa. Vai no rascunho e volta com ele.
+   Trocar quem vende, quem instala ou a data NÃO muda nada sozinho: a tela avisa (conferirItensAMao) e
+   a pessoa escolhe "Manter" ou "Mudar para o estoque de quem instala". */
+function htmlEstoqueDoItem(i,idx){
+  try{
+    if(!regraNovaEstoque()||!i||!i.estNovo||!i.pid||ehPlano(i)||ehServico(i)||ehEncomenda(i))return "";
+    var pE=(typeof pedEditando!=="undefined")?pedEditando:null;
+    if(pE&&(pE.aprovado||pE.encerrada||pE.status==="Cancelada"))return "";
+    var vend=quemVendeForm(),t=temInstalacaoVenda(),comI=(t==="sim"||t==="agora"),ins=instaladorForm();
+    var L=estoquesPermitidosVenda(vend).slice(),aMao=!!(i.estEscolhido&&i.estoque);
+    if(aMao&&L.indexOf(i.estoque)<0)L.push(i.estoque);
+    if(L.length<2&&!aMao)return "";
+    var cur=aMao?i.estoque:"meu";
+    var a=i.autEstoque,pend=!!(a&&a.status==="pendente");
+    return '<div class="it-est t-sub" style="margin-top:4px"><label>Sai do estoque de '+
+      '<select class="v-iest" data-iest="'+idx+'" aria-label="De qual estoque sai '+esc(i.nome||"")+'">'+
+      '<option value="meu"'+(cur==="meu"?" selected":"")+">Automático · "+esc(textoPadraoVenda())+"</option>"+
+      L.map(function(l){return '<option value="'+esc(l)+'"'+(l===cur?" selected":"")+">"+esc(rotuloEstoqueVenda(l,vend,ins,comI))+"</option>";}).join("")+
+      "</select></label>"+(aMao?' <span class="pill p-acc">escolhido à mão</span>':"")+
+      (pend?'<div class="note warn" style="padding:6px 10px;margin-top:4px">Este item sai do estoque de <b>'+esc(nomeLocal(a.local||i.estoque))+
+        "</b>, que ainda não autorizou. A série é a desse estoque; a venda fica esperando a autorização de <b>"+
+        esc(a.resp||donoDoEstoque(a.local||i.estoque)||"quem responde por ele")+"</b>.</div>":"")+
+      "</div>";
+  }catch(e){return "";}
+}
+function escolherEstoqueDoItem(ix,v){
+  var i=itens[ix];if(!i)return false;
+  var antes=locItemCarrinho(i);
+  if(!v||v==="meu"){delete i.estoque;delete i.estEscolhido;delete i.autEstoque;delete i.usoEstoque;}
+  else{
+    if(!origemAMaoPermitida(v)&&!(i.estEscolhido&&i.estoque===v)){
+      toast("Quem vende não pode tirar deste estoque.");try{render();}catch(eR){}return false;}
+    i.estoque=v;i.estEscolhido=true;delete i.usoEstoque;
+    var eu=euNoEstoque();
+    if(precisaAutorizacaoEstoque(v,eu)){if(!(i.autEstoque&&i.autEstoque.local===v))i.autEstoque=novaAutEstoque(v,eu);}
+    else delete i.autEstoque;
+  }
+  /* a série é por estoque (v562): mudou de onde sai, a escolhida no outro estoque não serve */
+  try{if(locItemCarrinho(i)!==antes&&controlaSeriePid(i.pid)&&(i.serie||(i.series&&i.series.length))){i.serie="";if(i.series)i.series=[];}}catch(eS){}
+  try{render();}catch(eR2){}
+  try{ajustarSelecaoSerieVenda();}catch(eA){}
+  return true;
+}
+/* os itens escolhidos à mão que não estão no estoque de quem pega a peça agora */
+var amaoVisto="";
+function chaveAMao(){return instaladorForm()+"|"+quemVendeForm();}
+function itensAMaoFora(){
+  return (itens||[]).map(function(i,ix){return {i:i,ix:ix};}).filter(function(o){
+    var i=o.i;
+    if(!i||!i.estEscolhido||!i.estoque||!i.pid||ehPlano(i)||ehServico(i)||ehEncomenda(i))return false;
+    if(semInstaladorAinda())return false;
+    var alvo="";try{alvo=estoquePadraoItem(i);}catch(e){alvo="";}
+    return !!alvo&&alvo!==i.estoque;
+  });
+}
+/* os três momentos dele: o instalador escolhido pela primeira vez, trocado, ou o vendedor trocado */
+function conferirItensAMao(){
+  var k=chaveAMao();
+  if(k===amaoVisto)return false;
+  amaoVisto=k;
+  var L=itensAMaoFora();if(!L.length)return false;
+  abrirAvisoAMao();
+  return true;
+}
+function abrirAvisoAMao(){
+  var L=itensAMaoFora(),m=$("amaoModal");if(!m)return false;
+  if(!L.length){m.hidden=true;return false;}
+  var t=temInstalacaoVenda(),comI=(t==="sim"||t==="agora")&&!!instaladorForm();
+  var quemPega=comI?"quem instala":"quem vende";
+  $("am_txt").innerHTML='<p>'+(L.length>1?"Estes itens foram escolhidos":"Este item foi escolhido")+
+    " à mão e continua"+(L.length>1?"m":"")+" saindo do mesmo estoque. Nada muda sozinho.</p>"+
+    L.map(function(o){
+      return '<div class="note warn" style="margin-bottom:8px"><b>'+esc(codNomeItem(o.i))+"</b> continua saindo do <b>"+
+        esc(nomeLocal(o.i.estoque))+"</b>."+
+        '<div class="actions" style="margin-top:6px"><button class="btn sm" type="button" data-ammanter="'+o.ix+'">Manter</button>'+
+        '<button class="btn ghost sm" type="button" data-ammudar="'+o.ix+'">Mudar para o estoque de '+quemPega+
+        " ("+esc(nomeLocal(estoquePadraoItem(o.i)))+")</button></div></div>";}).join("");
+  Array.prototype.forEach.call($("am_txt").querySelectorAll("[data-ammanter]"),function(b){b.onclick=function(){
+    var d=b.closest(".note");if(d)d.remove();
+    if(!$("am_txt").querySelector("[data-ammanter]"))m.hidden=true;};});
+  Array.prototype.forEach.call($("am_txt").querySelectorAll("[data-ammudar]"),function(b){b.onclick=function(){
+    mudarItemAMao(+b.getAttribute("data-ammudar"));
+    var d=b.closest(".note");if(d)d.remove();
+    if(!$("am_txt").querySelector("[data-ammudar]"))m.hidden=true;};});
+  m.hidden=false;
+  return true;
+}
+function mudarItemAMao(ix){
+  var i=itens[ix];if(!i)return false;
+  var alvo=estoquePadraoItem(i),de=i.estoque;
+  if(!alvo||alvo===de)return false;
+  i.trocaEst={de:(i.trocaEst&&i.trocaEst.de)||de,para:alvo,por:usuarioAtual,em:new Date().toISOString(),
+    instalador:instaladorForm()||"",aMao:true,autAntiga:(i.autEstoque&&i.autEstoque.status)||"",
+    reqAntiga:(i.usoEstoque&&i.usoEstoque.reqId)||""};
+  try{if(controlaSeriePid(i.pid)&&(i.serie||(i.series&&i.series.length))){i.trocaEst.serieAntes=i.serie||(i.series||[]).join(", ");i.serie="";if(i.series)i.series=[];}}catch(eS){}
+  i.estoque=alvo;delete i.estEscolhido;delete i.autEstoque;delete i.usoEstoque;
+  try{render();}catch(eR){}
+  try{ajustarSelecaoSerieVenda();}catch(eA){}
+  toast((i.nome||"O item")+" passou a sair do "+nomeLocal(alvo)+".");
+  return true;
+}
+window.__estItemMF={escolher:function(ix,v){return escolherEstoqueDoItem(ix,v);},html:function(ix){return htmlEstoqueDoItem(itens[ix],ix);},
+  conferir:function(){return conferirItensAMao();},fora:function(){return itensAMaoFora().map(function(o){return o.ix;});},
+  mudar:function(ix){return mudarItemAMao(ix);},visto:function(){return amaoVisto;},
+  permitidos:function(v){return estoquesPermitidosVenda(v);},base:function(v){return estoquesPermitidosVendaBase(v);}};
 function locItemCarrinho(i){return i.estoque?i.estoque:(i.estNovo&&regraNovaEstoque()?estoquePadraoItem(i):localVendaForm());}
 function novaAutEstoque(loc,quem){
   var rs=responsaveisDoEstoque(loc);
@@ -27395,8 +27697,9 @@ function planoEstoqueVenda(){
     /* v689: seminovo e sucata não usam o favorito — ficam na caixinha de quem pega a peça */
     var padraoI=itemForaDoFavorito(i)?estoquePadraoItem(i):padrao;
     var loc=i.estoque||padraoI;
-    /* v564: item NOVO com origem que a regra nova não permite volta para a origem automática */
-    if(!origemPermitidaVenda(loc))loc=padraoI;
+    /* v564: item NOVO com origem que a regra nova não permite volta para a origem automática.
+       v700: o escolhido à mão fica, se quem vende pode usar aquele estoque */
+    if(!origemPermitidaVenda(loc)&&!(i.estEscolhido&&i.estoque&&origemAMaoPermitida(loc)))loc=padraoI;
     if(loc===LOC_EMPRESA)return;
     /* v564: ninguém usa estoque de terceiro, então não há mais autorização de estoque */
     var aut=false;
@@ -27509,8 +27812,11 @@ function aplicarEstoqueVenda(){
     /* v595: a conferência da origem vale aqui também, não só na tela — origem que quem vende
        não tem permissão volta para o padrão, com aviso */
     if(o.i.estoque&&o.i.estoque!==o.loc&&!origemPermitidaVenda(o.i.estoque))voltaram.push(o.i.nome||"");
-    /* v689: o padrão do seminovo e da sucata não é o favorito */
-    if(o.loc===(itemForaDoFavorito(o.i)?estoquePadraoItem(o.i):padraoAg))delete o.i.estEscolhido;
+    /* v689: o padrão do seminovo e da sucata não é o favorito.
+       v700: o item escolhido à mão continua marcado como escolhido, mesmo sendo igual ao padrão */
+    if(!o.i.estEscolhido&&o.loc===(itemForaDoFavorito(o.i)?estoquePadraoItem(o.i):padraoAg))delete o.i.estEscolhido;
+    /* v700: a origem escolhida não era permitida e voltou para o padrão — deixa de ser escolha à mão */
+    if(o.i.estEscolhido&&o.i.estoque&&o.i.estoque!==o.loc)delete o.i.estEscolhido;
     o.i.estoque=o.loc;
     /* v564: a autorização de estoque acabou — o item nasce já com o uso decidido */
     delete o.i.autEstoque;
@@ -27699,7 +28005,9 @@ document.addEventListener("change",function(e){var id=e.target&&e.target.id;
     try{calcular();}catch(x){}
   }
   /* 05/11: trocou o instalador e algum produto sai da caixinha de outra pessoa → pergunta de onde sai */
-  if(id==="v_inst"||id==="v_iresp"){try{conferirTrocaInstalador(false);}catch(x){console.warn(x);}}});
+  if(id==="v_inst"||id==="v_iresp"){try{conferirTrocaInstalador(false);}catch(x){console.warn(x);}}
+  /* v700: item escolhido à mão em outro estoque — avisa, com Manter ou Mudar (nada muda sozinho) */
+  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"){try{conferirItensAMao();}catch(x){console.warn(x);}}});
 /* a foto de antes da troca, para o "Cancelar a troca do instalador" */
 document.addEventListener("focusin",function(e){var id=e.target&&e.target.id;
   if((id==="v_inst"||id==="v_iresp")&&!tiCtx){try{tiAntes=fotoInstalador();}catch(x){}}});
@@ -27709,7 +28017,8 @@ document.addEventListener("click",function(e){
   if(e.target&&e.target.closest&&e.target.closest("#v_temInst"))setTimeout(function(){try{opcoesEstoqueItem();notaEstoqueItem();
     /* v691: mudou a pergunta da instalação — quem informa a série pode ter mudado junto */
     try{ajustarSelecaoSerieVenda();}catch(xS2){}
-    var a=tiAntes&&tiAntes.quem;if(instaladorForm()&&instaladorForm()!==a)conferirTrocaInstalador(false);}catch(x){}},0);});
+    var a=tiAntes&&tiAntes.quem;if(instaladorForm()&&instaladorForm()!==a)conferirTrocaInstalador(false);
+    try{conferirItensAMao();}catch(xA){}}catch(x){}},0);});
 /* o nome de cada estoque dentro do campo do item (v595) */
 function rotuloEstoqueVenda(loc,vend,ins,comInst){
   if(comInst&&ins&&loc===locColab(ins))return "Caixinha de quem instala · "+ins;
@@ -27835,8 +28144,9 @@ function opcoesEstoqueItem__base(){
     var lista=estoquesPermitidosVenda(vendI),lab=$("v_estoqueLab");
     /* v596: trocando a instalação, quem instala ou quem vende, a escolha volta para o
        "Automático" — o padrão decide de novo, e nenhuma escolha velha fica pendurada */
-    var ctxE=(comI?"1":"0")+"|"+insI+"|"+vendI;
-    if(ctxE!==estCtxVenda){estCtxVenda=ctxE;ant="";}
+    /* v700 (17/12, decisão dele): a escolha NÃO volta sozinha para o "Automático" ao trocar quem
+       vende, quem instala ou a instalação — só sai dela se deixar de ser permitida (abaixo) */
+    estCtxVenda=(comI?"1":"0")+"|"+insI+"|"+vendI;
     /* v595: tendo DOIS ou mais estoques permitidos, quem vende escolhe de qual sai cada item —
        com e sem instalação. Um só, fica exatamente como na v564. */
     if(lista.length>1){
@@ -34290,8 +34600,33 @@ function recusaSerieEscolhidaVenda(s,pid,loc,pedId,reqId){
   var n=normSerie(v);
   var achou=seriesEscolhiveisVenda(pid,loc,pedId,reqId).some(function(d){
     return normSerie(d.serie||d.serieNorm)===n;});
-  return achou?"":MSG_SERIE_FORA_LISTA;
+  return achou?"":msgSerieForaDoEstoque(v,pid,loc,pedId);
 }
+/* v700 (16/12, demanda dele): a recusa diz ONDE procurou e ONDE a série está. A série ocupada em outro
+   pedido continua com o aviso de sempre, com o número do pedido. */
+function nomeEstoqueMsg(loc){
+  if(loc&&String(loc).indexOf("colab:")===0)return "estoque de "+String(loc).slice(6);
+  return nomeLocal(loc);
+}
+function msgSerieForaDoEstoque(v,pid,loc,pedId){
+  var n=normSerie(v);
+  var oc=null;try{oc=serieOcupada(n,pedId||"");}catch(e1){oc=null;}
+  if(oc)return "Este número de série já está em outro lugar: "+v+" (pedido "+((oc.pedido&&oc.pedido.numero)||"sem número")+
+    "). Escolha outro aparelho no item antes de fechar o pedido.";
+  var eq=null;try{eq=ivsAparelhoDaSerie(n);}catch(e2){eq=null;}
+  if(eq)return "Este número de série já está em outro lugar: "+v+" (aparelho de "+(eq.cliente||"um cliente")+
+    "). Escolha outro aparelho no item antes de fechar o pedido.";
+  var docs=[];
+  try{docs=seriesCad.filter(function(d){return serieDaLoja(d)&&d.serieNorm===n&&d.situacao==="estoque";});}catch(e3){docs=[];}
+  var d=docs.filter(function(x){return !pid||x.produtoId===pid;})[0]||null;
+  if(d&&d.local&&d.local!==loc){
+    var onde=nomeEstoqueMsg(d.local);
+    return "A série "+v+" não está no "+nomeEstoqueMsg(loc)+". Ela está no "+onde+": no item, escolha 'sai do "+onde+"'.";
+  }
+  if(d&&d.local===loc)return "A série "+v+" está no "+nomeEstoqueMsg(loc)+", mas está separada para outra saída. Fale com o almoxarifado.";
+  return "A série "+v+" não está em nenhum estoque desta empresa. Fale com o almoxarifado.";
+}
+window.__msgSerieMF=function(v,pid,loc,ped){return msgSerieForaDoEstoque(v,pid,loc,ped);};
 window.__serieVendaMF={escolhiveis:seriesEscolhiveisVenda,recusa:recusaSerieEscolhidaVenda};
 /* SÓ OS ROTEIROS DE TESTE: põe a série no estoque de onde a venda está tirando o item e devolve
    ela, para o roteiro ESCOLHER uma série que realmente está na lista. Não é desvio da trava — a
@@ -34780,7 +35115,7 @@ function faltaSerieNaDevolucao(loc,itens,series,reqId){
   return recados.join(" ");
 }
 window.__faltaSerieDevMF=function(loc,itens,series,reqId){return faltaSerieNaDevolucao(loc,itens,series,reqId);};
-/* ===== A CONTA DA TROCA NA CONFERÊNCIA (v698, 17/12, regra dele) =========================
+/* ===== A CONTA DA TROCA NA CONFERÊNCIA (v700, 17/12, regra dele) =========================
    UMA conta só, usada pelo histórico da devolução E pelo histórico de cada série — e a MESMA
    que a função do banco faz por dentro (supabase/devolucao-serie.sql), para a frase sair igual
    pelos dois caminhos. Lista COM REPETIÇÃO: a série repetida dos aparelhos antigos ("123456")
@@ -34874,7 +35209,7 @@ async function receberDevolucaoNoBanco(r,series){
   catch(eFd){console.warn("conferir a série da devolução",eFd);
     return {erro:"serie",msg:MSG_DEV_NAO_CONF};}
   if(faltaD)return {erro:"serie",msg:faltaD};
-  /* v698: erro na conta da troca NÃO bloqueia nem grava pela metade — grava sem a frase e
+  /* v700: erro na conta da troca NÃO bloqueia nem grava pela metade — grava sem a frase e
      avisa o almoxarifado para conferir (o banco faz igual, com 'trocaNaoConferida') */
   var troca="",est={ok:true};
   try{troca=trocasNoAceiteDev(r,series);}catch(eTr){troca="";est.ok=false;}
@@ -37201,7 +37536,7 @@ async function atenderReq__corpo(id,opcDev){
     }
     avisoVerde("Devolução recebida — "+(r.itens||[]).map(function(i){return (i.atendida||i.qtd)+"× "+codNomeItem(i);}).join(", ")+
       " de volta no almoxarifado, fora do estoque de "+(r.colaborador||"quem devolveu")+".");
-    /* v698: a gravação andou, só a conta da troca não fechou — aviso discreto, sem travar nada */
+    /* v700: a gravação andou, só a conta da troca não fechou — aviso discreto, sem travar nada */
     if(resDev&&resDev.trocaNaoConferida)
       try{toast("Recebido. Não deu para conferir a troca da série: confira o histórico.");}catch(eTn){}
     try{renderSino();}catch(eS){}
@@ -62504,6 +62839,7 @@ function abrirPedidoParaEditar(p){
   irEtapa(1);
   renderBannerEdicao();
   try{tiInstOriginal=instaladorForm();tiAntes=fotoInstalador();}catch(eTi){}
+  try{amaoVisto=chaveAMao();}catch(eAm){}   /* v700 */
   toast("Pedido "+p.numero+" aberto para edição.");
 }
 /* desenha no quadro da etapa 7 a assinatura que o cliente já deu — ela continua valendo quando o
@@ -62515,6 +62851,8 @@ function desenharAssinaturaSalva(src){
   im.onload=function(){try{x.drawImage(im,0,0,c.width,c.height);}catch(e){}};
   im.src=src;
   assinaturaFeita=true;assinaturaSoRedesenhada=true;
+  /* v700: a imagem redesenhada é a que se grava; quem colheu e a foto, quem chamou é que põe */
+  assinaturaImgGuardada=src;assinaturaColhida=null;assinaturaFoto=null;
   var st=$("v_sigStatus");
   if(st)st.textContent="Assinatura do cliente já coletada nesta venda. Para trocar, toque em Limpar e assine de novo.";
   return true;
@@ -90077,7 +90415,42 @@ function escolherClienteVenda(c){
   ev(sc,"change");
   opcoesClienteVenda();
   try{montarPlanoAvulso();}catch(ePa){}       /* os aparelhos do cliente para o plano avulso */
+  try{if(c&&c.id)avisoRascunhoRepetido(c);}catch(eRr){console.warn("venda guardada",eRr);}   /* v700 */
 }
+/* ===== v700 (16/12, demanda dele): O CLIENTE JÁ TEM UMA VENDA GUARDADA PELA METADE =====
+   Começando uma venda para um cliente com outro rascunho (de qualquer pessoa da empresa aberta), a tela
+   pergunta antes. Nada é apagado: "Começar outra" só segue. Continuar a guardada vale para quem já
+   pode abrir aquele rascunho hoje (a regra da lista de Pedidos: com "só os meus", o rascunho é de quem
+   vendeu ou guardou). */
+var RASC_REP={visto:"",pular:false,alvo:null};
+function rascunhosDoCliente(cid){
+  return (rascunhos||[]).filter(function(r){
+    return r&&!rascunhoEncerrado(r)&&r.clienteId===cid&&(r.loja||lojaAtual)===lojaAtual&&
+      !(rascunhoAberto&&r.id===rascunhoAberto.id);})
+    .sort(function(a,b){return String(b.salvoEm||"").localeCompare(String(a.salvoEm||""));});
+}
+function podeAbrirRascunho(r){
+  try{if(soMeus()&&r.vendedor!==usuarioAtual&&r.criadoPor!==usuarioAtual&&r.salvoPor!==usuarioAtual)return false;}catch(e){}
+  return true;
+}
+function avisoRascunhoRepetido(c){
+  if(RASC_REP.pular||rascunhoAberto)return false;
+  try{if(typeof pedEditando!=="undefined"&&pedEditando)return false;}catch(eP){}
+  if(RASC_REP.visto===c.id)return false;
+  var L=rascunhosDoCliente(c.id);if(!L.length)return false;
+  RASC_REP.visto=c.id;
+  var r=L[0],quem=r.salvoPor||r.criadoPor||r.vendedor||"outra pessoa",pode=podeAbrirRascunho(r);
+  RASC_REP.alvo=pode?r:null;
+  $("rr_txt").innerHTML="Este cliente já tem uma venda guardada por <b>"+esc(quem)+"</b> em <b>"+esc(dataHoraRasc(r.salvoEm))+"</b>"+
+    (r.total?" ("+BRL(+r.total||0)+")":"")+". Continuar essa?"+
+    (L.length>1?"<br>Há "+L.length+" vendas guardadas para este cliente.":"")+
+    (pode?"":"<br>Ela não aparece na sua lista: peça a "+esc(quem)+" para continuar a venda guardada.");
+  $("rr_continuar").hidden=!pode;
+  $("rascRepModal").hidden=false;
+  return true;
+}
+window.__rascRepMF={lista:function(cid){return rascunhosDoCliente(cid);},aviso:function(c){return avisoRascunhoRepetido(c);},
+  estado:function(){return RASC_REP;}};
 function ev(el,t){if(el)el.dispatchEvent(new Event(t,{bubbles:true}));}
 /* ================= DINHEIRO NO PADRÃO BRASILEIRO (v166, 20/09) =================
    Reclamação dele, com print do Valor unitário mostrando "2430.42": "no lugar do ponto é
@@ -93531,6 +93904,12 @@ function ligar(){
     $("revModal").hidden=true;salvarPedido();
   };
   $("v_limpar").onclick=function(){limparPedido();render();};
+  /* v700: as janelas do estoque escolhido à mão e da venda guardada */
+  if($("am_pronto"))$("am_pronto").onclick=function(){$("amaoModal").hidden=true;};
+  if($("rr_outra"))$("rr_outra").onclick=function(){$("rascRepModal").hidden=true;RASC_REP.alvo=null;};
+  if($("rr_continuar"))$("rr_continuar").onclick=function(){
+    var r=RASC_REP.alvo;$("rascRepModal").hidden=true;RASC_REP.alvo=null;
+    if(r)retomarRascunho(r);};
   ligarAssinatura();renderFormas();renderAnexos();notaGarantia();
   /* regra do Wagner (12/09): da etapa Itens só se avança com item incluído */
   function podeIrEtapa(n){
