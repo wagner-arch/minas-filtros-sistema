@@ -3,10 +3,22 @@
 --  Fabricação de seminovo (OF) e Montagem (OM)
 --  Escrito em 17/12/2026 para o Oráculo conferir e aplicar.
 --
---  >>> NADA AQUI FOI APLICADO NO BANCO. <<<
+--  >>> APLICADO NO BANCO PELO ORÁCULO EM 18/12/2026. <<<
+--  Ele aplicou só a ESTRUTURA (as seções 1 a 5), sem as conferências
+--  do fim, que são de leitura e se rodam à mão quando se quiser; os
+--  cadastros foram pelo SQL_para_rodar_manual_fabricacao.sql, à parte,
+--  com as cópias de segurança. Conferido por ele na aplicação: a trava
+--  do clique duplo com a RLS ligada e sem gravação direta por login, a
+--  numeração antiga igual e nenhum número de fabricação ou montagem
+--  gasto, o search_path das duas funções de numeração mantido, e as
+--  permissões sem nenhum NULO, verdadeiro só para Administrador,
+--  Gerente e almoxarifado, nas duas empresas.
+--  Daqui para a frente, MUDANÇA NESTE ARQUIVO É MUDANÇA NO BANCO: não
+--  se reescreve o que já está lá dentro: escreve-se um arquivo novo de
+--  migração, para ele conferir e aplicar do mesmo jeito.
 --
 --  CONFERIDO PELO ORÁCULO EM 18/12/2026, com TRÊS correções feitas
---  antes de aplicar (o arquivo continua sem ter sido aplicado):
+--  antes de ele aplicar:
 --    1. quem é quem passou a ler o PERFIL da ficha, como o sistema, e
 --       não o cargo escrito à mão (que é só descritivo); o temPerm
 --       ganhou a trava do Administrador, na ordem certa — seção 3.
@@ -23,7 +35,7 @@
 --  As provas de cada uma estão nas conferências (e2) e (e3) do fim.
 --
 --  SEGUNDA CONFERÊNCIA DO ORÁCULO, 18/12/2026 — QUARTA CORREÇÃO
---  (o arquivo CONTINUA sem ter sido aplicado):
+--  (também feita antes de ele aplicar):
 --    4. NENHUMA RESPOSTA DE PERMISSÃO PODE SAIR NULA. A
 --       fab_substituto_almox era "select coalesce(...) from docs ...
 --       limit 1": sem nenhuma linha — e hoje NÃO existe
@@ -187,7 +199,15 @@ create policy fabop_le on public.fabricacao_operacoes
 -- NENHUMA policy de insert, update ou delete, de propósito: com a RLS
 -- ligada e sem policy, a gravação direta pela tela é recusada. Quem
 -- grava são as funções security definer da Fabricação.
-revoke insert, update, delete on public.fabricacao_operacoes from authenticated, anon;
+-- ACRÉSCIMO DELE NA APLICAÇÃO (18/12/2026, para o arquivo ficar igual
+-- ao banco): além de insert, update e delete, saíram de authenticated
+-- também o TRUNCATE (esvaziaria a tabela inteira de uma vez, sem a RLS
+-- poder impedir), o REFERENCES (uma tabela de fora apontando para esta
+-- prenderia as linhas, impedindo a limpeza das operações velhas) e o
+-- TRIGGER (um gatilho preso aqui rodaria junto com as funções da
+-- Fabricação). Só o SELECT fica, e mesmo ele passa pela policy acima.
+revoke insert, update, delete, truncate, references, trigger
+  on public.fabricacao_operacoes from authenticated, anon;
 grant select on public.fabricacao_operacoes to authenticated;
 
 create index if not exists ix_fabop_ordem on public.fabricacao_operacoes(loja, ordem_id);
