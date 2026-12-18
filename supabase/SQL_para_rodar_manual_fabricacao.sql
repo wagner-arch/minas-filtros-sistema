@@ -30,19 +30,36 @@
 -- ---------------------------------------------------------------------
 create schema if not exists backup;
 
-create table if not exists backup.fab_config_20261217 as
+create table if not exists backup.fab_config_20261218 as
 select d.colecao, d.id, d.loja, d.data, now() as copiado_em
   from public.docs d
  where d.colecao = 'config'
-   and d.id in ('fab_motivos','fab_valor_sucata');
+   and d.id in ('fab_motivos','wf:fab_motivos',
+                'fab_valor_sucata','wf:fab_valor_sucata');
 -- esperado nesta primeira vez: 0 linhas
 
 
 -- ---------------------------------------------------------------------
 -- 1. OS MOTIVOS DA FABRICAÇÃO, POR TIPO
 --
---    Um documento só, comum às duas empresas — como os tipos de
---    atendimento e a regra de série, que também são compartilhados.
+--    CORRIGIDO EM 18/12/2026 (conferência do Oráculo): aqui estava UM
+--    documento só, com id 'fab_motivos' e loja nula, dizendo-se comum
+--    às duas empresas. Conferindo o banco, isso não funcionaria: no
+--    adapter, só os ids da lista CONFIG_GLOBAL são comuns (usuarios,
+--    tipos de atendimento, motivos de finalização, regra de série...).
+--    Todo o resto da coleção 'config' é de cada empresa, com o
+--    prefixo da loja — é por isso que as funções são 'funcoes' na
+--    Minas Filtros e 'wf:funcoes' na WF. Do jeito anterior, a WF nunca
+--    enxergaria motivo nenhum. Agora são DOIS documentos, um por
+--    empresa, com a mesma lista.
+--
+--    Se você preferir uma lista só para as duas (acrescentou numa,
+--    aparece na outra), dá para fazer — mas isso é mudança no
+--    supabase/adapter.js, que é arquivo compartilhado com as outras
+--    abas: é só me mandar que eu acrescento 'fab_motivos' e
+--    'fab_valor_sucata' ao CONFIG_GLOBAL e publico com a versão nova
+--    do adapter. Não fiz por conta própria.
+--
 --    Cada motivo tem um CÓDIGO FIXO (o mesmo costume do
 --    config/motivos_finalizacao, v538): o texto pode mudar depois sem
 --    quebrar o histórico, porque o que fica gravado no registro é o
@@ -56,8 +73,8 @@ select d.colecao, d.id, d.loja, d.data, now() as copiado_em
 --      descarte      a sucata que não serve para mais nada
 --      desmontagem   desfazer uma montagem (OM)
 -- ---------------------------------------------------------------------
-insert into public.docs (colecao, id, loja, data) values
-('config','fab_motivos', null, jsonb_build_object(
+with corpo as (
+select jsonb_build_object(
   'id','fab_motivos',
   'criadoEm','2026-12-17',
   'nota','Motivos da aba Fabricação, por tipo. Editável em Fabricação > Configurações. Nada se apaga: motivo que sai fica com ativo=false.',
@@ -107,7 +124,12 @@ insert into public.docs (colecao, id, loja, data) values
       jsonb_build_object('cod','FDSM05','texto','Outro motivo (explicar na observação)','ativo',true)
     )
   )
-))
+) as d
+)
+insert into public.docs (colecao, id, loja, data)
+select 'config', e.id, e.loja, corpo.d
+  from corpo,
+       (values ('fab_motivos','mf'), ('wf:fab_motivos','wf')) as e(id, loja)
 on conflict (colecao, id) do nothing;
 
 
@@ -119,30 +141,47 @@ on conflict (colecao, id) do nothing;
 --    na troca não entram). Deixando em zero, nada muda em relação ao
 --    que já existe. O Administrador troca pela tela quando quiser.
 -- ---------------------------------------------------------------------
-insert into public.docs (colecao, id, loja, data) values
-('config','fab_valor_sucata', null, jsonb_build_object(
+--    Também é um por empresa, pela mesma razão do item 1.
+with corpo as (
+select jsonb_build_object(
   'id','fab_valor_sucata',
   'valor', 0,
   'criadoEm','2026-12-17',
   'nota','Quanto a sucata soma ao custo do seminovo. Zero = igual ao custo de hoje (só as peças).'
-))
+) as d
+)
+insert into public.docs (colecao, id, loja, data)
+select 'config', e.id, e.loja, corpo.d
+  from corpo,
+       (values ('fab_valor_sucata','mf'), ('wf:fab_valor_sucata','wf')) as e(id, loja)
 on conflict (colecao, id) do nothing;
 
 
 -- ---------------------------------------------------------------------
 -- 3. CONFERÊNCIA (só leitura)
 -- ---------------------------------------------------------------------
-select t.key as tipo, jsonb_array_length(t.value) as quantos
+select d.id, coalesce(d.loja,'(nulo)') as empresa,
+       t.key as tipo, jsonb_array_length(t.value) as quantos
   from public.docs d,
        lateral jsonb_each(coalesce(d.data->'tipos','{}'::jsonb)) t
- where d.colecao='config' and d.id='fab_motivos'
- order by 1;
--- esperado: cancelamento 6, descarte 6, desmontagem 5, devolucao 6, recusa 6
+ where d.colecao='config' and d.id in ('fab_motivos','wf:fab_motivos')
+ order by 1, 3;
+-- esperado: DEZ linhas — para 'fab_motivos' (mf) e 'wf:fab_motivos'
+--            (wf), as duas com cancelamento 6, descarte 6,
+--            desmontagem 5, devolucao 6 e recusa 6.
 
-select d.id, d.data->>'valor' as valor_da_sucata
+select d.id, coalesce(d.loja,'(nulo)') as empresa, d.data->>'valor' as valor_da_sucata
   from public.docs d
- where d.colecao='config' and d.id='fab_valor_sucata';
--- esperado: fab_valor_sucata | 0
+ where d.colecao='config' and d.id in ('fab_valor_sucata','wf:fab_valor_sucata')
+ order by 1;
+-- esperado: fab_valor_sucata (mf) 0 e wf:fab_valor_sucata (wf) 0
+
+-- NADA FORA DA FABRICAÇÃO FOI TOCADO: o arquivo inteiro só insere
+-- documentos de config cujo id começa com 'fab_' ou 'wf:fab_'.
+select count(*) as documentos_da_fabricacao
+  from public.docs
+ where colecao='config' and (id like 'fab\_%' or id like 'wf:fab\_%');
+-- esperado: 4
 
 
 -- ---------------------------------------------------------------------
@@ -150,10 +189,12 @@ select d.id, d.data->>'valor' as valor_da_sucata
 -- ---------------------------------------------------------------------
 -- Os dois documentos não existiam antes, então a volta é apagá-los —
 -- e só vale a pena enquanto nenhum motivo foi usado numa ordem:
---   delete from public.docs where colecao='config' and id in ('fab_motivos','fab_valor_sucata');
+--   delete from public.docs where colecao='config'
+--    and id in ('fab_motivos','wf:fab_motivos',
+--               'fab_valor_sucata','wf:fab_valor_sucata');
 -- Tendo a cópia do item 0 com linhas (ou seja, se um dia isto for
 -- rodado de novo por cima de algo), a volta é:
 --   insert into public.docs (colecao,id,loja,data)
---   select colecao,id,loja,data from backup.fab_config_20261217
+--   select colecao,id,loja,data from backup.fab_config_20261218
 --   on conflict (colecao,id) do update set data = excluded.data;
 -- =====================================================================

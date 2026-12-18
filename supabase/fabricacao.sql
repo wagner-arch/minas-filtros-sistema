@@ -4,6 +4,23 @@
 --  Escrito em 17/12/2026 para o Oráculo conferir e aplicar.
 --
 --  >>> NADA AQUI FOI APLICADO NO BANCO. <<<
+--
+--  CONFERIDO PELO ORÁCULO EM 18/12/2026, com TRÊS correções feitas
+--  antes de aplicar (o arquivo continua sem ter sido aplicado):
+--    1. quem é quem passou a ler o PERFIL da ficha, como o sistema, e
+--       não o cargo escrito à mão (que é só descritivo); o temPerm
+--       ganhou a trava do Administrador, na ordem certa — seção 3.
+--       Conferindo esse ponto contra o banco apareceu mais uma coisa,
+--       que vai corrigida junto: config/funcoes é de CADA EMPRESA
+--       ('funcoes' e 'wf:funcoes'), e as funções liam só a primeira —
+--       na WF a permissão sairia com a lista da outra empresa;
+--    2. as duas funções da numeração voltaram a levar o
+--       "set search_path = public, pg_temp" que as de hoje têm, para
+--       o create or replace não apagar essa proteção — seção 2;
+--    3. a trava do clique duplo deixou de ter execute para
+--       "authenticated" e a fab_fechar_operacao passou a conferir
+--       chave, empresa e operação já concluída — seção 5.
+--  As provas de cada uma estão nas conferências (e2) e (e3) do fim.
 --  >>> NENHUMA LINHA DE TABELA EXISTENTE É INSERIDA, ALTERADA, <<<
 --  >>> DESATIVADA OU APAGADA POR ESTE ARQUIVO. <<<
 --
@@ -71,8 +88,9 @@
 --   1. a tabela public.fabricacao_operacoes (a trava do clique duplo)
 --   2. os dois tipos novos de numeração: 'fabricacao' e 'montagem'
 --   3. as funções que respondem QUEM É QUEM na fabricação, iguais às
---      contas do sistema (ação "almoxarifado", substituto do
---      estoquista, Gerente, Administrador)
+--      contas do sistema (perfil da ficha, função do perfil, ação
+--      "almoxarifado", substituto do estoquista, Gerente,
+--      Administrador)
 --   4. a trava da operação e a conferência da versão da ordem, que
 --      todos os botões das fases seguintes vão usar
 --
@@ -165,11 +183,20 @@ comment on table public.fabricacao_operacoes is
 --
 --    As duas funções abaixo são as mesmas de hoje, copiadas linha por
 --    linha, com os dois tipos acrescentados — nada mais mudou.
+--
+--    CORRIGIDO EM 18/12/2026 (conferência do Oráculo, ponto 2): as
+--    duas que estão no banco têm "set search_path = public, pg_temp" e
+--    as cópias daqui não tinham. Como o create or replace troca a
+--    função inteira, aplicar assim APAGARIA essa proteção das duas.
+--    Agora elas saem iguais às de hoje — mesmo retorno, mesmo
+--    immutable, mesmo search_path e mesmos grants — com só os dois
+--    tipos novos a mais.
 -- ---------------------------------------------------------------------
 create or replace function public.base_numerador(p_tipo text)
 returns integer
 language sql
 immutable
+set search_path = public, pg_temp
 as $fn$
   select case p_tipo
            when 'pedido'     then 20801
@@ -187,6 +214,7 @@ create or replace function public.tipo_numerador_valido(p_tipo text)
 returns boolean
 language sql
 immutable
+set search_path = public, pg_temp
 as $fn$
   select p_tipo in ('pedido','orcamento','os','cliente','fornecedor','fabricacao','montagem');
 $fn$;
@@ -205,39 +233,164 @@ grant execute on function public.tipo_numerador_valido(text) to authenticated, s
 --    permissão mora hoje. Nenhuma delas grava nada.
 -- ---------------------------------------------------------------------
 
--- a função (perfil) de alguém, como o funcaoDe do sistema: o que está
--- na ficha; sem ficha, o que está no perfil do login.
-create or replace function public.fab_funcao_de(p_nome text)
+-- SEGURANÇA ANTES DE CRIAR (18/12): a correção mudou a ASSINATURA de
+-- duas funções (fab_funcao_de e fab_tem_acao ganharam a empresa). Um
+-- "create or replace" com assinatura diferente não substitui: ele
+-- CRIA UMA SEGUNDA função com o mesmo nome, e o banco passaria a ter
+-- as duas. Como este arquivo nunca foi aplicado, aqui não deve existir
+-- nada — estes drops são só a garantia de que, se alguma versão
+-- anterior tiver sido aplicada em algum momento, ela sai antes.
+-- Nenhuma delas é usada por qualquer outra coisa do sistema.
+drop function if exists public.fab_funcao_de(text);
+drop function if exists public.fab_tem_acao(text, text);
+drop function if exists public.fab_funcao_por(text);
+
+-- CORRIGIDO EM 18/12/2026 (conferência do Oráculo, ponto 1)
+-- -------------------------------------------------------------------
+-- O que estava errado: estas funções liam o campo "funcao" da ficha —
+-- o CARGO escrito à mão, que é só descritivo e NÃO manda em permissão
+-- nenhuma — e, vazio, caíam em perfis.funcao. Quem manda no sistema é
+-- o campo "perfil" da ficha:
+--     perfilDe(n) = u.perfil || "Vendedor"
+--     funcaoDe(n) = funcaoPor(perfilDe(n)) || funcaoPor("Vendedor")
+-- Na lista real de hoje isso dava 6 pessoas diferentes do sistema (um
+-- Administrador sem cargo escrito e outro com cargo descritivo não
+-- seriam Administrador, um Gerente sairia com outro nome, a Financeiro
+-- sairia vazia e dois cargos descritivos nem existem em config/funcoes).
+-- Agora as contas abaixo são as mesmas do sistema, na mesma ordem.
+-- -------------------------------------------------------------------
+
+-- O PERFIL da ficha: é ele que manda. Sem ficha ou sem perfil,
+-- "Vendedor". É o perfilDe do sistema.
+create or replace function public.fab_perfil_de(p_nome text)
 returns text
 language sql
 stable
 set search_path = public, pg_temp
 as $fn$
   select coalesce(
-           nullif(btrim(coalesce(public.est_usuario(p_nome)->>'funcao','')), ''),
-           nullif(btrim(coalesce(
-             (select pf.funcao from public.perfis pf
-               where pf.nome = p_nome and pf.ativo limit 1), '')), ''),
+           nullif(btrim(coalesce(public.est_usuario(p_nome)->>'perfil','')), ''),
+           'Vendedor'
+         );
+$fn$;
+
+comment on function public.fab_perfil_de(text) is
+  'O perfil da ficha em config/usuarios; sem ficha ou sem perfil, Vendedor. Mesmo perfilDe do sistema. 18/12/2026.';
+
+-- A EMPRESA de quem está logado, para achar o documento certo das
+-- funções. É o lojaAtual do sistema.
+create or replace function public.fab_loja_atual()
+returns text
+language sql
+stable
+security definer
+set search_path = public, pg_temp
+as $fn$
+  select coalesce(nullif(btrim(coalesce(p.loja,'')),''), 'mf')
+    from public.perfis p
+   where p.user_id = auth.uid() and p.ativo
+   limit 1;
+$fn$;
+
+-- O DOCUMENTO DAS FUNÇÕES, por empresa. Achado em 18/12 conferindo o
+-- banco: config/funcoes NÃO é comum às duas empresas — a Minas Filtros
+-- usa o id puro 'funcoes' e a WF usa 'wf:funcoes', como manda o
+-- idConfigReal do adapter (só a lista de config/usuarios é comum).
+-- Lendo só 'funcoes', como estava, a WF receberia a permissão da outra
+-- empresa. (config/usuarios continua um só, por isso a est_usuario
+-- não leva empresa.)
+create or replace function public.fab_id_funcoes(p_loja text)
+returns text
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select case when btrim(coalesce(p_loja,'')) = 'wf' then 'wf:funcoes' else 'funcoes' end;
+$fn$;
+
+-- A FUNÇÃO de um nome de perfil, como o funcaoPor do sistema: procura
+-- em config/funcoes DA EMPRESA pelo nome; não achou e o nome é de
+-- almoxarifado antigo ("Estoquista", a mesma regra do ehPerfilAlmox),
+-- cai na função de almoxarifado que existir. Devolve o nome ou vazio.
+create or replace function public.fab_funcao_por(p_funcao text, p_loja text default null)
+returns text
+language sql
+stable
+set search_path = public, pg_temp
+as $fn$
+  with lista as (
+    select btrim(coalesce(x->>'nome','')) as nome,
+           row_number() over () as ordem
+      from public.docs d,
+           lateral jsonb_array_elements(coalesce(d.data->'lista','[]'::jsonb)) x
+     where d.colecao = 'config'
+       and d.id = public.fab_id_funcoes(coalesce(nullif(btrim(coalesce(p_loja,'')),''),
+                                                 public.fab_loja_atual()))
+  )
+  select coalesce(
+           (select nome from lista where nome = btrim(coalesce(p_funcao,'')) order by ordem limit 1),
+           case when btrim(coalesce(p_funcao,'')) in ('Almoxarifado','Estoquista')
+                then (select nome from lista
+                       where nome in ('Almoxarifado','Estoquista')
+                       order by ordem limit 1)
+                else null end,
            ''
          );
 $fn$;
 
--- TEM A AÇÃO? É o temPerm do sistema, na mesma ordem:
---   1) o que o cadastro TIRA da pessoa (permMenos) vence tudo;
+comment on function public.fab_funcao_por(text, text) is
+  'A função cadastrada com este nome, na empresa; o nome antigo do almoxarifado cai na função nova. Mesmo funcaoPor do sistema. 18/12/2026.';
+
+-- A FUNÇÃO de alguém, como o funcaoDe do sistema: a função do PERFIL
+-- da ficha; não achou nenhuma, a de "Vendedor".
+create or replace function public.fab_funcao_de(p_nome text, p_loja text default null)
+returns text
+language sql
+stable
+set search_path = public, pg_temp
+as $fn$
+  select coalesce(
+           nullif(public.fab_funcao_por(public.fab_perfil_de(p_nome), p_loja), ''),
+           nullif(public.fab_funcao_por('Vendedor', p_loja), ''),
+           ''
+         );
+$fn$;
+
+comment on function public.fab_funcao_de(text, text) is
+  'A função que vale para a pessoa, na empresa: a do perfil da ficha, senão a de Vendedor. Mesmo funcaoDe do sistema. 18/12/2026.';
+
+-- TEM A AÇÃO? É o temPerm do sistema, NA MESMA ORDEM:
+--   0) a TRAVA DO ADMINISTRADOR vem antes de tudo (ehTravaAdmin):
+--      perfil Administrador com uma ação da lista travada é sempre
+--      verdadeiro, mesmo que o cadastro tenha tirado dele — é a regra
+--      de 27/10, para ninguém se trancar fora do sistema. Faltava aqui
+--      (conferência do Oráculo de 18/12, ponto 1).
+--   1) o que o cadastro TIRA da pessoa (permMenos) vence o resto;
 --   2) o que o cadastro DÁ à pessoa (permMais) vem depois;
 --   3) senão vale a lista da FUNÇÃO dela (config/funcoes).
-create or replace function public.fab_tem_acao(p_nome text, p_acao text)
+--
+-- A lista travada é a mesma do TRAVA_ADMIN do sistema: as telas
+-- "permissoes" e "usuarios" e a ação "gerenciarUsuarios". Aqui só as
+-- AÇÕES interessam (o banco da Fabricação não pergunta por tela).
+create or replace function public.fab_tem_acao(p_nome text, p_acao text, p_loja text default null)
 returns boolean
 language plpgsql
 stable
 set search_path = public, pg_temp
 as $fn$
 declare
-  u jsonb;
-  f text;
-  tem boolean;
+  u    jsonb;
+  f    text;
+  lj   text;
+  tem  boolean;
 begin
   if coalesce(p_nome,'') = '' or coalesce(p_acao,'') = '' then return false; end if;
+
+  -- 0) trava do Administrador (ehTravaAdmin), antes de permMenos
+  if public.fab_perfil_de(p_nome) = 'Administrador'
+     and p_acao in ('gerenciarUsuarios') then
+    return true;
+  end if;
 
   u := public.est_usuario(p_nome);
   if u is not null then
@@ -245,22 +398,23 @@ begin
     if coalesce(u->'permMais' ->'acoes','[]'::jsonb) ? p_acao then return true;  end if;
   end if;
 
-  f := public.fab_funcao_de(p_nome);
+  lj := coalesce(nullif(btrim(coalesce(p_loja,'')),''), public.fab_loja_atual());
+  f  := public.fab_funcao_de(p_nome, lj);
   if coalesce(f,'') = '' then return false; end if;
 
   select coalesce(bool_or(coalesce(x->'acoes','[]'::jsonb) ? p_acao), false)
     into tem
     from public.docs d,
          lateral jsonb_array_elements(coalesce(d.data->'lista','[]'::jsonb)) x
-   where d.colecao = 'config' and d.id = 'funcoes'
-     and x->>'nome' = f;
+   where d.colecao = 'config' and d.id = public.fab_id_funcoes(lj)
+     and btrim(coalesce(x->>'nome','')) = f;
 
   return coalesce(tem, false);
 end
 $fn$;
 
-comment on function public.fab_tem_acao(text, text) is
-  'Tem esta ação? Mesma conta do temPerm do sistema (permMenos, permMais, lista da função). 17/12/2026.';
+comment on function public.fab_tem_acao(text, text, text) is
+  'Tem esta ação, na empresa? Mesma conta do temPerm do sistema, na mesma ordem: trava do Administrador, permMenos, permMais, lista da função. 18/12/2026.';
 
 -- O SUBSTITUTO DO ESTOQUISTA (17/11, regra dele): está em
 -- config/substituto_almox, por empresa. Na WF o documento é
@@ -288,17 +442,21 @@ language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_tem_acao(p_nome, 'almoxarifado')
+  select public.fab_tem_acao(p_nome, 'almoxarifado', p_loja)
       or (coalesce(btrim(p_nome),'') <> '' and btrim(p_nome) = public.fab_substituto_almox(p_loja));
 $fn$;
 
+-- Administrador e Gerente são PERFIL da ficha, como no sistema
+-- (perfilDe), não o nome da função resolvida: uma empresa que ainda
+-- não tenha a função "Gerente" cadastrada não pode fazer o Gerente
+-- virar Vendedor aqui dentro. (Corrigido em 18/12, ponto 1.)
 create or replace function public.fab_eh_adm(p_nome text)
 returns boolean
 language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_funcao_de(p_nome) = 'Administrador';
+  select public.fab_perfil_de(p_nome) = 'Administrador';
 $fn$;
 
 create or replace function public.fab_eh_gestor(p_nome text)
@@ -307,7 +465,7 @@ language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_funcao_de(p_nome) in ('Administrador','Gerente');
+  select public.fab_perfil_de(p_nome) in ('Administrador','Gerente');
 $fn$;
 
 -- QUEM CUIDA DA FABRICAÇÃO pelo lado do almoxarifado: receber sucata,
@@ -451,23 +609,71 @@ begin
 end
 $fn$;
 
+-- CORRIGIDO EM 18/12/2026 (conferência do Oráculo, ponto 3): antes
+-- esta função só dava o update pela chave, sem conferir nada, e tinha
+-- execute para "authenticated". Quem tivesse qualquer login podia
+-- chamá-la direto e REESCREVER o resultado de qualquer operação, até
+-- de outra empresa. Agora ela confere a chave, a empresa e se a
+-- operação já foi concluída — e o grant para authenticated saiu (veja
+-- os grants no fim desta seção).
 create or replace function public.fab_fechar_operacao(p_chave text, p_resposta jsonb)
 returns void
-language sql
+language plpgsql
 volatile
 security definer
 set search_path = public, pg_temp
 as $fn$
+declare
+  v_chave text := btrim(coalesce(p_chave,''));
+  v_loja  text;
+  v_feita timestamptz;
+begin
+  if v_chave = '' then
+    raise exception 'A operação veio sem chave.' using errcode = '22023';
+  end if;
+
+  select o.loja, o.concluido_em into v_loja, v_feita
+    from public.fabricacao_operacoes o
+   where o.chave = v_chave
+   limit 1;
+
+  if not found then
+    raise exception 'Esta operação não foi aberta. Nada foi alterado.'
+      using errcode = '22023';
+  end if;
+  if not public.minha_empresa(coalesce(v_loja,'')) then
+    raise exception 'Esta operação é de outra empresa.' using errcode = '42501';
+  end if;
+  if v_feita is not null then
+    -- já concluída: NÃO regrava o resultado da primeira vez
+    return;
+  end if;
+
   update public.fabricacao_operacoes
      set resposta = coalesce(p_resposta, '{}'::jsonb),
          concluido_em = now()
-   where chave = btrim(coalesce(p_chave,''));
+   where chave = v_chave
+     and concluido_em is null;
+end
 $fn$;
 
-revoke all on function public.fab_abrir_operacao(text, text, text, text)  from public, anon;
-revoke all on function public.fab_fechar_operacao(text, jsonb)            from public, anon;
-revoke all on function public.fab_funcao_de(text)                         from public, anon;
-revoke all on function public.fab_tem_acao(text, text)                    from public, anon;
+-- GRANTS — CORRIGIDO EM 18/12/2026 (conferência do Oráculo, ponto 3)
+-- As duas funções da TRAVA (abrir e fechar operação) são de uso
+-- INTERNO das funções de cada botão. Essas funções de botão também são
+-- security definer, então rodam como DONO e chamam estas duas sem
+-- precisar de grant nenhum. Dar execute a "authenticated" só servia
+-- para qualquer pessoa com login chamá-las por fora — abrindo chaves
+-- soltas e reescrevendo resultado de operação. O execute delas saiu.
+-- As funções de LEITURA de permissão continuam com execute para
+-- authenticated, porque só leem e a tela precisa delas.
+revoke all on function public.fab_abrir_operacao(text, text, text, text)  from public, anon, authenticated;
+revoke all on function public.fab_fechar_operacao(text, jsonb)            from public, anon, authenticated;
+revoke all on function public.fab_perfil_de(text)                         from public, anon;
+revoke all on function public.fab_loja_atual()                            from public, anon;
+revoke all on function public.fab_id_funcoes(text)                         from public, anon;
+revoke all on function public.fab_funcao_por(text, text)                   from public, anon;
+revoke all on function public.fab_funcao_de(text, text)                    from public, anon;
+revoke all on function public.fab_tem_acao(text, text, text)               from public, anon;
 revoke all on function public.fab_substituto_almox(text)                  from public, anon;
 revoke all on function public.fab_eh_almox(text, text)                    from public, anon;
 revoke all on function public.fab_eh_adm(text)                            from public, anon;
@@ -476,10 +682,16 @@ revoke all on function public.fab_pode_almoxarifado(text, text)           from p
 revoke all on function public.fab_ordem(text)                             from public, anon;
 revoke all on function public.fab_recusa_ordem(jsonb, text, integer)      from public, anon;
 
-grant execute on function public.fab_abrir_operacao(text, text, text, text) to authenticated, service_role;
-grant execute on function public.fab_fechar_operacao(text, jsonb)           to authenticated, service_role;
-grant execute on function public.fab_funcao_de(text)                        to authenticated, service_role;
-grant execute on function public.fab_tem_acao(text, text)                   to authenticated, service_role;
+-- a trava: SÓ service_role (e o dono). Nada de authenticated.
+grant execute on function public.fab_abrir_operacao(text, text, text, text) to service_role;
+grant execute on function public.fab_fechar_operacao(text, jsonb)           to service_role;
+-- as de leitura: a tela pergunta, então seguem com authenticated
+grant execute on function public.fab_perfil_de(text)                        to authenticated, service_role;
+grant execute on function public.fab_loja_atual()                           to authenticated, service_role;
+grant execute on function public.fab_id_funcoes(text)                        to authenticated, service_role;
+grant execute on function public.fab_funcao_por(text, text)                  to authenticated, service_role;
+grant execute on function public.fab_funcao_de(text, text)                   to authenticated, service_role;
+grant execute on function public.fab_tem_acao(text, text, text)              to authenticated, service_role;
 grant execute on function public.fab_substituto_almox(text)                 to authenticated, service_role;
 grant execute on function public.fab_eh_almox(text, text)                   to authenticated, service_role;
 grant execute on function public.fab_eh_adm(text)                           to authenticated, service_role;
@@ -518,6 +730,14 @@ select loja, tipo, ultimo from public.numeradores order by loja, tipo;
 
 -- (d) a trava do clique duplo faz o que promete — a segunda chamada
 --     não repete, devolve o de antes. Roda e desfaz.
+--
+--     ATENÇÃO (18/12): as duas conferem a empresa pela minha_empresa,
+--     que olha o perfil de quem está logado. No editor de SQL, que
+--     roda sem login de colaborador, elas recusam com "Esta operação é
+--     de outra empresa" — isso é o certo, não é defeito. Para ver o
+--     bloco abaixo funcionando, rode-o autenticado como um
+--     colaborador ativo da empresa 'mf'. Sem isso, pule para o (e3),
+--     que prova a mesma trava pelos grants.
 begin;
   select public.fab_abrir_operacao('conferencia-17-12','mf','teste') as primeira_vez;
   -- esperado: null (é a primeira vez)
@@ -529,7 +749,9 @@ rollback;
 -- (e) quem é quem: a conta do banco bate com a do sistema.
 --     (sem nome nenhum escrito aqui: a conferência é pela lista real)
 select x->>'nome'                                    as colaborador,
-       public.fab_funcao_de(x->>'nome')              as funcao,
+       public.fab_perfil_de(x->>'nome')              as perfil,
+       public.fab_funcao_de(x->>'nome','mf')         as funcao_mf,
+       public.fab_funcao_de(x->>'nome','wf')         as funcao_wf,
        public.fab_eh_almox(x->>'nome','mf')          as almox_mf,
        public.fab_eh_almox(x->>'nome','wf')          as almox_wf,
        public.fab_pode_almoxarifado(x->>'nome','mf') as cuida_da_fabricacao_mf
@@ -541,6 +763,84 @@ select x->>'nome'                                    as colaborador,
 -- esperado: verdadeiro só para quem tem a ação "almoxarifado" hoje
 --            (por função ou por usuário), para o substituto de cada
 --            empresa, para o Gerente e para o Administrador.
+
+
+-- (e2) A PROVA DO PONTO 1 (18/12): para TODOS os usuários ativos, a
+--      conta do banco tem de bater com a do sistema, em duas coisas:
+--        · o perfil lido pelo banco = o perfil da ficha;
+--        · a ação "almoxarifado" pelo banco = a mesma conta refeita
+--          aqui do zero, sem usar nenhuma função fab_* (permMenos,
+--          permMais e, senão, a lista da função do perfil, com o nome
+--          antigo do almoxarifado caindo na função nova).
+--      Esta consulta devolve SÓ as diferenças.
+--      >>> esperado: NENHUMA LINHA. <<<
+--      A conta é feita NAS DUAS EMPRESAS, porque config/funcoes é de
+--      cada uma ('funcoes' na Minas Filtros, 'wf:funcoes' na WF).
+with empresas as (
+  select unnest(array['mf','wf']) as loja
+), ativos as (
+  select x as ficha,
+         btrim(coalesce(x->>'nome','')) as nome,
+         coalesce(nullif(btrim(coalesce(x->>'perfil','')),''),'Vendedor') as perfil
+    from public.docs d,
+         lateral jsonb_array_elements(coalesce(d.data->'lista','[]'::jsonb)) x
+   where d.colecao='config' and d.id='usuarios'
+     and coalesce(x->>'ativo','true') <> 'false'
+), funcoes as (
+  select case when d.id like 'wf:%' then 'wf' else 'mf' end as loja,
+         btrim(coalesce(x->>'nome','')) as nome,
+         coalesce(x->'acoes','[]'::jsonb) as acoes,
+         row_number() over (partition by d.id) as ordem
+    from public.docs d,
+         lateral jsonb_array_elements(coalesce(d.data->'lista','[]'::jsonb)) x
+   where d.colecao='config' and d.id in ('funcoes','wf:funcoes')
+), pelo_sistema as (
+  select e.loja, a.nome, a.perfil,
+         case
+           when coalesce(a.ficha->'permMenos'->'acoes','[]'::jsonb) ? 'almoxarifado' then false
+           when coalesce(a.ficha->'permMais' ->'acoes','[]'::jsonb) ? 'almoxarifado' then true
+           else coalesce((
+             select f.acoes ? 'almoxarifado' from funcoes f
+              where f.loja = e.loja
+                and f.nome = coalesce(
+                      (select f2.nome from funcoes f2
+                        where f2.loja = e.loja and f2.nome = a.perfil order by f2.ordem limit 1),
+                      case when a.perfil in ('Almoxarifado','Estoquista')
+                           then (select f3.nome from funcoes f3
+                                  where f3.loja = e.loja
+                                    and f3.nome in ('Almoxarifado','Estoquista')
+                                  order by f3.ordem limit 1) end,
+                      (select f4.nome from funcoes f4
+                        where f4.loja = e.loja and f4.nome = 'Vendedor' order by f4.ordem limit 1))
+              order by f.ordem limit 1), false)
+         end as almox_sistema
+    from empresas e cross join ativos a
+)
+select s.loja                             as empresa,
+       s.nome                             as colaborador,
+       s.perfil                           as perfil_da_ficha,
+       public.fab_perfil_de(s.nome)       as perfil_pelo_banco,
+       s.almox_sistema                    as almoxarifado_pelo_sistema,
+       public.fab_tem_acao(s.nome,'almoxarifado',s.loja) as almoxarifado_pelo_banco
+  from pelo_sistema s
+ where public.fab_perfil_de(s.nome) is distinct from s.perfil
+    or public.fab_tem_acao(s.nome,'almoxarifado',s.loja) is distinct from s.almox_sistema
+ order by 1, 2;
+-- esperado: nenhuma linha. Vindo linha, o banco pensa diferente da
+--            tela e a aplicação NÃO deve seguir.
+
+
+-- (e3) A PROVA DO PONTO 3 (18/12): a trava do clique duplo não pode
+--      ser chamada por quem tem só um login.
+select p.proname,
+       has_function_privilege('authenticated', p.oid, 'execute') as authenticated_executa,
+       has_function_privilege('service_role',  p.oid, 'execute') as service_role_executa
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public'
+   and p.proname in ('fab_abrir_operacao','fab_fechar_operacao')
+ order by 1;
+-- esperado: as duas com authenticated_executa = false e
+--            service_role_executa = true.
 
 -- (f) a conferência da versão da ordem (nenhuma ordem existe ainda:
 --     a conta é feita em cima de um documento montado na hora)
@@ -566,8 +866,12 @@ select public.fab_recusa_ordem(
 --    drop function if exists public.fab_eh_adm(text);
 --    drop function if exists public.fab_eh_almox(text, text);
 --    drop function if exists public.fab_substituto_almox(text);
---    drop function if exists public.fab_tem_acao(text, text);
---    drop function if exists public.fab_funcao_de(text);
+--    drop function if exists public.fab_tem_acao(text, text, text);
+--    drop function if exists public.fab_funcao_de(text, text);
+--    drop function if exists public.fab_funcao_por(text, text);
+--    drop function if exists public.fab_id_funcoes(text);
+--    drop function if exists public.fab_loja_atual();
+--    drop function if exists public.fab_perfil_de(text);
 --
 -- 2) a tabela da trava (ela só guarda chaves de operação; nenhum
 --    registro do sistema mora nela):
