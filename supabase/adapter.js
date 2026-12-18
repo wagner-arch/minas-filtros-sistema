@@ -1556,6 +1556,63 @@
       return true;
     };
 
+    /* -------------------- links do prestador (v706, 17/12) -----------------
+       O serviço a executar (o prestador colhe a assinatura do cliente) e o recibo
+       a assinar. Tabela e funções públicas em supabase/prestador-link.sql. */
+    adapter.criarLinkPrest = async function (dados) {
+      var r = conferir(
+        await tab("prestador_links").insert(dados).select("token,expira_em").single(),
+        "criar o link do prestador",
+        false
+      );
+      return r.data;
+    };
+    adapter.linksPrestDe = async function (refId) {
+      var r = conferir(
+        await tab("prestador_links")
+          .select("token,tipo,ref_id,ref_numero,prestador,status,criado_em,criado_por,expira_em,concluido_em,assinante_nome,aplicado_em")
+          .eq("ref_id", refId).order("criado_em", { ascending: false }).limit(50),
+        "ler os links do prestador",
+        false
+      );
+      return r.data || [];
+    };
+    /* concluídos pelo prestador e ainda não trazidos para o sistema */
+    adapter.linksPrestNovos = async function (loja) {
+      var q = tab("prestador_links")
+        .select("token,loja,tipo,ref_id,ref_numero,prestador_id,prestador,assinatura,assinante_nome,foto,obs,concluido_em")
+        .eq("status", "concluido").is("aplicado_em", null).limit(30);
+      if (ehTexto(loja)) q = q.eq("loja", loja);
+      var r = conferir(await q, "ler os links concluídos pelo prestador", false);
+      return r.data || [];
+    };
+    /* um aparelho só traz cada link: marca antes; se der errado, solta */
+    adapter.reservarLinkPrest = async function (token) {
+      var r = conferir(
+        await tab("prestador_links").update({ aplicado_em: new Date().toISOString() })
+          .eq("token", token).is("aplicado_em", null).select("token"),
+        "reservar o link do prestador",
+        false
+      );
+      return !!(r.data && r.data.length);
+    };
+    adapter.soltarLinkPrest = async function (token) {
+      conferir(
+        await tab("prestador_links").update({ aplicado_em: null }).eq("token", token),
+        "soltar o link do prestador",
+        false
+      );
+      return true;
+    };
+    adapter.cancelarLinkPrest = async function (token) {
+      conferir(
+        await tab("prestador_links").update({ status: "cancelado" }).eq("token", token).eq("status", "pendente"),
+        "cancelar o link do prestador",
+        true
+      );
+      return true;
+    };
+
     /* -------------------- extensões úteis --------------------------------- */
 
     /* RESUMO DA COLECAO (v349): numa chamada so, quantos documentos existem e quando foi a
