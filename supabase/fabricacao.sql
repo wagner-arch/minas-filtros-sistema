@@ -21,6 +21,31 @@
 --       "authenticated" e a fab_fechar_operacao passou a conferir
 --       chave, empresa e operação já concluída — seção 5.
 --  As provas de cada uma estão nas conferências (e2) e (e3) do fim.
+--
+--  SEGUNDA CONFERÊNCIA DO ORÁCULO, 18/12/2026 — QUARTA CORREÇÃO
+--  (o arquivo CONTINUA sem ter sido aplicado):
+--    4. NENHUMA RESPOSTA DE PERMISSÃO PODE SAIR NULA. A
+--       fab_substituto_almox era "select coalesce(...) from docs ...
+--       limit 1": sem nenhuma linha — e hoje NÃO existe
+--       config/substituto_almox nem config/wf:substituto_almox no
+--       banco — ela não devolvia '' e sim NULO. Daí a fab_eh_almox
+--       saía NULO para quem não é do almoxarifado (verdadeiro OU
+--       nulo = nulo) e a fab_pode_almoxarifado também. Num
+--       "if not public.fab_pode_almoxarifado(...) then recusa" o NULO
+--       NÃO entra no if (not nulo = nulo): a recusa seria PULADA e
+--       qualquer pessoa faria as ações do almoxarifado nas funções de
+--       botão das fases seguintes. Agora a fab_substituto_almox
+--       devolve sempre texto, as cinco funções de permissão devolvem
+--       sempre verdadeiro ou falso e as quatro de texto devolvem
+--       sempre texto. A prova está na conferência (e4) do fim.
+--       Junto com ela ficou escrita, na seção 5 e no
+--       interno/regras-fabricacao.md, a REGRA DAS FASES SEGUINTES:
+--       toda checagem de permissão dentro de função de botão se
+--       escreve como
+--         if coalesce(public.fab_pode_xxx(...), false) is not true
+--           then <recusa>
+--       para NULO nunca liberar nada — nem que uma função futura
+--       volte a escorregar.
 --  >>> NENHUMA LINHA DE TABELA EXISTENTE É INSERIDA, ALTERADA, <<<
 --  >>> DESATIVADA OU APAGADA POR ESTE ARQUIVO. <<<
 --
@@ -285,12 +310,22 @@ language sql
 stable
 security definer
 set search_path = public, pg_temp
+-- CORRIGIDO EM 18/12/2026 (ponto 4): o coalesce foi para FORA da
+-- consulta. Sem ficha ativa (service_role, editor SQL, perfil
+-- desativado) não vinha linha nenhuma e a função saía NULA; agora o
+-- padrão 'mf' vale também nesse caso e ela devolve SEMPRE texto.
 as $fn$
-  select coalesce(nullif(btrim(coalesce(p.loja,'')),''), 'mf')
-    from public.perfis p
-   where p.user_id = auth.uid() and p.ativo
-   limit 1;
+  select coalesce(
+           (select nullif(btrim(coalesce(p.loja,'')),'')
+              from public.perfis p
+             where p.user_id = auth.uid() and p.ativo
+             limit 1),
+           'mf'
+         );
 $fn$;
+
+comment on function public.fab_loja_atual() is
+  'A empresa de CADASTRO de quem está logado (perfis.loja), ou mf. NUNCA devolve nulo. 18/12/2026.';
 
 -- O DOCUMENTO DAS FUNÇÕES, por empresa. Achado em 18/12 conferindo o
 -- banco: config/funcoes NÃO é comum às duas empresas — a Minas Filtros
@@ -372,6 +407,12 @@ comment on function public.fab_funcao_de(text, text) is
 -- A lista travada é a mesma do TRAVA_ADMIN do sistema: as telas
 -- "permissoes" e "usuarios" e a ação "gerenciarUsuarios". Aqui só as
 -- AÇÕES interessam (o banco da Fabricação não pergunta por tela).
+--
+-- PONTO 4 (18/12): esta função devolve SEMPRE verdadeiro ou falso.
+-- Todos os caminhos de saída são "return true", "return false" ou o
+-- "return coalesce(tem, false)" do fim — nenhum devolve nulo. Quem
+-- chamar mesmo assim embrulha em coalesce(..., false), porque é de
+-- graça e protege de uma mudança futura.
 create or replace function public.fab_tem_acao(p_nome text, p_acao text, p_loja text default null)
 returns boolean
 language plpgsql
@@ -420,31 +461,54 @@ comment on function public.fab_tem_acao(text, text, text) is
 -- config/substituto_almox, por empresa. Na WF o documento é
 -- 'wf:substituto_almox', como todas as configurações da segunda
 -- empresa; na Minas Filtros é o nome puro.
+--
+-- CORRIGIDO EM 18/12/2026 (ponto 4 da conferência): o coalesce estava
+-- DENTRO do select, e um select com "from ... limit 1" que não acha
+-- NENHUMA LINHA não devolve a linha com '': ele não devolve linha
+-- nenhuma, e a função sai NULA. Hoje não existe nem
+-- config/substituto_almox nem config/wf:substituto_almox, então era
+-- sempre esse o caso. Agora o coalesce está FORA, em volta da
+-- subconsulta — sem linha, o resultado é '' de verdade.
 create or replace function public.fab_substituto_almox(p_loja text)
 returns text
 language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select coalesce(btrim(coalesce(d.data->>'nome','')), '')
-    from public.docs d
-   where d.colecao = 'config'
-     and d.id = case when btrim(coalesce(p_loja,'')) = 'wf'
-                     then 'wf:substituto_almox' else 'substituto_almox' end
-   limit 1;
+  select coalesce(
+           (select btrim(coalesce(d.data->>'nome',''))
+              from public.docs d
+             where d.colecao = 'config'
+               and d.id = case when btrim(coalesce(p_loja,'')) = 'wf'
+                               then 'wf:substituto_almox' else 'substituto_almox' end
+             limit 1),
+           ''
+         );
 $fn$;
+
+comment on function public.fab_substituto_almox(text) is
+  'O substituto do estoquista daquela empresa, ou vazio. NUNCA devolve nulo. 18/12/2026.';
 
 -- É DO ALMOXARIFADO? = a ação "almoxarifado" (por função ou por
 -- usuário) OU o substituto do estoquista daquela empresa. É o ehAlmox.
+-- O coalesce de fora é a trava do ponto 4: esta resposta tem de ser
+-- verdadeiro ou falso, nunca nula, porque é dela que saem as recusas.
 create or replace function public.fab_eh_almox(p_nome text, p_loja text)
 returns boolean
 language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_tem_acao(p_nome, 'almoxarifado', p_loja)
-      or (coalesce(btrim(p_nome),'') <> '' and btrim(p_nome) = public.fab_substituto_almox(p_loja));
+  select coalesce(
+           coalesce(public.fab_tem_acao(p_nome, 'almoxarifado', p_loja), false)
+             or (coalesce(btrim(p_nome),'') <> ''
+                 and btrim(p_nome) = coalesce(public.fab_substituto_almox(p_loja), '')),
+           false
+         );
 $fn$;
+
+comment on function public.fab_eh_almox(text, text) is
+  'A ação almoxarifado naquela empresa, ou o substituto do estoquista dela. NUNCA devolve nulo. 18/12/2026.';
 
 -- Administrador e Gerente são PERFIL da ficha, como no sistema
 -- (perfilDe), não o nome da função resolvida: uma empresa que ainda
@@ -456,8 +520,11 @@ language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_perfil_de(p_nome) = 'Administrador';
+  select coalesce(public.fab_perfil_de(p_nome) = 'Administrador', false);
 $fn$;
+
+comment on function public.fab_eh_adm(text) is
+  'O perfil da ficha é Administrador? NUNCA devolve nulo. 18/12/2026.';
 
 create or replace function public.fab_eh_gestor(p_nome text)
 returns boolean
@@ -465,8 +532,11 @@ language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_perfil_de(p_nome) in ('Administrador','Gerente');
+  select coalesce(public.fab_perfil_de(p_nome) in ('Administrador','Gerente'), false);
 $fn$;
+
+comment on function public.fab_eh_gestor(text) is
+  'O perfil da ficha é Administrador ou Gerente? NUNCA devolve nulo. 18/12/2026.';
 
 -- QUEM CUIDA DA FABRICAÇÃO pelo lado do almoxarifado: receber sucata,
 -- abrir, editar e apagar ordem, autorizar requisição, confirmar
@@ -477,11 +547,31 @@ language sql
 stable
 set search_path = public, pg_temp
 as $fn$
-  select public.fab_eh_almox(p_nome, p_loja) or public.fab_eh_gestor(p_nome);
+  select coalesce(public.fab_eh_almox(p_nome, p_loja), false)
+      or coalesce(public.fab_eh_gestor(p_nome), false);
 $fn$;
 
 comment on function public.fab_pode_almoxarifado(text, text) is
-  'Almoxarife (com o substituto), Gerente e Administrador. 17/12/2026.';
+  'Almoxarife (com o substituto), Gerente e Administrador. NUNCA devolve nulo. 18/12/2026.';
+
+-- ---------------------------------------------------------------------
+-- A EMPRESA QUE VALE É A DA ORDEM (ponto 5 da conferência de 18/12)
+--
+-- A fab_loja_atual lê perfis.loja, que é a empresa de CADASTRO da
+-- pessoa. Quem entra nas duas empresas e está trabalhando na outra
+-- continua com a de cadastro ali. Por isso o p_loja das funções de
+-- permissão tem DEFAULT só por comodidade das conferências: nas
+-- funções de botão das fases seguintes a empresa é SEMPRE a da ordem
+--   v_loja := btrim(coalesce(p_ordem->>'loja',''));
+-- e ela é passada por inteiro para fab_tem_acao, fab_eh_almox,
+-- fab_funcao_de e fab_pode_almoxarifado. Nenhuma função de botão pode
+-- chamar essas quatro sem o p_loja. A fab_eh_almox e a
+-- fab_pode_almoxarifado nem têm default, de propósito: quem chama é
+-- obrigado a dizer a empresa.
+-- (Confirmado em 18/12: as funções que já existem aqui fazem assim —
+-- a fab_recusa_ordem confere a empresa pela loja da própria ordem e a
+-- fab_abrir_operacao recebe a mesma loja no p_loja.)
+-- ---------------------------------------------------------------------
 
 
 -- ---------------------------------------------------------------------
@@ -546,6 +636,17 @@ comment on function public.fab_recusa_ordem(jsonb, text, integer) is
 --
 --    Como se usa, dentro de cada função de botão das fases seguintes:
 --
+--      -- 1) A PERMISSÃO, SEMPRE ASSIM (regra do ponto 4, 18/12):
+--      --    a empresa é a DA ORDEM (v_loja), nunca o padrão, e a
+--      --    resposta passa pelo coalesce antes do if. Escrito com
+--      --    "is not true", que recusa tanto o falso quanto o nulo.
+--      if coalesce(public.fab_pode_almoxarifado(v_nome, v_loja), false) is not true then
+--        return jsonb_build_object('erro', 'Só o almoxarifado pode fazer isso.');
+--      end if;
+--      -- NUNCA escreva "if not public.fab_pode_almoxarifado(...)":
+--      -- com nulo o not vira nulo, o if não entra e a recusa some.
+--
+--      -- 2) a trava do clique duplo
 --      ja := public.fab_abrir_operacao(p_chave, v_loja, 'aceitar', p_ordem_id);
 --      if ja is not null then
 --        return ja;                       -- já tinha sido feito: devolve o de antes
@@ -841,6 +942,57 @@ select p.proname,
  order by 1;
 -- esperado: as duas com authenticated_executa = false e
 --            service_role_executa = true.
+
+-- (e4) A PROVA DO PONTO 4 (18/12): NENHUMA RESPOSTA DE PERMISSÃO SAI
+--      NULA, nem com o substituto do estoquista sem cadastrar — que é
+--      exatamente a situação de hoje (não existe
+--      config/substituto_almox nem config/wf:substituto_almox).
+--      Roda para TODOS os usuários ativos das duas empresas.
+with gente as (
+  select btrim(coalesce(x->>'nome','')) as nome,
+         btrim(coalesce(x->>'perfil','')) as perfil
+    from public.docs d,
+         lateral jsonb_array_elements(coalesce(d.data->'lista','[]'::jsonb)) x
+   where d.colecao = 'config' and d.id = 'usuarios'
+     and coalesce((x->>'ativo')::boolean, true)
+     and btrim(coalesce(x->>'nome','')) <> ''
+), emp as (
+  select * from (values ('mf'), ('wf')) as e(loja)
+), conta as (
+  select g.nome, g.perfil, e.loja,
+         public.fab_substituto_almox(e.loja)            as substituto,
+         public.fab_tem_acao(g.nome,'almoxarifado',e.loja) as tem_acao,
+         public.fab_eh_almox(g.nome, e.loja)            as eh_almox,
+         public.fab_eh_gestor(g.nome)                   as eh_gestor,
+         public.fab_pode_almoxarifado(g.nome, e.loja)   as pode
+    from gente g cross join emp e
+)
+select nome, perfil, loja, substituto, tem_acao, eh_almox, eh_gestor, pode
+  from conta
+ where substituto is null            -- tem de ser '' e não nulo
+    or tem_acao  is null
+    or eh_almox  is null
+    or eh_gestor is null
+    or pode      is null
+    -- e o resultado tem de ser o combinado: almoxarifado, Gerente
+    -- ou Administrador, e mais ninguém
+    or pode <> (tem_acao or eh_gestor
+                or (substituto <> '' and nome = substituto))
+ order by nome, loja;
+-- esperado: NENHUMA LINHA. Antes da correção, todas as pessoas que
+-- não são do almoxarifado apareciam aqui com eh_almox e pode nulos.
+
+-- (e4b) e um nome que não existe na lista devolve falso, nunca nulo:
+select public.fab_substituto_almox('mf')                      as substituto_mf,
+       public.fab_substituto_almox('wf')                      as substituto_wf,
+       public.fab_tem_acao('','almoxarifado','mf')            as sem_nome_acao,
+       public.fab_eh_almox('','mf')                           as sem_nome_almox,
+       public.fab_eh_almox('nome que nao existe','mf')        as inexistente_almox,
+       public.fab_eh_gestor('nome que nao existe')            as inexistente_gestor,
+       public.fab_pode_almoxarifado('nome que nao existe','mf') as inexistente_pode,
+       public.fab_pode_almoxarifado('nome que nao existe','wf') as inexistente_pode_wf;
+-- esperado: os dois substitutos = '' (string vazia, NÃO nulo) e os
+-- seis seguintes = false. Nenhum nulo em lugar nenhum.
 
 -- (f) a conferência da versão da ordem (nenhuma ordem existe ainda:
 --     a conta é feita em cima de um documento montado na hora)
