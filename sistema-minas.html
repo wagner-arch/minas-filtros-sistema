@@ -59297,6 +59297,35 @@ function diasUteis(de,ate){
   while(d<=f){var w=d.getDay();if(w>=1&&w<=5)n++;d.setDate(d.getDate()+1);}
   return n||1;
 }
+/* ===== A VENDA NA META DE FATURAMENTO — UMA CONTA SÓ (17/12, v705, regra dele de 09/11) =====
+   A venda conta no dia em que o CLIENTE PAGOU (dataContaVenda: cartão = dia em que passou, mesmo
+   parcelado; parcelado da loja = dia do crédito aprovado), só aprovada (vendaContaNoMes). Usam esta
+   mesma conta: a meta (realizadoMetas), o quadro "Aprovadas" do Dashboard e do Modo apresentação, os
+   produtos desses quadros, o campeão (das duas empresas) e o PDF. Como a data é uma só, a venda nunca
+   conta em dois períodos. Mês fechado em Remunerações fica com a conta antiga (v682): só quem está no
+   pedido, depreciado com o frete da loja. "fechado" = função (comp) -> true; sem ela, a empresa aberta. */
+function fechadoNaLoja(loja){return function(c){return mesFechado(loja,c);};}
+function vendaNaMetaFat(p,quem,de,ate,loja,fechado){
+  if(!p)return false;
+  loja=loja||lojaAtual;fechado=fechado||fechadoNaLoja(loja);
+  var dc=dataContaVenda(p);
+  if(ehTeste(p)||pedidoNaoEhVenda(p)||p.loja!==loja||!vendaContaNoMes(p)||!dc||dc<de||dc>ate)return false;
+  if(!quem)return true;
+  if(fechado(comp(dc)))return p.vendedor===quem||p.prospector===quem||p.instalador===quem;
+  return entraNaVenda(p,quem);
+}
+/* o valor da venda na meta: com uma pessoa, a parte dela (a conta da comissão); a equipe, a venda
+   inteira, uma vez. Venda ainda sem aprovação (sem dataContaVenda) sai pela conta de hoje. */
+function valorVendaNaMeta(p,quem,fechado){
+  var dc=dataContaVenda(p),velha=!!dc&&(fechado||fechadoNaLoja(p.loja))(comp(dc));
+  if(!quem)return velha?valorDepreciadoPedido(p):valorComissaoPedido(p);
+  return posicoesNaVenda(p,quem,!velha).reduce(function(t,x){return t+x.v;},0);
+}
+function vendasDaMetaFat(quem,de,ate){
+  var f=fechadoNaLoja(lojaAtual);
+  return pedidos.filter(function(p){return vendaNaMetaFat(p,quem,de,ate,lojaAtual,f);});
+}
+window.__metaFatMF={venda:vendaNaMetaFat,valor:valorVendaNaMeta,lista:vendasDaMetaFat};
 function realizadoMetas(quem,de,ate){
   function meu(n){return !quem||n===quem;}
   /* treinamento fica fora das metas (v376) */
@@ -59319,13 +59348,9 @@ function realizadoMetas(quem,de,ate){
      "Vendas fechadas" (vds) NÃO muda. MÊS FECHADO NÃO MUDA: o fechamento não guarda valor (o prêmio
      é refeito na hora), então a venda que conta num mês já fechado em Remunerações segue a conta
      antiga (depreciado com o frete da loja, só vendedor/prospector/instalador do pedido). */
-  function fechadaMeta(p){var dc=dataContaVenda(p);return !!dc&&mesFechado(p.loja,comp(dc));}
-  var vdsFat=pedidos.filter(function(p){
-    var dc=dataContaVenda(p);
-    if(ehTeste(p)||pedidoNaoEhVenda(p)||p.loja!==lojaAtual||!vendaContaNoMes(p)||!dc||dc<de||dc>ate)return false;
-    if(!quem)return true;
-    if(fechadaMeta(p))return p.vendedor===quem||p.prospector===quem||p.instalador===quem;
-    return entraNaVenda(p,quem);});
+  /* v705: a lista e o valor saem de vendaNaMetaFat/valorVendaNaMeta — a MESMA conta do quadro
+     "Aprovadas" do Dashboard, do Modo apresentação e do campeão (nada mudou na regra) */
+  var vdsFat=vendasDaMetaFat(quem,de,ate);
   var encSaldo=Math.round(ajustesSaldoEnc(comp(de),quem).reduce(function(a,x){return a+(+x.valor||0);},0)*100)/100;
   return {
     aniversario:ats.filter(function(a){return atendDaMetaTipo(a,lAniv);}).length,
@@ -59345,10 +59370,7 @@ function realizadoMetas(quem,de,ate){
     /* v606: o saldo da encomenda pago no mês entra na meta como entrou na comissão */
     /* v682: a mesma conta da comissão (extratoRemuneracao: posicoesNaVenda(p, quem, true)); a equipe
        toda, o depreciado sem o frete da loja de cada venda, uma vez. Mês fechado: a conta antiga. */
-    faturamento:Math.round((vdsFat.reduce(function(a,p){
-      var velha=fechadaMeta(p);
-      if(!quem)return a+(velha?valorDepreciadoPedido(p):valorComissaoPedido(p));
-      return a+posicoesNaVenda(p,quem,!velha).reduce(function(t,x){return t+x.v;},0);},0)+encSaldo)*100)/100,
+    faturamento:Math.round((vdsFat.reduce(function(a,p){return a+valorVendaNaMeta(p,quem);},0)+encSaldo)*100)/100,
     /* v682: o saldo de encomenda pago no mês que está dentro do faturamento (para a frase das telas) */
     encSaldo:encSaldo
   };
@@ -60223,9 +60245,11 @@ function dadosDash(quem,jFora){
      (faturamento, conferência da equipe, tela de Pedidos e o card de Vendas pendentes, que continua
      de qualquer data). Fora sempre: cancelada (ehCanceladaPed), teste e outra loja. A posição da
      pessoa é a de cada parte, como já era; na equipe cada pedido conta uma vez. */
-  var aprovPer=pedidos.filter(function(p){
-    return p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&vendaContaNoMes(p)&&!!dataContaVenda(p)&&noPeriodo(p.data,j)&&
-      (!quem||entraNaVenda(p,quem));});
+  /* 17/12 (v705, regra dele de 09/11): as APROVADAS do quadro contam pela DATA EM QUE O CLIENTE PAGOU,
+     com a MESMA lista e o MESMO valor da meta de faturamento (vendasDaMetaFat/valorVendaNaMeta) —
+     "Aprovadas" = faturamento da meta, centavo por centavo (o saldo de encomenda continua só na meta,
+     com a frase, v682). As assinadas que esperam o financeiro seguem pela DATA DA VENDA. */
+  var aprovPer=vendasDaMetaFat(quem,j.de,j.ate);
   var assinPer=vendasPendentes(quem).filter(function(p){
     return pedidoAssinado(p)&&p.loja===lojaAtual&&!ehTeste(p)&&!ehCanceladaPed(p)&&noPeriodo(p.data,j);});
   var prevIds={};aprovPer.forEach(function(p){prevIds[p.id]=1;});
@@ -60233,10 +60257,9 @@ function dadosDash(quem,jFora){
   var prevPed=aprovPer.concat(assinPer);
   /* v554 (16/11, regra dele): o frete pago pela LOJA não conta no Dashboard — a mesma base da
      comissão (valorComissaoPedido = depreciado − freteLoja) */
-  function depDe(l){return Math.round(l.reduce(function(a,p){return a+valorComissaoPedido(p);},0)*100)/100;}
-  function parteDe(l){return Math.round(l.reduce(function(a,p){
-    if(!quem)return a+valorComissaoPedido(p);
-    return a+posicoesNaVenda(p,quem,true).reduce(function(t,x){return t+x.v;},0);},0)*100)/100;}
+  /* v705: o valor da venda é o da meta (valorVendaNaMeta): igual ao de antes na venda de mês aberto */
+  function depDe(l){return Math.round(l.reduce(function(a,p){return a+valorVendaNaMeta(p,"");},0)*100)/100;}
+  function parteDe(l){return Math.round(l.reduce(function(a,p){return a+valorVendaNaMeta(p,quem);},0)*100)/100;}
   /* CONFERÊNCIA DA EQUIPE (v540): o depreciado de cada pedido, uma vez, = a soma das partes de quem
      está no quadro + o que não tem dono (venda sem prospector) + a parte de quem não está na lista
      (prestador que instalou ou colaborador que saiu) */
@@ -60925,10 +60948,8 @@ function apValor(p){return valorComissaoPedido(p);}
 /* v681 (14/12, regra dele): com UM vendedor, o valor é SÓ A PARTE DELE em cada venda — a mesma conta
    da comissão e do Dashboard (posicoesNaVenda sobre o depreciado sem o frete da loja, pela
    divisaoDaVenda, que já traz a divisão da OS). Em "Todos", o valor inteiro de cada venda, uma vez. */
-function apParte(p,quem){
-  if(!quem)return apValor(p);
-  return posicoesNaVenda(p,quem,true).reduce(function(t,x){return t+x.v;},0);
-}
+/* v705: a conta da meta (valorVendaNaMeta) — a mesma de antes em toda venda de mês aberto */
+function apParte(p,quem){return valorVendaNaMeta(p,quem||"");}
 function apSoma(l,quem){return Math.round(l.reduce(function(a,p){return a+apParte(p,quem);},0)*100)/100;}
 /* a semana das metas: a que contém a data escolhida (no mês e no período livre, hoje se estiver
    dentro dele; senão o último dia) */
@@ -60973,7 +60994,8 @@ function apDados(){
     if(p.loja!==lojaAtual||ehTeste(p)||ehCanceladaPed(p)||!apAssinado(p)||!apNaoRecusado(p))return false;
     ids[p.id]=1;return true;});
   function porData(a,b){return diaDe(a.data).localeCompare(diaDe(b.data))||String(a.numero||"").localeCompare(String(b.numero||""));}
-  aprov.sort(porData);aAprov.sort(porData);atras.sort(porData);
+  /* v705: as aprovadas em ordem da data do pagamento */
+  aprov.sort(function(a,b){return dataContaVenda(a).localeCompare(dataContaVenda(b))||porData(a,b);});aAprov.sort(porData);atras.sort(porData);
   var q2=aprov.concat(aAprov),q3=q2.concat(atras);
   var vA=apSoma(aprov,quem),vP=apSoma(aAprov,quem),vT=apSoma(atras,quem);
   var v2=Math.round((vA+vP)*100)/100,v3=Math.round((v2+vT)*100)/100;
@@ -61097,16 +61119,16 @@ function apCorpoHtml(d){
   var q='<div class="ap-quadros">'+
     /* v681: com um vendedor, as frases dizem "Sua parte"; em Todos, "Valor inteiro das vendas da empresa" */
     apQuadro("aprov","ap-verde","Aprovadas",d.vA,apPl(nA,"venda aprovada","vendas aprovadas"),"",
-      d.quem?"Sua parte nas vendas do período já aprovadas pelo financeiro, pela DATA DA VENDA (a meta de faturamento conta pela data em que a venda foi aprovada ou paga).":
-        "Valor inteiro das vendas da empresa já aprovadas pelo financeiro no período, pela data da venda, cada uma uma vez.")+
+      d.quem?"Sua parte nas vendas já aprovadas pelo financeiro, pela data em que o cliente pagou (a mesma conta da meta).":
+        "Valor inteiro das vendas da empresa já aprovadas pelo financeiro, pela data em que o cliente pagou (a mesma conta da meta), cada uma uma vez.")+
     apQuadro("aaprov","ap-azul","Aprovadas + a aprovar",d.v2,apPl(n2,"venda","vendas"),
       BRL(d.vP)+" esperando o financeiro ("+apPl(nP,"venda","vendas")+")",
-      d.quem?"Sua parte nas vendas aprovadas mais nas vendas assinadas do período que ainda esperam o financeiro.":
-        "Valor inteiro das vendas da empresa: as aprovadas mais as assinadas do período que ainda esperam o financeiro.")+
+      d.quem?"Sua parte nas vendas aprovadas (pela data em que o cliente pagou) mais nas vendas assinadas do período que ainda esperam o financeiro (pela data da venda).":
+        "Valor inteiro das vendas da empresa: as aprovadas (pela data em que o cliente pagou) mais as assinadas do período que ainda esperam o financeiro (pela data da venda).")+
     apQuadro("atras","ap-laranja","Com as atrasadas",d.v3,apPl(n2+nT,"venda","vendas"),
       BRL(d.vT)+" atrasado ("+apPl(nT,"venda","vendas")+" de antes do período)",
-      d.quem?"Sua parte no quadro anterior mais nas vendas assinadas de antes do período que ainda esperam o financeiro.":
-        "Valor inteiro das vendas da empresa: o quadro anterior mais as assinadas de antes do período que ainda esperam o financeiro.")+
+      d.quem?"Sua parte no quadro anterior mais nas vendas assinadas de antes do período que ainda esperam o financeiro (pela data da venda).":
+        "Valor inteiro das vendas da empresa: o quadro anterior mais as assinadas de antes do período que ainda esperam o financeiro (pela data da venda).")+
     "</div>";
   var maxG=d.grupos.length?d.grupos[0].q:1;
   var prod='<div class="ap-duas">'+
@@ -61275,6 +61297,23 @@ function apLinhasBalao(k,d){
   if(k==="atras")d.atras.forEach(function(p){L.push({p:p,s:"Atrasada"});});
   return L;
 }
+/* v705: no balão, embaixo da data da venda, a data do pagamento — a data em que a venda conta (a da meta) e a marca */
+function apMarcaPagamento(p,s,j){
+  if(s!=="Aprovada")return "aguardando o financeiro";
+  var dv=diaDe(p.data),m=[];
+  if(dv&&j&&dv<j.de)m.push("venda de antes do período, paga neste período");
+  if(dv&&j&&dv>j.ate)m.push("paga antes da data da venda");
+  if(ehCanceladaPed(p))m.push("cancelada depois do mês fechado: fica no mês, como na comissão");
+  var pg=p.pagoEm?diaDe(p.pagoEm):"",dc=dataContaVenda(p);
+  if(pg&&dc&&pg!==dc)m.push("pago em "+apData(pg)+", mês fechado: conta em "+apData(dc));
+  else if(!p.pagoEm&&dc)m.push("aprovada antes da data do pagamento existir: conta na aprovação");
+  return m.join(" · ");
+}
+function apPagamentoHtml(p,s,j){
+  var dc=s==="Aprovada"?dataContaVenda(p):"",mk=apMarcaPagamento(p,s,j);
+  return '<div class="ap-mini">'+(dc?"pagamento: "+apData(dc):"")+(dc&&mk?" · ":"")+esc(mk)+"</div>";
+}
+window.__apPagamentoMF=apMarcaPagamento;
 function apAbrirBalao(k){
   if(!AP_BAL[k])return null;
   var d=apDados(),L=apLinhasBalao(k,d);
@@ -61282,14 +61321,14 @@ function apAbrirBalao(k){
   var cls={"Aprovada":"ap-s-ok","A aprovar":"ap-s-aap","Atrasada":"ap-s-atr"};
   $("aprBalT").textContent=AP_BAL[k];
   $("aprBalS").textContent=(d.quem||"Equipe toda")+" · "+d.rot+" · "+apPl(L.length,"venda","vendas");
-  $("aprBalC").innerHTML='<div class="ap-tw"><table class="ap-tab ap-tab-bal"><thead><tr><th>Cliente</th><th>Data</th><th>Produtos</th><th>Vendedor</th>'+(um?'<th>Papel</th><th class="ap-num">Valor da venda</th><th class="ap-num">Parte de '+esc(um)+"</th>":'<th class="ap-num">Valor</th>')+'<th>Situação</th></tr></thead><tbody>'+
+  $("aprBalC").innerHTML='<div class="ap-tw"><table class="ap-tab ap-tab-bal"><thead><tr><th>Cliente</th><th>Data da venda e pagamento</th><th>Produtos</th><th>Vendedor</th>'+(um?'<th>Papel</th><th class="ap-num">Valor da venda</th><th class="ap-num">Parte de '+esc(um)+"</th>":'<th class="ap-num">Valor</th>')+'<th>Situação</th></tr></thead><tbody>'+
     (L.length?L.map(function(x){
       var p=x.p,cli=((cliPorId(p.clienteId)||{}).nome)||p.cliente||"—";
       var prods=(p.itens||[]).map(function(i){return esc(i.nome||((prodPorId(i.pid)||{}).nome)||"—")+" × "+apNum(+i.qtd||1);}).join("<br>");
       return '<tr><td><button type="button" class="ap-lnk" data-appd="'+esc(p.id)+'">'+esc(cli)+'</button><div class="ap-mini">pedido '+esc(p.numero||p.id)+"</div></td>"+
-        "<td>"+apData(diaDe(p.data))+"</td><td>"+(prods||"—")+"</td><td>"+esc(p.vendedor||"—")+"</td>"+
+        "<td>"+apData(diaDe(p.data))+apPagamentoHtml(p,x.s,d.j)+"</td><td>"+(prods||"—")+"</td><td>"+esc(p.vendedor||"—")+"</td>"+
         (um?"<td>"+esc(papeisDaPessoaNaVenda(p,um)||"—")+'</td><td class="ap-num">'+BRL(apValor(p))+'</td><td class="ap-num ap-parte">'+BRL(Math.round(apParte(p,um)*100)/100)+"</td>"
-          :'<td class="ap-num">'+BRL(apValor(p))+"</td>")+
+          :'<td class="ap-num">'+BRL(Math.round(apParte(p,"")*100)/100)+"</td>")+
         '<td><span class="ap-sit '+cls[x.s]+'">'+x.s+"</span></td></tr>";}).join("")
       :'<tr><td colspan="'+(um?8:6)+'"><p class="ap-vazio">Nenhuma venda neste quadro.</p></td></tr>')+
     '</tbody><tfoot><tr><td colspan="'+(um?6:4)+'"><b>'+(um?"Total da parte de "+esc(um):"Total")+'</b></td><td class="ap-num"><b id="aprBalTot">'+BRL(tot)+"</b></td><td></td></tr></tfoot></table></div>";
@@ -61367,12 +61406,10 @@ function campeaoJanela(tipo){
 function campeaoDaLista(lista,loja,quem,j,outra){
   var fat=0,n=0;
   function fechado(c){return outra?outra.fechamentos.some(function(f){return f&&f.loja===loja&&f.comp===c;}):mesFechado(loja,c);}
+  /* v705: a mesma conta da meta e do quadro "Aprovadas" (vendaNaMetaFat/valorVendaNaMeta) */
   lista.forEach(function(p){
-    if(!p||p.loja!==loja||ehTeste(p)||pedidoNaoEhVenda(p)||!vendaContaNoMes(p))return;
-    var dc=dataContaVenda(p);if(!dc||dc<j.de||dc>j.ate)return;
-    var velha=fechado(comp(dc));
-    if(velha?!(p.vendedor===quem||p.prospector===quem||p.instalador===quem):!entraNaVenda(p,quem))return;
-    var v=posicoesNaVenda(p,quem,!velha).reduce(function(t,x){return t+x.v;},0);if(!(v>0))return;
+    if(!vendaNaMetaFat(p,quem,j.de,j.ate,loja,fechado))return;
+    var v=valorVendaNaMeta(p,quem,fechado);if(!(v>0))return;
     fat+=v;n++;});
   if(n>0&&!outra)fat=realizadoMetas(quem,j.de,j.ate).faturamento;
   else if(n>0)fat+=outra.ajustes.filter(function(a){return a&&a.encSaldo&&a.loja===loja&&a.comp===comp(j.de)&&a.colaborador===quem;})
@@ -61733,7 +61770,7 @@ function renderDash(){
     /* v468: previsão, produtos vendidos e os grupos principais (pedido dele, 30/10) */
     /* v681 (14/12, regra dele): com uma pessoa, o número grande é a PARTE dela; a equipe, o valor inteiro */
     kpiVai("prev",quem?"Aprovadas + assinadas a aprovar (parte)":"Aprovadas + assinadas a aprovar",BRL(quem?d.prevMeta:d.prevDep),
-      d.prevAprov+" aprovada"+(d.prevAprov===1?"":"s")+" + "+d.prevAssin+" assinada"+(d.prevAssin===1?"":"s")+" esperando o financeiro · "+
+      d.prevAprov+" aprovada"+(d.prevAprov===1?"":"s")+" + "+d.prevAssin+" assinada"+(d.prevAssin===1?"":"s")+" esperando o financeiro (aprovadas pela data em que o cliente pagou, a conta da meta; assinadas pela data da venda) · "+
       (quem?"parte de "+esc(quem)+" em "+BRL(d.prevDep)+" das vendas em que participou":BRL(d.prevMeta)+" na meta da equipe")+" · "+d.prevQtd+" produto"+(d.prevQtd===1?"":"s"))+
     kpiVai("prod","Produtos vendidos",String(d.prodQtd),d.vds.length+" venda"+(d.vds.length===1?"":"s")+" no período")+
     '<div class="kpi kpi-grupos" data-dashk="prod" role="button" tabindex="0" title="Ver as vendas"><div class="l">Produtos vendidos dos grupos principais</div>'+
