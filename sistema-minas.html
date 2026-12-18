@@ -33754,9 +33754,30 @@ var PERFIS_CREDITO=["Financeiro","Administrador"];
 function podeAprovarCredito(quem){
   return podeAcao("aprovarCredito",quem);
 }
+/* ===== v708 (18/12, regra dele): VENDA PAGA ANTES DA INSTALAÇÃO =====
+   O cliente compra, paga e deixa a instalação para daqui a 1 ou 2 meses. Assinada e sem outra
+   pendência, a venda entra na fila do financeiro com a marca da data marcada; aprovada, conta na
+   comissão e na meta de todos pela data do pagamento (a regra de sempre) e fica "Aprovada ·
+   aguardando instalação". O estoque e a série só saem na conclusão da instalação. */
+var STATUS_APROV_INST="Aprovada · aguardando instalação";
+function instalacaoFuturaPed(p){return !!(p&&p.instalacao&&!p.instaladoEm);}
+function aprovadaAguardInst(p){return !!(p&&p.aprovado&&!ehCanceladaPed(p)&&!ehTeste(p)&&instalacaoFuturaPed(p));}
+function dataInstMarcada(p){return String((p&&p.instalacao)||"").split(" ")[0];}
+function statusAprovadaPed(p){return instalacaoFuturaPed(p)?STATUS_APROV_INST:"Aprovada";}
+/* entra na fila do financeiro antes da instalação: ainda não aprovada, assinada e só esperando a
+   instalação (desconto pendente tem status próprio e continua fora) */
+function filaAntesInst(p){
+  return !!p&&!ehTeste(p)&&vendaPendente(p)&&instalacaoFuturaPed(p)&&p.status==="Aguardando instalação"&&pedidoAssinado(p);
+}
+function marcaAntesInst(p){
+  return "instalação marcada para "+dataCurta(dataInstMarcada(p))+" · o estoque baixa na instalação";
+}
+window.__antesInstMF={fila:filaAntesInst,aguard:aprovadaAguardInst,marca:marcaAntesInst,STATUS:STATUS_APROV_INST};
 function etapaVenda(p){
   /* cliente de teste: a venda para aqui, com o status dizendo o que ela é (v376) */
   if(ehTeste(p))return STATUS_TESTE;
+  /* v708: venda já aprovada não volta para etapa nenhuma (a instalação concluída a deixa "Aprovada") */
+  if(p.aprovado&&!ehCanceladaPed(p))return statusAprovadaPed(p);
   if(p.abaixoTabela&&!p.descontoAutorizado)return p.descontoRecusado?"Venda com desconto recusado":"Aguardando aprovação de desconto";
   if(p.instalacao&&!p.instaladoEm)return "Aguardando instalação";
   /* cheque e boleto: o status diz na lista que aquela venda espera o crédito */
@@ -58987,7 +59008,20 @@ function quemFezManutPed(p){
   if(!p||p.manutBancada||!p.manutPor)return "";
   return p.manutPrestador?("prestador: "+p.manutPor):p.manutPor;
 }
+/* v708: aprovada ANTES da instalação, a parte do instalador fica com quem estava na venda quando ela
+   foi aprovada (instComissao); trocar quem instala depois muda o estoque, não a comissão */
 function divisaoDaVenda(p){
+  var d=divisaoDaVendaBase(p);
+  if(p&&typeof p.instComissao==="string")
+    d.partes=d.partes.map(function(x){return x.n==="Instalador"?papelDaDivisao(x.n,x.pct,p.instComissao):x;});
+  return d;
+}
+/* o instalador que conta na comissão e na meta (o do momento da aprovação, se foi antes da instalação) */
+function instaladorDaComissao(p){
+  if(p&&typeof p.instComissao==="string")return p.instComissao;
+  return (p&&(p.instalador||p.vendedor))||"";
+}
+function divisaoDaVendaBase(p){
   if(!pedidoComDivisaoOS(p))return {motivo:"",partes:[
     papelDaDivisao("Prospector",20,p&&p.prospector),
     papelDaDivisao("Vendedor",60,p&&p.vendedor),
@@ -60880,7 +60914,7 @@ function vendaNaMetaFat(p,quem,de,ate,loja,fechado){
   var dc=dataContaVenda(p);
   if(ehTeste(p)||pedidoNaoEhVenda(p)||p.loja!==loja||!vendaContaNoMes(p)||!dc||dc<de||dc>ate)return false;
   if(!quem)return true;
-  if(fechado(comp(dc)))return p.vendedor===quem||p.prospector===quem||p.instalador===quem;
+  if(fechado(comp(dc)))return p.vendedor===quem||p.prospector===quem||instaladorDaComissao(p)===quem;
   return entraNaVenda(p,quem);
 }
 /* o valor da venda na meta: com uma pessoa, a parte dela (a conta da comissão); a equipe, a venda
@@ -60907,7 +60941,7 @@ function realizadoMetas(quem,de,ate){
   var vds=pedidos.filter(function(p){
     var dc=dataContaVenda(p);
     return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
-      (!quem||p.vendedor===quem||p.prospector===quem||p.instalador===quem);});
+      (!quem||p.vendedor===quem||p.prospector===quem||instaladorDaComissao(p)===quem);});
   var lAniv=listaMetaAniv(),lPos=metaTipos.posvenda||[];
   /* ===== FATURAMENTO DA META = A CONTA DA COMISSÃO (14/12, v682, decisão dele) =====
      (1) a parte sai do depreciado SEM o frete pago pela loja (valorComissaoPedido) — frete nunca
@@ -60951,7 +60985,7 @@ function metaFatContaAntiga(quem,de,ate){
   var vds=pedidos.filter(function(p){
     var dc=dataContaVenda(p);
     return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
-      (!quem||p.vendedor===quem||p.prospector===quem||p.instalador===quem);});
+      (!quem||p.vendedor===quem||p.prospector===quem||instaladorDaComissao(p)===quem);});
   return Math.round((vds.reduce(function(a,p){
     if(!quem)return a+valorDepreciadoPedido(p);
     return a+posicoesNaVenda(p,quem).reduce(function(t,x){return t+x.v;},0);},0)+
@@ -76244,6 +76278,13 @@ function renderPedDet(){
         ?' <button class="btn ghost sm" type="button" id="pd_nfiscal">'+(nfDoPedido(p)?"Alterar":"Informar o número")+"</button>"
         :'<div class="t-sub">Quem informa é o Financeiro.</div>')+"</div>";
     if(ehGestor())ac+='<button class="btn" type="button" id="pd_reabrir">Reabrir venda</button>';
+    /* v708: aprovada antes da instalação — a data marcada, quem instala, a comissão já contada */
+    if(aprovadaAguardInst(p)){
+      av+=htmlAprovAguardInst(p);
+      if(podeInstalar(p))ac+='<button class="btn" type="button" id="pd_instalado">Abrir a instalação</button>';
+      if(podeTrocarInstAprov(p))ac+='<button class="btn ghost" type="button" id="pd_trocaInst">Trocar quem instala</button>';
+      if(pode("aprovarFinanceiro")||ehAdministrador())ac+='<button class="btn mut" type="button" id="pd_cancelar">Cancelar venda</button>';
+    }
   }
   else if(p.status==="Cancelada"){
     av+='<div class="note crit"><b>Venda cancelada</b>'+
@@ -76281,8 +76322,11 @@ function renderPedDet(){
         (verRemun?" na comissão: a venda conta "+BRL(valorDepreciadoPedido(p))+" (depreciado "+BRL(p.depreciado)+").":".")+"</div>";
     if(stp.indexOf("instalação")>=0)
       ac+='<button class="btn" type="button" id="pd_instalado">Abrir a instalação</button>';
-    if(stp==="Aguardando aprovação financeira"&&pode("aprovarFinanceiro"))
+    if((stp==="Aguardando aprovação financeira"||filaAntesInst(p))&&pode("aprovarFinanceiro"))
       ac+='<button class="btn" type="button" id="pd_irfin">Ir para a Aprovação Financeira</button>';
+    /* v708: assinada e só esperando a instalação — o financeiro já pode aprovar quando o cliente pagar */
+    if(filaAntesInst(p))av+='<div class="note"><b>Já está na fila do financeiro:</b> '+esc(marcaAntesInst(p))+
+      ". Se o cliente já pagou, o financeiro aprova agora; a venda conta pela data do pagamento.</div>";
     if(ed)ac+='<button class="btn ghost" type="button" id="pd_editar">Editar o pedido</button>';
     if(pode("aprovarFinanceiro")||ehGestor())
       ac+='<button class="btn mut" type="button" id="pd_cancelar">Cancelar venda</button>';
@@ -76507,6 +76551,7 @@ function ligarPedDet(){
   on("pd_link",function(){abrirLinkAssinatura(p);});
   on("pd_desconto",function(){abrirAutDesconto(p);});
   on("pd_instalado",async function(){await concluirInstalacao(p);renderPedDet();});
+  on("pd_trocaInst",function(){abrirTrocaInstAprov(p);});
   on("pd_irfin",function(){
     pedAberto=null;$("pedDet").hidden=true;$("pedLista").hidden=false;
     finFoco=p.id;ir("fin");renderFin();});
@@ -76541,7 +76586,7 @@ function ligarPedDet(){
   on("pd_autorizo",function(){decidir(p,true,"");});
   on("pd_nego",function(){decidir(p,false,"");});
   on("pd_desistir",function(){
-    p.reabertura=null;p.status=p.aprovado?"Aprovada":"Encerrada";
+    p.reabertura=null;p.status=p.aprovado?statusAprovadaPed(p):"Encerrada";
     pedRasc=null;
     gravarPedido(p);toast("Alterações descartadas — venda reencerrada.");renderPedDet();render();});
   on("pd_salvar",async function(){
@@ -76730,8 +76775,12 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
   var eOrcA=recusaFormaORC(p);
   if(eOrcA){toast(eOrcA);return false;}
   if(!vendaPendente(p)){toast("O pedido "+p.numero+" já foi aprovado ou está cancelado.");return false;}
-  if(p.status!=="Aguardando aprovação financeira"&&p.status!=="Aguardando aprovação de crédito"){
-    toast("O pedido "+p.numero+" ainda está em: "+p.status+".");return false;}
+  /* v708: a venda paga antes da instalação (assinada, só esperando a instalação) também aprova */
+  var antesInst=filaAntesInst(p);
+  if(p.status!=="Aguardando aprovação financeira"&&p.status!=="Aguardando aprovação de crédito"&&!antesInst){
+    toast("O pedido "+p.numero+" ainda está em: "+p.status+"."+
+      (instalacaoFuturaPed(p)&&p.status==="Aguardando instalação"&&!pedidoAssinado(p)
+        ?" Para aprovar antes da instalação, a venda precisa estar assinada pelo cliente.":""));return false;}
   /* retirada de estoque ainda não aceita pelo responsável pelo estoque: não aprova (regra do Wagner, 14/09) */
   var retNaoAceita=requisicoes.filter(function(r){return r.tipo==="retirada"&&r.pedidoId===p.id&&(r.status==="pendente"||r.status==="recusada");});
   if(retNaoAceita.length){
@@ -76758,10 +76807,12 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
      não baixa. O pedido continua aberto, "aguardando peça", até o dono receber a requisição. */
   /* a peça que já estava com o cliente ANTES da regra de 26/11 não trava e não baixa de novo —
      fica dispensada, uma vez só, com registro no histórico */
-  try{await dispensarBaixaAntiga(p);}catch(eDb){console.warn("dispensa",eDb);}
+  /* v708: aprovada antes da instalação, nada sai do estoque agora — a dispensa e a trava do saldo
+     valem na CONCLUSÃO da instalação, quando a peça sai de verdade */
+  if(!antesInst){try{await dispensarBaixaAntiga(p);}catch(eDb){console.warn("dispensa",eDb);}}
   /* v616: sem saldo no estoque de origem, a aprovação não passa — e o recado diz em quais outras
      vendas pendentes a peça foi parar, para achar onde ela está */
-  var semPeca=pedidoAguardandoPeca(p);
+  var semPeca=antesInst?[]:pedidoAguardandoPeca(p);
   if(semPeca.length){
     toast(textoSemSaldoAprov(p,semPeca));
     return false;}
@@ -76823,7 +76874,17 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
           (Math.round(pc.encProporcao*1000)/10).toString().replace(".",",")+"%)");
       }
     }
-    pc.encerrada=true;pc.status="Aprovada";pc.devolucaoFin=null;
+    pc.encerrada=true;pc.status=antesInst?STATUS_APROV_INST:"Aprovada";pc.devolucaoFin=null;
+    /* v708: aprovada antes da instalação — o registro vai na MESMA gravação, e a parte do instalador
+       na comissão fica com quem está na venda agora (trocar quem instala depois não muda a comissão) */
+    if(antesInst){
+      var parteInst=divisaoDaVendaBase(pc).partes.filter(function(x){return x.n==="Instalador";})[0];
+      pc.instComissao=String((parteInst&&parteInst.quem)||"");
+      pc.aprovadoAntesInst={em:agoraCarimbo(),por:usuarioAtual,instalacao:String(pc.instalacao||""),instalador:pc.instComissao};
+      registrarEvento(pc,"Recebimento aprovado antes da instalação (marcada para "+dataCurta(dataInstMarcada(pc)).slice(0,5)+
+        "): o estoque baixa e a série é pedida quando a instalação for concluída"+
+        (pc.instComissao?" · a parte do instalador na comissão fica com "+pc.instComissao:""));
+    }
     /* 3) GRAVA TUDO JUNTO OU NADA: parcelas, caixa, PIX/dinheiro e o pedido aprovado */
     var lista=copias.map(function(t){return {colecao:"titulos",obj:t};})
       .concat(rec.movs.concat(opcG.extras||[]).map(function(m){return {colecao:"movs",obj:m};}))
@@ -76849,7 +76910,7 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
         registrarEvento(p,"Estoque pendente: a baixa do estoque falhou na aprovação ("+estPend+"). O financeiro ficou gravado; "+
           "o almoxarifado ou o Administrador tenta baixar de novo em Demandas do Estoque.");}
     }
-    else registrarEvento(p,"Recebimento aprovado antes da instalação: o estoque baixa quando a instalação for concluída.");
+    else if(!antesInst)registrarEvento(p,"Recebimento aprovado antes da instalação: o estoque baixa quando a instalação for concluída.");
     var avisos=[];
     function aviso(t){avisos.push(t);}
     /* v584: aprovado, o direito é baixado de vez */
@@ -76863,7 +76924,8 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     catch(eCc){aviso("o crédito do cliente do pedido "+p.numero+" não foi baixado ("+motivoBanco(eCc)+")");}
     /* 05/11: o texto diz de onde a baixa saiu DE VERDADE, e não o estoque do instalador */
     var locsB={};baixou.forEach(function(b){locsB[b.local]=1;});
-    registrarEvento(p,"Recebimento aprovado · "+BRL(p.total)+" · "+(estPend?"estoque PENDENTE":"baixa no estoque de "+
+    registrarEvento(p,"Recebimento aprovado · "+BRL(p.total)+" · "+(antesInst?"o estoque baixa na instalação":
+      estPend?"estoque PENDENTE":"baixa no estoque de "+
       (baixou.length?Object.keys(locsB).map(nomeLocal).join(", "):textoLocaisBaixa(p)+" (já estava baixado)")));
     try{await gravaConf("pedidos",p);}
     catch(ePd){aviso("o histórico do pedido "+p.numero+" não foi atualizado ("+motivoBanco(ePd)+") — a aprovação já está gravada");}
@@ -76879,7 +76941,8 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     var txtAnt=ants.length?(" · crédito antecipado de "+BRL(ants.reduce(function(a,t){return a+liquidoEsperado(t);},0))+
       " em "+(ants.map(function(t){return (caixas.filter(function(z){return z.id===t.caixaId;})[0]||{}).nome||"conta não informada";})
         .filter(function(v,i,l){return l.indexOf(v)===i;}).join(", "))):"";
-    var txtOk="Pedido "+p.numero+" aprovado · "+(estPend?"ESTOQUE PENDENTE":"estoque de "+nomeLocal(loc)+" baixado")+" · "+
+    var txtOk="Pedido "+p.numero+" aprovado · "+(antesInst?"aguardando instalação ("+dataCurta(dataInstMarcada(p))+") — o estoque baixa na instalação":
+      estPend?"ESTOQUE PENDENTE":"estoque de "+nomeLocal(loc)+" baixado")+" · "+
       (pedidoDescontoFolha(p)
         ? "desconto de "+BRL(p.total)+" no salário de "+(p.vendedor||"—")+" em "+rotuloComp(comp(p.aprovadoEm||hojeISO()))+" (sem caixa)"
         : parcelas.length+" parcela(s) no Contas a Receber")+txtAnt+
@@ -76904,7 +76967,7 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
 function pedidoMudouNoBanco(p,fr){
   if(!fr)return true;
   if(String(fr.status||"")!==String(p.status||""))return true;
-  if(!!fr.aprovado!==!!p.aprovado&&fr.status==="Aprovada")return true;
+  if(!!fr.aprovado!==!!p.aprovado&&(fr.status==="Aprovada"||fr.status===STATUS_APROV_INST))return true;
   if(Math.abs((+fr.total||0)-(+p.total||0))>0.004)return true;
   try{if(JSON.stringify(fr.formas||[])!==JSON.stringify(p.formas||[]))return true;}catch(e){}
   return false;
@@ -77206,6 +77269,96 @@ function podeInstalar(p){
   return ehGestor()||usuarioAtual===respInstalacao(p)||usuarioAtual===p.instalador||usuarioAtual===p.vendedor;
 }
 async function concluirInstalacao(p){abrirInstalacao(p);return false;}
+/* ===== v708: VENDA APROVADA ANTES DA INSTALAÇÃO — o aviso da ficha e a troca de quem instala =====
+   Trocar quem instala continua possível até a instalação: a peça passa a sair do estoque do novo
+   instalador (a regra de sempre: o item no "Automático" vai para ele; o escolhido à mão fica). A
+   parte do instalador na comissão NÃO muda — fica com quem estava na venda quando ela foi aprovada. */
+function htmlAprovAguardInst(p){
+  var pr=String(p.instalacao||"").split(" "),atual=respInstalacao(p);
+  var mudou=typeof p.instComissao==="string"&&p.instComissao!==(p.instalador||p.vendedor||"");
+  return '<div class="note warn" data-aprovinst="1"><b>'+esc(STATUS_APROV_INST)+".</b> Instalação marcada para "+
+    esc(dataCurta(pr[0]))+(pr[1]?" às "+esc(pr[1]):"")+" · "+esc(atual||"—")+
+    ". O estoque baixa (de "+esc(textoLocaisBaixa(p))+") e a série é pedida a quem instala na conclusão da instalação."+
+    (mudou?'<br><b>Comissão já contada:</b> a troca do instalador não muda a comissão — a gestão acerta se precisar. '+
+      "A parte do instalador continua com "+esc(p.instComissao||"—")+".":"")+"</div>";
+}
+/* v708: as vendas aprovadas antes da instalação com a data marcada já vencida (o aviso do sino) */
+function vendasPagasNaoInstaladas(){
+  var hoje=hojeISO(),out=[];
+  (pedidos||[]).forEach(function(p){
+    if(!p||p.loja!==lojaAtual||!aprovadaAguardInst(p))return;
+    var d=dataInstMarcada(p);
+    if(!d||d>=hoje)return;
+    out.push({pedidoId:p.id,numero:p.numero||"",cliente:p.cliente||"",data:d,instalador:respInstalacao(p)});
+  });
+  return out.sort(function(a,b){return a.data.localeCompare(b.data);});
+}
+window.__pagasNaoInstMF=function(){return vendasPagasNaoInstaladas();};
+function podeTrocarInstAprov(p){
+  return aprovadaAguardInst(p)&&!p.prestadorId&&(ehGestor()||pode("aprovarFinanceiro"));
+}
+function trocarInstAprov(){return gravacaoSegura("trocarInstAprov",{},trocarInstAprov__corpo,this,arguments);}
+async function trocarInstAprov__corpo(p,novo,motivo){
+  if(!p||!aprovadaAguardInst(p)){toast("Só a venda aprovada que ainda espera a instalação troca quem instala por aqui.");return false;}
+  if(p.prestadorId){toast("A instalação deste pedido é de um prestador: troque pela venda.");return false;}
+  if(!(ehGestor()||pode("aprovarFinanceiro"))){toast("Só a gestão ou o financeiro trocam quem instala numa venda aprovada.");return false;}
+  novo=String(novo||"").trim();motivo=String(motivo||"").trim();
+  if(!novo){toast("Escolha quem vai instalar.");return false;}
+  if(!motivo){toast("Escreva o motivo da troca.");return false;}
+  var antigo=respInstalacao(p);
+  if(novo===antigo){toast(novo+" já é quem instala este pedido.");return false;}
+  var pc=copiaReg(p);
+  if(typeof pc.instComissao!=="string"){
+    var pI=divisaoDaVendaBase(pc).partes.filter(function(x){return x.n==="Instalador";})[0];
+    pc.instComissao=String((pI&&pI.quem)||"");
+  }
+  pc.instalador=novo;pc.respInstalacao=novo;
+  /* a peça no "Automático" que saía da caixinha do antigo passa para a do novo (ou o favorito dele) */
+  var locBase=locColab(novo),locFav=locBase;
+  try{var fv=favoritoDe(novo);if(fv)locFav=fv;}catch(eF){}
+  var mudaram=[];
+  itensForaDoInstalador(itensDeEstoque(pc),novo).forEach(function(i){
+    var loc=itemForaDoFavorito(i)?locBase:locFav;
+    mudaram.push((i.qtd||1)+"× "+codNomeItem(i)+" (antes: "+nomeLocal(i.estoque)+")");
+    i.trocaEst={de:i.estoque,para:loc,por:usuarioAtual,em:new Date().toISOString(),instalador:novo,aprovada:true};
+    try{if(i.serie&&controlaSeriePid(i.pid)){i.trocaEst.serieAntes=i.serie;i.serie="";}}catch(eS){}
+    i.estoque=loc;delete i.autEstoque;delete i.estEscolhido;
+    i.usoEstoque={usar:+(i.qtd||1),req:0,reqId:"",por:usuarioAtual,em:new Date().toISOString(),auto:false};
+  });
+  registrarEvento(pc,"Quem instala trocado de "+(antigo||"—")+" para "+novo+" por "+usuarioAtual+" · "+motivo+
+    (mudaram.length?" · passa a sair do estoque de "+novo+": "+mudaram.join(", "):"")+
+    " · comissão já contada: a parte do instalador continua com "+(pc.instComissao||"—")+" (a gestão acerta se precisar)");
+  try{await gravaConf("pedidos",pc);}
+  catch(eG){toast("A troca NÃO foi gravada ("+motivoBanco(eG)+"). Nada mudou.");return false;}
+  voltarReg(p,pc);
+  toast("Pedido "+p.numero+": quem instala agora é "+novo+"."+(mudaram.length?" A peça passa a sair do estoque dele.":"")+
+    " A comissão não muda.");
+  try{if(pedAberto===p)renderPedDet();}catch(eR){}
+  try{render();}catch(eR2){}
+  return true;
+}
+window.__trocaInstAprovMF=function(p,novo,motivo){return trocarInstAprov__corpo(p,novo,motivo);};
+function abrirTrocaInstAprov(p){
+  var m=$("tiaModal");
+  if(!m){m=document.createElement("div");m.className="modal";m.id="tiaModal";document.body.appendChild(m);}
+  var nomes=[];try{nomes=colabsComEstoque();}catch(eC){nomes=[];}
+  var atual=respInstalacao(p);
+  m.innerHTML='<div class="box" style="width:min(520px,100%)"><h3>Trocar quem instala · pedido '+esc(p.numero)+"</h3>"+
+    '<div class="sub" style="margin-bottom:8px">A venda já foi aprovada. A peça passa a sair do estoque de quem vai instalar; '+
+    "<b>a comissão não muda</b> — a parte do instalador fica com quem estava na venda quando ela foi aprovada.</div>"+
+    '<div class="fld"><label for="tia_quem">Quem vai instalar</label><select id="tia_quem">'+
+      nomes.filter(function(n){return n!==atual;}).map(function(n){return "<option>"+esc(n)+"</option>";}).join("")+"</select></div>"+
+    '<div class="fld"><label for="tia_motivo">Motivo</label><input id="tia_motivo" autocomplete="off"></div>'+
+    '<div class="actions"><button class="btn" type="button" id="tia_ok">Trocar</button>'+
+    '<button class="btn mut" type="button" id="tia_nao">Cancelar</button></div></div>';
+  m.hidden=false;
+  $("tia_nao").onclick=function(){m.hidden=true;};
+  $("tia_ok").onclick=async function(){
+    $("tia_ok").disabled=true;
+    var ok=false;try{ok=await trocarInstAprov(p,$("tia_quem").value,$("tia_motivo").value);}catch(e){ok=false;}
+    if(ok)m.hidden=true;else if($("tia_ok"))$("tia_ok").disabled=false;
+  };
+}
 var instAberta=null,instPag={tipo:""},instModo="";
 /* produto incluído na instalação faz parte da venda (regra do Wagner, 12/09): total,
    depreciação, base de comissão e pontos são recalculados */
@@ -77349,6 +77502,7 @@ function renderInstalacao(){
     ? '<div class="note ok"><b>Instalação finalizada</b> por '+esc(p.instaladoPor||"—")+" em "+esc(dataBR(p.instaladoEm))+". Agora: "+esc(p.status||"")+".</div>"
     : p.status==="Cancelada" ? '<div class="note crit"><b>Venda cancelada.</b></div>'
     : !pend ? '<div class="note warn"><b>'+esc(p.status||"")+".</b> A instalação só pode ser finalizada depois dessa etapa.</div>"
+    : edita&&p.aprovado ? '<div class="note ok"><b>Venda já aprovada pelo financeiro</b> (paga antes da instalação). Escreva as observações e finalize: o estoque baixa agora, de '+esc(textoLocaisBaixa(p))+", e a série é pedida a quem instala.</div>"
     : edita ? '<div class="note">Confira a venda, inclua na venda o que foi preciso na instalação (com a forma de pagamento), escreva as observações e finalize — a venda vai para a Aprovação Financeira.</div>'
     : '<div class="note warn"><b>Só '+esc(quem||"o responsável")+", o vendedor ou a gestão finalizam esta instalação.</b></div>";
   /* v565: a peça que ainda não está no estoque de quem instala aparece aqui, porque é ela que
@@ -77416,7 +77570,9 @@ function renderInstalacao(){
           return '<div class="t-sub">'+esc(String(e.quando||"").replace("T"," ").slice(0,16))+" · "+esc(e.por||"")+" · "+esc(e.texto||"")+"</div>";
         }).join("")+"</div>":"");
   }
-  $("ins_incluirSect").hidden=modoVenda;
+  /* v708: venda já aprovada (paga antes da instalação) não ganha produto nem pagamento novo aqui —
+     o financeiro já está gravado; o que mudar passa pela reabertura de sempre */
+  $("ins_incluirSect").hidden=modoVenda||!!p.aprovado;
   $("ins_obsWrap").hidden=modoVenda;
   /* fecho do prestador: aparece quando a instalação é de um prestador (05/10) */
   try{renderFechoPrest(p,edita,feita);}catch(ePf){console.warn("fecho do prestador",ePf);}
@@ -77488,17 +77644,23 @@ async function fecharInstalacaoNucleo(p,obs,quem,antesDaOS){
   await gravarPedido(p);
   /* v567: a venda já estava aprovada e faltava a instalação — a baixa do estoque é AGORA, que é
      o que veio por último. As regras do financeiro não mudam: a venda já está aprovada. */
+  /* v708: a baixa passa pela mesma rotina da aprovação. Falhou, nada some: o pedido fica com
+     "estoque pendente" (aviso no pedido e em Demandas do Estoque), como na aprovação (v678). */
   if(p.aprovado){
-    try{
-      var bxI=await baixarEstoqueDoPedido(p);
-      if(bxI.length){
-        var lcI={};bxI.forEach(function(b){lcI[b.local]=1;});
-        registrarEvento(p,"Baixa no estoque na conclusão da instalação · "+
-          Object.keys(lcI).map(nomeLocal).join(", ")+" · a venda já estava aprovada.");
-        await gravarPedido(p);
-      }
-    }catch(eBx){console.warn("baixa na instalação",eBx);
-      setTimeout(function(){toast("Atenção: a baixa do estoque desta instalação NÃO foi gravada. Avise o Administrador.");},2400);}
+    var beI=await baixarEstoqueAprovacao(p),bxI=beI.baixou||[];
+    if(beI.falhou){
+      var mtI=beI.motivo||"o banco não respondeu";
+      p.estoquePendente={em:agoraCarimbo(),por:usuarioAtual,motivo:mtI};
+      registrarEvento(p,"Estoque pendente: a baixa do estoque falhou na conclusão da instalação ("+mtI+"). A venda continua aprovada; "+
+        "o almoxarifado ou o Administrador tenta baixar de novo em Demandas do Estoque.");
+      try{await gravarPedido(p);}catch(eGp){console.warn("estoque pendente",eGp);}
+      setTimeout(function(){toast("Atenção: a baixa do estoque desta instalação falhou ("+mtI+"). O pedido ficou com \"estoque pendente\" em Demandas do Estoque.");},2400);
+    }else if(bxI.length){
+      var lcI={};bxI.forEach(function(b){lcI[b.local]=1;});
+      registrarEvento(p,"Baixa no estoque na conclusão da instalação · "+
+        Object.keys(lcI).map(nomeLocal).join(", ")+" · a venda já estava aprovada.");
+      try{await gravarPedido(p);}catch(eGp2){console.warn("histórico da baixa",eGp2);}
+    }
   }
   /* v515: com a instalação concluída, a sucata da troca entra no estoque de quem instalou */
   var errSucI="";
@@ -77547,6 +77709,10 @@ async function finalizarInstalacao__corpo(p,obs){
   /* v648 (regra dele): A INSTALAÇÃO NÃO FECHA SEM A SÉRIE do purificador e do bebedouro. É aqui
      que o aparelho está na mão de quem instala — a caixa mostra as séries do carro dele, e a
      série que não estiver lá fica marcada "série fora do estoque", avisando o almoxarifado. */
+  /* v708: a trava do saldo vem ANTES da série — sem a peça no estoque, a instalação não fecha e
+     nada é gravado (a série informada iria para o cliente antes da trava) */
+  var semPecaI0=pedidoAguardandoPeca(p);
+  if(semPecaI0.length){$("ins_alerta").innerHTML=htmlSemSaldoAprov(p,semPecaI0);return false;}
   var faltaS=itensSemSerieDoPedido(p);
   if(faltaS.length){
     $("ins_alerta").innerHTML='<div class="note crit"><b>Falta o número de série de '+
@@ -77581,10 +77747,12 @@ async function finalizarInstalacao__corpo(p,obs){
   var ms=(p.itens||[]).filter(function(i){return i.daInstalacao;}),
       usados=ms.map(function(m){return (m.qtd||1)+"× "+m.nome;}).join(", ");
   if(!confirm("Finalizar a instalação do pedido "+p.numero+" na casa de "+p.cliente+"?\n\n"+
-    (ms.length?"Incluídos na venda: "+usados+" · novo total "+BRL(p.total)+"\n\n":"")+"A venda vai para a Aprovação Financeira."))return false;
+    (ms.length?"Incluídos na venda: "+usados+" · novo total "+BRL(p.total)+"\n\n":"")+
+    (p.aprovado?"A venda já está aprovada: o estoque baixa agora.":"A venda vai para a Aprovação Financeira.")))return false;
+  var jaAprov=!!p.aprovado;
   var osFimTxt=await fecharInstalacaoNucleo(p,obs,usuarioAtual,function(){return gravarFechoPrest(p);});
   $("ins_alerta").innerHTML="";
-  toast("Instalação finalizada · pedido "+p.numero+" foi para a Aprovação Financeira."+osFimTxt);
+  toast("Instalação finalizada · pedido "+p.numero+(jaAprov?(p.estoquePendente?" · aprovada, com ESTOQUE PENDENTE.":" · aprovada, estoque baixado."):" foi para a Aprovação Financeira.")+osFimTxt);
   render();return true;
 }
 
@@ -82285,11 +82453,13 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
       '<span style="margin-left:auto"><b>'+BRL(p.total)+"</b></span></div>"+
     '<div class="t-sub" style="margin:4px 0 8px">'+esc(p.cliente)+" · vendedor "+esc(p.vendedor||"—")+
       (p.instalacao?" · instalação "+esc(respInstalacao(p)||"—")+(p.instaladoEm?" em "+esc(dataBR(p.instaladoEm)):""):" · sem instalação")+"</div>"+
+    /* v708: venda paga antes da instalação — a marca da data marcada */
+    (filaAntesInst(p)?'<div style="margin:0 0 8px"><span class="pill p-warn" data-antesinst="1">'+esc(marcaAntesInst(p))+"</span></div>":"")+
     '<div style="margin:0 0 8px"><button class="btn ghost sm" type="button" data-finver="'+p.id+'">Ver a venda completa</button></div>'+
     htmlRetiradasPedido(p)+
     htmlCreditoVenda(p)+
     htmlPendenciaVenda(p,true)+   /* v553 */
-    htmlAguardandoPeca(p)+        /* v565 */
+    (filaAntesInst(p)?"":htmlAguardandoPeca(p))+        /* v565; v708: antes da instalação, o saldo é conferido na instalação */
     htmlSerieAInformar(p)+        /* v648 */
     (p.voltouFinanceiro?'<div class="note warn"><b>Venda reaberta e alterada</b> por '+esc(p.voltouFinanceiro.por)+" em "+
       esc(dataBR(p.voltouFinanceiro.quando))+": de "+BRL(p.voltouFinanceiro.de)+" para "+BRL(p.voltouFinanceiro.para)+
@@ -83196,8 +83366,9 @@ function renderFin(){
   /* v539 (11/11): o crédito (cheque, boleto) é tarefa do financeiro — entra na fila, com a etiqueta;
      antes caía em "Ainda não chegaram", com o botão errado "Abrir a instalação" */
   var NA_FILA=["Aguardando aprovação financeira","Aguardando aprovação de crédito"];
-  var fila=daqui.filter(function(p){return vendaPendente(p)&&NA_FILA.indexOf(p.status)>=0;});
-  var antes=daqui.filter(function(p){return vendaPendente(p)&&NA_FILA.indexOf(p.status)<0;});
+  /* v708: a venda paga antes da instalação (assinada, só esperando a instalação) também entra */
+  var fila=daqui.filter(function(p){return vendaPendente(p)&&(NA_FILA.indexOf(p.status)>=0||filaAntesInst(p));});
+  var antes=daqui.filter(function(p){return vendaPendente(p)&&NA_FILA.indexOf(p.status)<0&&!filaAntesInst(p);});
   var limite=somaDias(hojeISO(),-30);
   var feitas=daqui.filter(function(p){return p.aprovado&&(p.aprovadoEm||"")>=limite;})
     .sort(function(a,b){return (b.aprovadoEm||"").localeCompare(a.aprovadoEm||"")||b.numero-a.numero;});
@@ -84049,7 +84220,7 @@ async function decidir(p,ok,obs){
   var meu=p.reabertura.precisa.filter(function(x){return x.quem===usuarioAtual&&x.ok===null;})[0];
   if(!meu)return;
   meu.ok=ok;meu.quando=iso(new Date());if(obs)meu.obs=obs;
-  if(!ok){p.reabertura.status="negada";p.status=p.aprovado?"Aprovada":"Encerrada";}
+  if(!ok){p.reabertura.status="negada";p.status=p.aprovado?statusAprovadaPed(p):"Encerrada";}
   else if(p.reabertura.precisa.every(function(x){return x.ok===true;})){
     p.reabertura.status="aprovada";p.status="Reaberta para alteração";}
   await gravarPedido(p);
@@ -91300,6 +91471,15 @@ function avisosDoTrabalho(){
         quando:x.data,
         ir:function(){ir("estAguardando");}});
     });}catch(ePa2){console.warn("aviso das peças",ePa2);}
+    /* v708: venda paga (aprovada antes da instalação) com a data marcada vencida e sem instalação.
+       Um aviso por pedido, feito na hora: some sozinho quando a instalação for concluída. */
+    try{vendasPagasNaoInstaladas().forEach(function(x){
+      L.push({chave:"pagnaoinst:"+x.pedidoId,icone:"🔧",
+        titulo:"Venda paga e não instalada: pedido "+x.numero,
+        texto:(x.cliente||"")+" · marcada para "+dataCurta(x.data)+" · instalador "+(x.instalador||"—"),
+        quando:x.data,
+        ir:function(){try{ir("pedidos");abrirPedido(pedPorId(x.pedidoId));}catch(eAp){}}});
+    });}catch(ePni){console.warn("aviso da venda paga não instalada",ePni);}
   }
   /* v619 (26/11, regra dele): a peça que o instalador precisa requisitar antes de instalar */
   try{pecasQueFaltamParaInstalar().forEach(function(x){
@@ -91949,7 +92129,8 @@ function eventos(){
       endInst:eiE?eiE.texto:"",endOutro:!!eiE,
       tipo:"Instalação",obs:soCompromissoPed(p)?"":(p.obsInstalacao||p.obs||""),classe:"inst",
       meu:podeInstalar(p),
-      rot:(p.instaladoEm?"Instalação finalizada":"Instalação")+" · pedido "+p.numero});
+      rot:(p.instaladoEm?"Instalação finalizada":"Instalação")+" · pedido "+p.numero+
+        (aprovadaAguardInst(p)?" · "+STATUS_APROV_INST.toLowerCase():"")});
   });
   return out.filter(function(e){return !pessoa||e.quem===pessoa;});
 }
@@ -94579,6 +94760,7 @@ function ligar(){
     try{ajustarSerieInstalacao();}catch(e){}});
   $("ins_add").onclick=async function(){
     var p=instAberta;if(!p||!podeInstalar(p))return;
+    if(p.aprovado){toast("Esta venda já foi aprovada pelo financeiro: não dá para incluir produto na instalação.");return;}
     var pr=prodPorId($("ins_prod").value);
     if(!pr){toast("Escolha o produto.");return;}
     var q=qtdInformada("ins_qtd");if(!q)return;
