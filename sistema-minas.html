@@ -2335,6 +2335,16 @@ tr.cf-nb>td{background:color-mix(in srgb,var(--crit) 8%,transparent)}
 .ap-pdf .ap-tab{min-width:0;font-size:11px}
 .ap-pdf-cab{display:flex;justify-content:space-between;gap:10px;align-items:flex-end;border-bottom:2px solid #2f62d8;padding-bottom:6px;margin-bottom:10px}
 .ap-pdf-t{font-size:20px;font-weight:800}
+.pdfl{font-size:11px;color:#16202b;background:#fff}
+.pdfl-cab{display:flex;justify-content:space-between;gap:10px;align-items:flex-end;border-bottom:2px solid #2f62d8;padding-bottom:6px;margin-bottom:8px}
+.pdfl-t{font-size:18px;font-weight:800}.pdfl-s{font-size:11px;color:#5a6472}
+.pdfl-res{display:flex;flex-wrap:wrap;gap:4px 18px;margin:0 0 8px;font-size:12px}
+.pdfl-tab{width:100%;border-collapse:collapse;font-size:10.5px;min-width:0!important}
+.pdfl-tab th,.pdfl-tab td{border-bottom:1px solid #dfe4ea;padding:4px 5px;text-align:left;vertical-align:top}
+.pdfl-tab th{background:#f1f4f8;font-weight:700}
+.pdfl-tab .num{text-align:right;white-space:nowrap}
+.pdfl-tab .t-sub{font-size:9.5px;color:#5a6472}
+.pdfl-tab .pill{white-space:normal}
 @media (min-width:1600px){.ap{font-size:17px}.ap-q-v{font-size:44px}.ap-cab h2{font-size:30px}}
 @media (max-width:900px){.ap-quadros,.ap-tres{grid-template-columns:1fr}.ap-inds{grid-template-columns:repeat(2,minmax(0,1fr))}.ap-duas{grid-template-columns:1fr}}
 @media (max-width:560px){.ap{padding:10px;border-radius:12px}.ap-topo{padding:10px}.ap-per button{padding:7px 10px}.ap-inds{grid-template-columns:1fr}
@@ -3018,6 +3028,7 @@ img{max-width:100%}
           <select id="agendaPessoa" style="max-width:260px"></select>
           <select id="agSit" style="max-width:240px" title="Situação"></select>
           <select id="agMot" style="max-width:240px" title="Motivo"></select>
+          <button class="btn ghost sm" type="button" id="cal_pdfAtras" hidden>Gerar PDF</button>
           <div class="cal-views">
             <button type="button" data-v="mes" aria-current="true">Mês</button>
             <button type="button" data-v="semana">Semana</button>
@@ -5035,6 +5046,7 @@ img{max-width:100%}
               <option value="pendencia">Com pendência</option>
             </select>
             <button class="btn sm" type="button" id="pedPendentes">Vendas pendentes</button>
+            <button class="btn ghost sm" type="button" id="pedPdfLista" hidden>Gerar PDF</button>
             <span class="sp"></span>
             <span class="count" id="pedCount"></span>
           </div>
@@ -29401,6 +29413,9 @@ function renderPedidos(){
   $("pedCount").textContent=lista.length+(lista.length===1?" pedido":" pedidos")+
     (fdP?" · do Dashboard":(semPeriodo?" · vendas pendentes de qualquer data (o período não se aplica)":""));
   faixaFiltroDash("pedidos",lista.length);
+  /* 20/12 (pedido dele): o PDF da lista na tela de Pedidos, com QUALQUER filtro (período, vendedor,
+     situações, busca, Vendas pendentes); vindo do Dashboard, o botão é o da faixa */
+  (function(){var bp=$("pedPdfLista");if(!bp)return;bp.hidden=!!fdP;bp.onclick=function(){gerarPdfLista("pedidos",bp);};})();
   /* o botao mostra quantas estao esperando, e vira a saida quando o filtro esta ligado */
   (function(){
     var bt=$("pedPendentes");if(!bt)return;
@@ -63551,9 +63566,97 @@ function faixaFiltroDash(tela,mostrados){
   w.innerHTML='<div class="note"><span><b>Do Dashboard: '+esc(fd.titulo)+"</b> · "+esc(fd.rot)+" — "+
     fd.n+(tela==="pedidos"?(fd.n===1?" pedido":" pedidos"):(fd.n===1?" registro":" registros"))+
     (mostrados!==fd.n?" ("+mostrados+" com a busca)":"")+"</span>"+
-    '<button class="btn ghost sm" type="button" data-dashsolta>Ver todos</button></div>';
+    '<span style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn ghost sm" type="button" data-dashpdf>Gerar PDF</button>'+
+    '<button class="btn ghost sm" type="button" data-dashsolta>Ver todos</button></span></div>';
   var b=w.querySelector("[data-dashsolta]");if(b)b.onclick=soltarFiltroDash;
+  var bp=w.querySelector("[data-dashpdf]");if(bp)bp.onclick=function(){gerarPdfLista(tela,bp);};
 }
+/* ===== PDF DA LISTA QUE O QUADRO DO DASHBOARD ABRIU (20/12, pedido dele) =========================
+   Cada quadro do Dashboard que tem "toque para ver" abre uma lista: na tela de Pedidos ou de
+   Atendimentos (com a faixa "Do Dashboard"), as Vendas pendentes na tela de Pedidos e as Atividades
+   atrasadas na Agenda. O botão "Gerar PDF" fica nessa lista e o PDF sai da PRÓPRIA tabela que está
+   na tela (as mesmas linhas, com a busca, se houver), sem botões; cabeçalho com o nome do quadro, a
+   empresa, o período e a pessoa, os totais da tela, a data e quem gerou. Precisa da permissão de
+   exportar (a mesma dos outros PDFs). Só lê; nada é gravado. */
+function nomeArqPdf(s){return String(s||"").normalize("NFD").replace(/[̀-ͯ]/g,"").replace(/[^A-Za-z0-9]+/g,"_").replace(/^_+|_+$/g,"").slice(0,70)||"lista";}
+function tabelaDaTelaPdf(tbodyId,tirarUltima){
+  var tb=$(tbodyId),tab=tb&&tb.closest("table");if(!tab)return "";
+  var t=tab.cloneNode(true);
+  if(tirarUltima)Array.prototype.forEach.call(t.querySelectorAll("tr"),function(tr){
+    if(tr.children.length>1&&tr.lastElementChild)tr.lastElementChild.remove();});
+  Array.prototype.forEach.call(t.querySelectorAll("button,input,select"),function(x){x.remove();});
+  Array.prototype.forEach.call(t.querySelectorAll("tr"),function(tr){tr.className="";});
+  Array.prototype.forEach.call(t.querySelectorAll("[id]"),function(x){x.removeAttribute("id");});
+  t.removeAttribute("id");t.className="pdfl-tab";
+  return t.outerHTML;
+}
+function resumoKpisPdf(id){
+  var w=$(id);if(!w)return "";
+  return Array.prototype.map.call(w.querySelectorAll(".kpi"),function(k){
+    var l=k.querySelector(".l"),v=k.querySelector(".v");
+    return "<span>"+esc(l?l.textContent.trim():"")+": <b>"+esc(v?v.textContent.trim():"")+"</b></span>";}).join("");
+}
+function infoPdfLista(tela){
+  if(tela==="pedidos"){
+    var fd=filtroDashDe("pedidos"),pend=$("pedSit")&&$("pedSit").value==="pendente";
+    var de=fd?fd.de:($("pedDe").value||""),ate=fd?fd.ate:($("pedAte").value||"");
+    /* os filtros que estavam ligados vão escritos no cabeçalho */
+    var sv=$("pedVend"),vendTxt=sv&&sv.selectedOptions&&sv.selectedOptions[0]?sv.selectedOptions[0].textContent:"",
+      busca=(($("pedBusca")||{}).value||"").trim(),
+      sitsTxt=(pedSits||[]).map(function(s){var c=document.querySelector('#pedSits [data-sit="'+s+'"]');return c?c.textContent.trim():s;}).join(", ");
+    var filtros=[pend?"de qualquer data":(dataBR(de)+" a "+dataBR(ate))];
+    if(vendTxt)filtros.push(vendTxt);
+    if(!pend)filtros.push(sitsTxt?"situação: "+sitsTxt:"todas as situações");
+    if(busca)filtros.push("busca: \u201c"+busca+"\u201d");
+    if(fd&&busca)fd={titulo:fd.titulo,rot:fd.rot+" · busca: \u201c"+busca+"\u201d",de:fd.de,ate:fd.ate};
+    return {tit:fd?fd.titulo:(pend?"Vendas pendentes":"Pedidos"),
+      sub:fd?fd.rot:filtros.join(" · "),
+      cont:($("pedCount")||{}).textContent||"",resumo:resumoKpisPdf("pedKpis"),
+      tabela:tabelaDaTelaPdf("pedBody",false),per:pend&&!fd?"ate_"+hojeISO():de+"_a_"+ate};
+  }
+  if(tela==="atend"){
+    var fa=filtroDashDe("atend");
+    return {tit:fa?fa.titulo:"Atendimentos e atividades",sub:fa?fa.rot:"",
+      cont:($("atendCount")||{}).textContent||"",resumo:"",
+      tabela:tabelaDaTelaPdf("atendBody",true),per:fa?fa.de+"_a_"+fa.ate:hojeISO()};
+  }
+  if(tela==="agenda"){
+    var sp=$("agendaPessoa"),pes=sp?sp.value:"";
+    if(soMeus()&&pes)return null;
+    var at=atividadesAtrasadas(pes),quemTxt=sp&&sp.selectedOptions&&sp.selectedOptions[0]?sp.selectedOptions[0].textContent:"";
+    var tabA='<table class="pdfl-tab"><thead><tr><th>Data</th><th>Cliente</th><th>Tipo</th><th>Responsável</th><th class="num">Atraso</th><th>Observação</th></tr></thead><tbody>'+
+      (at.length?at.map(function(a){var dd=diasAtraso(a);
+        return "<tr><td>"+esc(dataBR(a.data))+(a.inicio?'<div class="t-sub">'+esc(a.inicio)+"</div>":"")+"</td><td>"+esc(a.cliente||"—")+"</td><td>"+esc(a.tipo||"Atividade")+"</td><td>"+
+          esc(a.colaborador||"—")+'</td><td class="num">'+dd+(dd===1?" dia":" dias")+"</td><td>"+(a.obs&&!soCompromisso(a)?esc(String(a.obs).slice(0,160)):"")+"</td></tr>";}).join("")
+        :'<tr><td colspan="6">Nenhuma atividade atrasada.</td></tr>')+"</tbody></table>";
+    return {tit:"Atividades atrasadas",sub:"todas as vencidas, de qualquer data"+(quemTxt?" · "+quemTxt:""),
+      cont:at.length+(at.length===1?" atividade":" atividades"),resumo:"",tabela:tabA,per:"ate_"+hojeISO()};
+  }
+  return null;
+}
+function htmlPdfLista(tela){
+  var i=infoPdfLista(tela);if(!i)return "";
+  return '<div class="pdfl"><div class="pdfl-cab"><div><div class="pdfl-t">'+esc(i.tit)+'</div><div class="pdfl-s">'+esc(nomeLoja())+(i.sub?" · "+esc(i.sub):"")+(i.cont?" · "+esc(i.cont):"")+"</div></div>"+
+    '<div class="pdfl-s" style="text-align:right">gerado em '+esc(dataBR(hojeISO()))+" "+esc(agoraHM())+"<br>por "+esc(usuarioAtual)+"</div></div>"+
+    (i.resumo?'<div class="pdfl-res">'+i.resumo+"</div>":"")+i.tabela+"</div>";
+}
+async function gerarPdfLista(tela,bt){
+  if(!podeExportar())return recusaExport();
+  var i=infoPdfLista(tela);
+  if(!i){toast("Não há lista para gerar o PDF.");return;}
+  if(bt){bt.disabled=true;bt.__t=bt.innerHTML;bt.textContent="Gerando o PDF…";}
+  var tmp=document.createElement("div");
+  tmp.style.cssText="position:absolute;left:-10000px;top:0;width:794px;background:#fff";
+  var folha=document.createElement("div");folha.className="pdf-captura";folha.style.cssText="width:794px;background:#fff;padding:10px 14px;box-sizing:border-box";
+  folha.innerHTML=htmlPdfLista(tela);tmp.appendChild(folha);document.body.appendChild(tmp);
+  try{
+    var arq=await pdfDoElemento(folha,nomeArqPdf(i.tit)+"_"+nomeArqPdf(nomeLoja())+"_"+i.per+".pdf",
+      {mode:["css"],avoid:["tr",".pdfl-cab"]},[8,0,8,0],{largura:794});
+    baixarArquivo(arq);toast("PDF baixado: "+arq.name);
+  }catch(e){toast("Não deu para gerar o PDF: "+((e&&e.message)||e));}
+  finally{tmp.remove();if(bt){bt.disabled=false;bt.innerHTML=bt.__t||"Gerar PDF";}}
+}
+window.__pdfListaMF={html:htmlPdfLista,info:infoPdfLista,gerar:gerarPdfLista};
 /* mexer em qualquer filtro da tela solta o do Dashboard (a busca, não: ela procura dentro dele) */
 document.addEventListener("change",function(ev){
   var id=ev.target&&ev.target.id;
@@ -93857,6 +93960,8 @@ function renderCalendario(){
         (e.id&&e.id.indexOf("ped:")!==0?htmlLixeira("atividade",e.id):"")+"</div></div>";});
     area.innerHTML=hp+"</div>";ligarEventosCal();return;
   }
+  /* 20/12: o PDF das atividades atrasadas (o quadro do Dashboard abre aqui) */
+  (function(){var bp=$("cal_pdfAtras");if(!bp)return;bp.hidden=(calVista!=="atrasadas");bp.onclick=function(){gerarPdfLista("agenda",bp);};})();
   if(calVista==="atrasadas"){
     var pes=$("agendaPessoa").value;
     if(soMeus()&&pes){
