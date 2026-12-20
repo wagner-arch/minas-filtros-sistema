@@ -6662,6 +6662,10 @@ img{max-width:100%}
           <div class="fld"><label for="rv_origem">Origem do cliente</label><select id="rv_origem"></select></div>
           <div class="fld"><label for="rv_vmin">Total de</label><input id="rv_vmin" type="text" inputmode="decimal" step="0.01" min="0"></div>
           <div class="fld"><label for="rv_vmax">Total até</label><input id="rv_vmax" type="text" inputmode="decimal" step="0.01" min="0"></div>
+          <!-- v712 (20/12, pedido dele): a venda com ALGUM item na faixa escolhida (a faixa é de cada item) -->
+          <div class="fld"><label for="rv_faixa">Faixa do depreciado</label>
+            <select id="rv_faixa"><option value="">Todas as faixas</option><option value="100%">Com item em 100%</option><option value="70%">Com item em 70%</option>
+              <option value="Campanha">Com item na Campanha 50%</option><option value="Abaixo do mínimo">Com item abaixo do mínimo</option></select></div>
           <div class="fld"><label for="rv_agrupa">Agrupar por</label>
             <select id="rv_agrupa"><option value="">Sem agrupamento</option><option value="vendedor">Vendedor</option><option value="dia">Dia</option>
               <option value="forma">Forma de pagamento</option><option value="produto">Produto</option><option value="grupo">Grupo de produto</option>
@@ -52199,10 +52203,38 @@ function situacaoVendaRel(p){
   if(pedidoAprovado(p))return "Aprovada";
   return p.status||"Aguardando";
 }
+/* ===== FAIXA DO DEPRECIADO NO RELATÓRIO DE VENDAS (20/12, v712, pedido dele) =====
+   A faixa é de cada ITEM (100% · 70% · Campanha 50% · abaixo do mínimo) e sai da MESMA conta da
+   comissão: a recalcPedido com os parâmetros de sempre (linhas[].fx.n e linhas[].depI) — nenhuma
+   conta nova, nada gravado. A venda entra no filtro se tiver ALGUM item na faixa escolhida
+   (decisão dele); a coluna mostra quanto do depreciado está em cada faixa. Item coberto pelo plano
+   ou pela garantia fica fora (não tem faixa nem comissão). Com a exceção 100% do Financeiro, o item
+   continua mostrando a faixa dele (70%): a exceção muda o fator, não a faixa. */
+var ORDEM_FAIXA_REL=["100%","70%","Campanha","Abaixo do mínimo"];
+function nomeFaixaRel(n){return n==="Campanha"?"Campanha 50%":n;}
+function faixasDoPedidoRel(p){
+  var vazio={tem:{},dep:{},itens:[],txt:"—"};
+  if(!p)return vazio;
+  var r=null;
+  try{r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);}catch(e){r=null;}
+  if(!r||!r.linhas)return vazio;
+  var tem={},dep={},itens=[];
+  r.linhas.forEach(function(x){var n=x.fx&&x.fx.n;if(!n)return;
+    tem[n]=true;dep[n]=Math.round(((dep[n]||0)+(+x.depI||0))*100)/100;itens.push({i:x.i,n:n,dep:+x.depI||0});});
+  var txt=ORDEM_FAIXA_REL.filter(function(n){return tem[n];}).map(function(n){return nomeFaixaRel(n)+": "+numRel(dep[n]);}).join(" · ")||"—";
+  return {tem:tem,dep:dep,itens:itens,txt:txt};
+}
+/* agrupado por produto ou grupo: a linha é de UM item, e mostra a faixa dele */
+function textoFaixaItemRel(fx,it){
+  var x=(fx.itens||[]).filter(function(y){return y.i===it;})[0];
+  return x?nomeFaixaRel(x.n):"—";
+}
+window.__faixaRelMF={faixas:faixasDoPedidoRel};
 function relVendas(P){
   var base=$("rv_base").value,sit=$("rv_sit").value,vend=$("rv_vend").value,prosp=$("rv_prosp").value,inst=$("rv_inst").value;
   var cliQ=semAcento($("rv_cli").value||""),forma=$("rv_forma").value,grupo=$("rv_grupo").value,prod=$("rv_prod").value;
   var origem=$("rv_origem").value,vmin=valorNum("rv_vmin"),vmax=valorNum("rv_vmax"),agrupa=$("rv_agrupa").value,modo=$("rv_modo").value;
+  var fxSel=($("rv_faixa")||{}).value||"";
   function prodDe(i){return prodPorId(i.pid)||{};}
   var ls=pedidos.filter(function(p){
     if(p.loja!==lojaAtual||ehTeste(p))return false;   /* treinamento fora do relatório (v376) */
@@ -52228,6 +52260,7 @@ function relVendas(P){
     if(prod&&!(p.itens||[]).some(function(i){return i.pid===prod;}))return false;
     if(vmin!=null&&(+p.total||0)<vmin)return false;
     if(vmax!=null&&(+p.total||0)>vmax)return false;
+    if(fxSel&&!faixasDoPedidoRel(p).tem[fxSel])return false;
     return true;
   }).sort(function(a,b){return (a.data+(a.hora||"")).localeCompare(b.data+(b.hora||""))||a.numero-b.numero;});
   function linha(p){
@@ -52237,7 +52270,7 @@ function relVendas(P){
       formas:(p.formas||[]).filter(function(f){return +f.valor>0;}).map(function(f){return f.tipo+" "+(f.parc||1)+"×";}).join(" + ")+
         /* v517: quem pagou o frete (pedido antigo com frete = cliente) */
         (textoFretePed(p)?" · "+textoFretePed(p):""),
-      total:+p.total||0,dep:valorDepreciadoPedido(p),sit:situacaoVendaRel(p)};
+      total:+p.total||0,dep:valorDepreciadoPedido(p),sit:situacaoVendaRel(p),fx:faixasDoPedidoRel(p)};
   }
   var L=ls.map(linha);
   /* agrupamento: forma, produto e grupo repartem a venda (cada parte com o valor dela) */
@@ -52264,7 +52297,9 @@ function relVendas(P){
   var totV=L.reduce(function(a,l){return a+l.total;},0),totD=L.reduce(function(a,l){return a+l.dep;},0);
   var filt=filtrosUsados([["rv_base","Data","venda"],["rv_sit","Situação"],["rv_vend","Vendedor"],["rv_prosp","Prospector"],["rv_inst","Instalador"],
     ["rv_cli","Cliente"],["rv_cidade","Cidade"],["rv_uf","Estado"],["rv_origem","Origem"],["rv_forma","Forma"],["rv_grupo","Grupo"],["rv_prod","Produto"],
-    ["rv_vmin","Total de"],["rv_vmax","Total até"],["rv_agrupa","Agrupado por"]]);
+    ["rv_vmin","Total de"],["rv_vmax","Total até"],["rv_faixa","Faixa"],["rv_agrupa","Agrupado por"]]);
+  /* v712: o depreciado da faixa escolhida (a parte dos itens nela), somado no fim */
+  var totFx=fxSel?L.reduce(function(a,l){return a+(l.fx.dep[fxSel]||0);},0):0;
   var cabRel=cabecalhoRel(REL_TITULOS.vendas,P.txt+(base==="aprovacao"?" (aprovação financeira)":""),filt),h="";
   var eProd=agrupa==="produto"||agrupa==="grupo";
   if(!L.length)h+=vazioRel();
@@ -52279,27 +52314,28 @@ function relVendas(P){
           '</td><td class="n">'+(totV?numRel(v/totV*100)+"%":"—")+'</td><td class="n">'+numRel(v/nped)+"</td></tr>";}).join("")+
       '<tr class="rel-sub-l"><td>Total</td><td class="n">'+L.length+' vendas</td><td class="n">'+numRel(totV)+'</td><td class="n">'+numRel(totD)+
       '</td><td class="n">100,00%</td><td class="n">'+numRel(totV/(L.length||1))+"</td></tr></tbody></table>";
+    if(fxSel)h+=totRel([{n:"Depreciado na faixa "+nomeFaixaRel(fxSel)+":",v:totFx}],"geral");
   }else{
-    var cols='<colgroup><col style="width:6%"><col style="width:8%"><col style="width:14%"><col style="width:8%"><col style="width:9%"><col style="width:16%">'+
-      '<col style="width:14%"><col style="width:8%"><col style="width:8%"><col style="width:9%"></colgroup>';
+    var cols='<colgroup><col style="width:6%"><col style="width:7%"><col style="width:12%"><col style="width:8%"><col style="width:8%"><col style="width:14%">'+
+      '<col style="width:12%"><col style="width:8%"><col style="width:8%"><col style="width:9%"><col style="width:8%"></colgroup>';
     var cab='<thead><tr><th>Nota fiscal</th><th>Data</th><th>Cliente</th><th>Cidade</th><th>Vendedor</th><th>Produtos</th><th>Pagamento</th><th class="n">'+
-      (agrupa==="forma"||eProd?"Valor":"Total")+'</th><th class="n">Depreciado</th><th>Situação</th></tr></thead>';
+      (agrupa==="forma"||eProd?"Valor":"Total")+'</th><th class="n">Depreciado</th><th>Faixas do depreciado</th><th>Situação</th></tr></thead>';
     (agrupa?ordemG:[""]).forEach(function(g){
       var xs=agrupa?grupos[g]:partes;
       if(agrupa)h+='<div class="rel-grupo">'+esc(g)+"</div>";
       h+='<table class="rel-tab fixa larga">'+cols+cab+"<tbody>"+xs.map(function(x){var l=x.l;
         return "<tr><td>"+htmlNFVenda(l.p)+"</td><td>"+esc(dataCurta(l.data))+'</td><td class="d">'+esc(l.cliente)+'</td><td class="d">'+esc(l.cidade)+'</td><td class="d">'+esc(l.vend)+
-          '</td><td class="d">'+esc(x.it?(x.qtd+"× "+x.it.nome):l.itens)+'</td><td class="d">'+esc(l.formas)+'</td><td class="n">'+numRel(x.v)+'</td><td class="n">'+numRel(x.dep)+'</td><td class="d">'+esc(l.sit)+"</td></tr>";}).join("")+
+          '</td><td class="d">'+esc(x.it?(x.qtd+"× "+x.it.nome):l.itens)+'</td><td class="d">'+esc(l.formas)+'</td><td class="n">'+numRel(x.v)+'</td><td class="n">'+numRel(x.dep)+'</td><td class="d">'+esc(x.it?textoFaixaItemRel(l.fx,x.it):l.fx.txt)+'</td><td class="d">'+esc(l.sit)+"</td></tr>";}).join("")+
         "</tbody></table>";
       if(agrupa)h+=totRel([{n:"Total do grupo:",v:somaV(xs)},{n:"Depreciado:",v:xs.reduce(function(a,x){return a+x.dep;},0)}],"grupo");
     });
     var apr=L.filter(function(l){return l.sit==="Aprovada";});
-    h+=totRel([{n:"Total das vendas:",v:totV},{n:"Total depreciado:",v:totD},{n:"Aprovado no financeiro:",v:apr.reduce(function(a,l){return a+l.total;},0)},
-      {n:"Ticket médio:",v:totV/(L.length||1),s:1}],"geral");
+    h+=totRel([{n:"Total das vendas:",v:totV},{n:"Total depreciado:",v:totD}].concat(fxSel?[{n:"Depreciado na faixa "+nomeFaixaRel(fxSel)+":",v:totFx}]:[]).concat([{n:"Aprovado no financeiro:",v:apr.reduce(function(a,l){return a+l.total;},0)},
+      {n:"Ticket médio:",v:totV/(L.length||1),s:1}]),"geral");
   }
   h+=rodapeRel(L.length,L.length===1?"venda":"vendas");
-  var csv=[["Nota fiscal","Data","Cliente","Cidade","Origem","Prospector","Vendedor","Instalador","Produtos","Pagamento","Total","Depreciado","Situação"]];
-  L.forEach(function(l){var p=l.p;csv.push([textoNFVenda(p),dataCurta(l.data),l.cliente,l.cidade,l.origem,p.prospector||"",l.vend,p.instalador||p.vendedor||"",l.itens,l.formas,numRel(l.total),numRel(l.dep),l.sit]);});
+  var csv=[["Nota fiscal","Data","Cliente","Cidade","Origem","Prospector","Vendedor","Instalador","Produtos","Pagamento","Total","Depreciado","Faixas do depreciado","Situação"]];
+  L.forEach(function(l){var p=l.p;csv.push([textoNFVenda(p),dataCurta(l.data),l.cliente,l.cidade,l.origem,p.prospector||"",l.vend,p.instalador||p.vendedor||"",l.itens,l.formas,numRel(l.total),numRel(l.dep),l.fx.txt,l.sit]);});
   return {cab:cabRel,html:h,csv:csv,nome:"Vendas_"+P.de+"_a_"+P.ate};
 }
 
