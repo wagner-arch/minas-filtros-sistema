@@ -22102,6 +22102,12 @@ function sucatasLivresFab(){
   return sucatasFab().filter(function(u){return (u.situacaoFab||"livre")==="livre"&&!u.ordemId;})
     .sort(function(a,b){return String(a.recebidoEm||"").localeCompare(String(b.recebidoEm||""));});
 }
+/* O NÚMERO INTERNO DA SUCATA (SC-ANO-00000) reconhecido de qualquer jeito (21/12):
+   com traço, com espaço ou grudado. Só para esta checagem é que o traço e o espaço
+   saem — a série continua guardada e comparada pela norma do sistema (normSerie). */
+function ehNumeroInternoFab(s){
+  return /^SC[0-9]{4}[0-9]+$/.test(String(s||"").trim().toUpperCase().replace(/[ \-]/g,""));
+}
 /* a série vazia ou repetida ganha um número interno só dela, por empresa e por ano */
 function serieRepetidaFab(s){
   var t=normSerie(s);
@@ -22978,10 +22984,10 @@ async function confirmarApagarFab(o){
 var fabAvalO=null,fabAvalU="",fabAvalPecas=[],fabDevO=null,fabDevN=1,
     fabPecasO=null,fabPecasModo="pedir",fabPecasReq="",fabPecasLinhas=[],fabFimO=null,fabFimLs=[];
 /* a lista de produtos do cadastro, para toda escolha de peça desta aba */
-function opcoesProdutoFab(sel){
+function opcoesProdutoFab(sel,rotulo){
   var ps=(produtos||[]).filter(function(p){return (p.status||"ativo")==="ativo";})
     .sort(function(a,b){return ordAZ(a.nome||"",b.nome||"");});
-  return '<option value="">— escolha a peça —</option>'+ps.map(function(p){
+  return '<option value="">'+esc(rotulo||"— escolha a peça —")+"</option>"+ps.map(function(p){
     return '<option value="'+esc(p.id)+'"'+(String(sel||"")===p.id?" selected":"")+">"+
       esc(p.nome||"")+"</option>";}).join("");
 }
@@ -23341,7 +23347,7 @@ function htmlConfigFab(){
       :'<tr><td colspan="3">Nenhuma cor cadastrada ainda.</td></tr>')+"</tbody></table></div>";
   h+='<div class="grid g3" style="align-items:end;margin-top:8px">'+
     '<div class="fld"><label for="fabc_cor">Cor</label><input type="text" id="fabc_cor" placeholder="Branco, Preto…"></div>'+
-    '<div class="fld"><label for="fabc_prod">Produto seminovo</label><select id="fabc_prod">'+opcoesProdutoFab("")+"</select></div>"+
+    '<div class="fld"><label for="fabc_prod">Produto seminovo</label><select id="fabc_prod">'+opcoesProdutoFab("","— escolha o produto —")+"</select></div>"+
     '<div class="fld"><button class="btn" type="button" id="fabc_ok">Gravar a cor</button></div></div>';
   h+='<p class="sect-t" style="margin-top:18px">Lista padrão de peças</p>'+
     '<p class="help">Ao escolher a cor, a ordem sugere a carcaça daquela cor e estas peças. O técnico ajusta.</p>';
@@ -23944,13 +23950,36 @@ function custoSeminovoFab(pecas){
   });
   return Math.round(c*100)/100;
 }
+/* A série de saída é única NO SISTEMA, não só na empresa e não só no estoque
+   (acerto dele, 21/12). A tela confere o mesmo que o banco confere, e na mesma
+   ordem: séries e aparelhos instalados DAS DUAS EMPRESAS, sucatas da fabricação
+   e série já reservada por outra ordem que ainda não foi conferida.
+   A única liberada continua sendo a SERIES_REPETEM ("123456"). */
 function serieJaExisteFab(s){
   var n=normSerie(s);
   if(!n)return null;
-  var cad=(seriesCad||[]).filter(function(d){return serieDaLoja(d)&&d.serieNorm===n;})[0];
-  if(cad)return "a série "+s+" já está cadastrada"+(cad.produto?" em "+cad.produto:"");
+  if(serieRepetivel(s))return null;
+  var cad=(seriesCad||[]).filter(function(d){return d&&d.serieNorm===n;})[0];
+  if(cad)return "a série "+s+" já está cadastrada"+(cad.produto?" em "+cad.produto:"")+
+    (cad.loja==="wf"?" · WF Filtros":" · Minas Filtros");
+  var ap=(equipamentos||[]).filter(function(e){
+    return e&&e.ativo!==false&&normSerie(e.serie)===n;})[0];
+  if(ap){
+    var cl=ap.clienteNome||((cliPorId(ap.cliente)||{}).nome)||"";
+    return "a série "+s+" é de um aparelho que já está com o cliente"+(cl?" "+cl:"");
+  }
   var suc=sucataComAMesmaSerie(s);
   if(suc)return "a série "+s+" é de uma sucata ("+nomeSucataFab(suc)+")";
+  var res=null;
+  (fabOrdens||[]).forEach(function(o){
+    if(res)return;
+    (o.itens||[]).forEach(function(i){
+      if(res||!i.serieSaida||i.conferido)return;
+      if(normSerie(i.serieSaida)===n)res=o;
+    });
+  });
+  if(res)return "a série "+s+" já está reservada na ordem "+nomeOrdemFab(res)+
+    ", que ainda não foi conferida";
   return null;
 }
 function finalizarFabricacaoFab(){return travaSalvar("finalizarFabricacaoFab",finalizarFabricacaoFab__corpo,this,arguments);}
@@ -23976,7 +24005,7 @@ async function finalizarFabricacaoFab__corpo(id,prontos,versao){
     if(!pn)return "Cadastre qual produto seminovo corresponde à cor "+it.cor+" em Fabricação › Configurações";
     var ser=String(x.serie||"").trim();
     if(!ser)return "escreva a série de saída do aparelho "+nomeSucataFab(u);
-    if(String(ser).toUpperCase().indexOf("SC-")===0)
+    if(ehNumeroInternoFab(ser))
       return "o número interno "+ser+" é da sucata e não pode ser série de seminovo";
     var n=normSerie(ser);
     if(!serieRepetivel(ser)){
@@ -24094,6 +24123,7 @@ async function darEntradaSeminovoFab(o,it){
     obs:"Fabricação · de "+(u?nomeSucataFab(u):"")+" · cor "+(it.cor||"")+" · série "+it.serieSaida+
       " · custo "+BRL(+it.custo||0)+" · conferido por "+usuarioAtual,
     centroId:"",data:hojeISO(),por:usuarioAtual,em:new Date().toISOString(),
+    fabOrdemId:o.id,   /* o vinculo com a ordem (21/12): e por ele que o reabrir acha a entrada */
     recuperacao:{serie:it.serieSaida,produtoId:pn.id,produto:pn.nome,custo:+it.custo||0,
       pecas:pecas.map(function(y){var cu=y.doadora?0:custoPecaRecup(y.pid);
         return {pid:y.pid,nome:y.nome,cod:y.cod||"",qtd:+y.qtd||0,custoUnit:cu,
@@ -24104,8 +24134,14 @@ async function darEntradaSeminovoFab(o,it){
   catch(e){return "nada foi alterado: a entrada não foi gravada — "+(motivoBanco(e)||"confira a internet");}
   movEst.push(mov);
   it.movEntradaId=mov.id;
-  try{await porSerieNoLocal(pn.id,pn.nome,it.serieSaida,LOC_EMPRESA,
-    "Fabricado na ordem "+nomeOrdemFab(o)+" · conferido por "+usuarioAtual);}catch(e2){}
+  /* a serie tambem guarda de que ordem ela nasceu (21/12): assim a serie que pode
+     repetir nunca e confundida com o aparelho de outra ordem na hora de reabrir */
+  try{
+    var ds=await porSerieNoLocal(pn.id,pn.nome,it.serieSaida,LOC_EMPRESA,
+      "Fabricado na ordem "+nomeOrdemFab(o)+" · conferido por "+usuarioAtual);
+    if(ds&&ds.fabOrdemId!==o.id){ds.fabOrdemId=o.id;ds.fabMovEntradaId=mov.id;
+      await gravaConf("series",ds);}
+  }catch(e2){}
   if(u){
     u.situacaoFab="seminovo_no_estoque";
     u.hist=(u.hist||[]).concat([{quando:new Date().toISOString(),por:usuarioAtual,
@@ -24180,13 +24216,25 @@ function seminovoMovimentadoFab(o){
     var it=pr[i],pn=it.produtoId?prodPorId(it.produtoId):null;
     if(!pn)return {it:it,texto:"o produto seminovo do aparelho não está mais no cadastro"};
     var n=normSerie(it.serieSaida);
-    var cad=(seriesCad||[]).filter(function(d){return serieDaLoja(d)&&d.serieNorm===n&&d.produtoId===pn.id;})[0];
-    if(cad&&(String(cad.situacao||"")!=="estoque"||cad.local!==LOC_EMPRESA))
+    /* a serie QUE ESTA ORDEM criou, pelo vinculo gravado na conferencia (21/12).
+       Nao achar tambem BLOQUEIA: nulo nunca libera. */
+    var cad=(seriesCad||[]).filter(function(d){
+      return serieDaLoja(d)&&d.serieNorm===n&&d.produtoId===pn.id&&d.fabOrdemId===o.id;})[0];
+    if(!cad)return {it:it,texto:"não achei o seminovo série "+it.serieSaida+
+      " no estoque como aparelho desta ordem. Confira a entrada antes de reabrir"};
+    if(String(cad.situacao||"")!=="estoque"||cad.local!==LOC_EMPRESA)
       return {it:it,texto:"o seminovo série "+it.serieSaida+" não está mais no almoxarifado ("+
         (cad.situacao==="vendida"?"vendido":String(cad.situacao||"movimentado"))+")"};
+    /* e nenhum movimento daquele seminovo DEPOIS da entrada desta ordem */
+    var ent=(movEst||[]).filter(function(m){
+      return m&&m.loja===lojaAtual&&m.fabOrdemId===o.id&&m.destino===LOC_EMPRESA&&
+        m.produtoId===pn.id;}).sort(function(x,y){
+      return String(x.em||"")<String(y.em||"")?1:-1;})[0];
+    if(!ent)return {it:it,texto:"não achei o movimento de entrada do seminovo série "+
+      it.serieSaida+" desta ordem"};
     var saiu=(movEst||[]).filter(function(m){
       return m&&m.loja===lojaAtual&&m.produtoId===pn.id&&m.origem===LOC_EMPRESA&&
-        String(m.em||"")>String(it.finalizadoEm||"");})[0];
+        String(m.em||"")>String(ent.em||"");})[0];
     if(saiu)return {it:it,texto:"o seminovo "+pn.nome+" já teve saída do almoxarifado depois desta ordem"};
     if(saldoEm(pn.id,LOC_EMPRESA)<1)
       return {it:it,texto:"o seminovo "+pn.nome+" não está mais no estoque do almoxarifado"};

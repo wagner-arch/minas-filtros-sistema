@@ -173,25 +173,43 @@ comment on function public.fab_recusa_bancada(jsonb, text, integer, text) is
 --    ("123456", a SERIES_REPETEM da tela). O número interno da sucata
 --    (SC-AAAA-00001) NUNCA vira série de seminovo.
 -- ---------------------------------------------------------------------
-create or replace function public.fab_serie_norm(p_serie text)
-returns text
-language sql
-immutable
-set search_path = public, pg_temp
-as $fn$
-  select coalesce(upper(regexp_replace(btrim(coalesce(p_serie,'')), '[^0-9A-Za-z]', '', 'g')), '');
-$fn$;
-
+-- A NORMA DA SÉRIE É A DO SISTEMA (acerto dele, 21/12): trim + maiúsculas, nada
+-- mais. É o normSerie do JS e a public.est_serie_norm do banco, que já existe
+-- (supabase/requisicao-pegar.sql, 27/11). NÃO se cria outra norma aqui: apagar
+-- traços e pontos faria "123-456" virar a repetível e "WF-OS3009" não casar com
+-- ela mesma já gravada. A fab_serie_norm NÃO existe mais neste arquivo.
 create or replace function public.fab_serie_repetivel(p_serie text)
 returns boolean
 language sql
 immutable
 set search_path = public, pg_temp
 as $fn$
-  select coalesce(public.fab_serie_norm(p_serie) = '123456', false);
+  select coalesce(public.est_serie_norm(p_serie) = '123456', false);
 $fn$;
 
--- devolve '' quando a série pode ser usada, ou o aviso pronto
+-- SÓ PARA A CHECAGEM DO PREFIXO SC (acerto dele, 21/12): o número interno da
+-- sucata é recusado mesmo escrito sem traço ou com espaço — "SC 2026 00001",
+-- "SC202600001". Esta limpeza vale SÓ aqui dentro; a série continua guardada e
+-- comparada pela norma do sistema.
+create or replace function public.fab_ehnum_sucata(p_serie text)
+returns boolean
+language sql
+immutable
+set search_path = public, pg_temp
+as $fn$
+  select coalesce(
+    upper(regexp_replace(btrim(coalesce(p_serie,'')), '[ \-]', '', 'g'))
+      ~ '^SC[0-9]{4}[0-9]+$', false);
+$fn$;
+
+comment on function public.fab_ehnum_sucata(text) is
+  'Reconhece o número interno da sucata (SC-AAAA-00000) mesmo sem traço ou com espaço. 21/12/2026.';
+
+-- devolve '' quando a série pode ser usada, ou o aviso pronto.
+-- ÚNICA NO SISTEMA (acerto dele, 21/12), não só na empresa e não só no estoque:
+-- series das DUAS empresas, equipamentos (aparelho instalado no cliente) das
+-- duas, sucatas da fabricação e série de saída já reservada por outra ordem
+-- ainda não conferida. A mensagem diz ONDE achou.
 create or replace function public.fab_recusa_serie_saida(p_serie text, p_loja text)
 returns text
 language plpgsql
@@ -199,14 +217,14 @@ stable
 set search_path = public, pg_temp
 as $fn$
 declare
-  v_n   text := public.fab_serie_norm(p_serie);
-  v_lj  text := coalesce(nullif(btrim(coalesce(p_loja,'')),''), 'mf');
-  v_ja  text;
+  v_n    text := public.est_serie_norm(p_serie);
+  v_lj   text := coalesce(nullif(btrim(coalesce(p_loja,'')),''), 'mf');
+  v_onde text;
 begin
   if v_n = '' then
     return 'Escreva a série de saída: ela é obrigatória.';
   end if;
-  if upper(btrim(coalesce(p_serie,''))) like 'SC-%' then
+  if coalesce(public.fab_ehnum_sucata(p_serie), false) then
     return 'O número interno ' || btrim(p_serie) ||
            ' é da sucata e não pode ser série de seminovo.';
   end if;
@@ -214,28 +232,59 @@ begin
     return '';   -- a série que já pode repetir segue a regra que existe
   end if;
 
-  -- já cadastrada como série de algum produto DESTA empresa
-  select coalesce(d.data->>'produto','') into v_ja
+  -- 1) já cadastrada como série de algum produto, em QUALQUER das duas empresas
+  select coalesce(d.data->>'produto','') || ' · ' ||
+         case when coalesce(d.loja,'mf') = 'wf' then 'WF Filtros' else 'Minas Filtros' end
+    into v_onde
     from public.docs d
    where d.colecao = 'series'
-     and coalesce(d.loja, 'mf') = v_lj
-     and public.fab_serie_norm(d.data->>'serie') = v_n
+     and public.est_serie_norm(d.data->>'serie') = v_n
    limit 1;
   if found then
-    return 'A série ' || btrim(p_serie) || ' já está cadastrada' ||
-           case when coalesce(v_ja,'') <> '' then ' em ' || v_ja else '' end || '.';
+    return 'A série ' || btrim(p_serie) || ' já está cadastrada em ' ||
+           coalesce(nullif(btrim(v_onde),''), 'outro produto') || '.';
   end if;
 
-  -- é a série de uma sucata da fabricação
-  perform 1
-     from public.docs d
-    where d.colecao = 'usados'
-      and coalesce(d.loja, 'mf') = v_lj
-      and coalesce((d.data->>'fab')::boolean, false)
-      and public.fab_serie_norm(d.data->>'serie') = v_n
-    limit 1;
+  -- 2) é o aparelho instalado num cliente, em qualquer das duas empresas
+  select coalesce(d.data->>'cliente', d.data->>'clienteNome', '')
+    into v_onde
+    from public.docs d
+   where d.colecao = 'equipamentos'
+     and coalesce((d.data->>'ativo')::boolean, true)
+     and public.est_serie_norm(d.data->>'serie') = v_n
+   limit 1;
   if found then
-    return 'A série ' || btrim(p_serie) || ' é de uma sucata: escolha outra para o seminovo.';
+    return 'A série ' || btrim(p_serie) || ' é de um aparelho que já está com o cliente' ||
+           case when coalesce(v_onde,'') <> '' then ' ' || v_onde else '' end || '.';
+  end if;
+
+  -- 3) é a série de uma sucata da fabricação (as duas empresas)
+  select coalesce(d.data->>'numeroInterno', d.data->>'serie', '')
+    into v_onde
+    from public.docs d
+   where d.colecao = 'usados'
+     and coalesce((d.data->>'fab')::boolean, false)
+     and public.est_serie_norm(d.data->>'serie') = v_n
+   limit 1;
+  if found then
+    return 'A série ' || btrim(p_serie) || ' é de uma sucata' ||
+           case when coalesce(v_onde,'') <> '' then ' (' || v_onde || ')' else '' end ||
+           ': escolha outra para o seminovo.';
+  end if;
+
+  -- 4) outra ordem de fabricação já guardou esta série de saída e ainda não foi conferida
+  select coalesce(d.data->>'numero', d.id)
+    into v_onde
+    from public.docs d,
+         lateral jsonb_array_elements(coalesce(d.data->'itens','[]'::jsonb)) it
+   where d.colecao = 'fabordens'
+     and public.est_serie_norm(it->>'serieSaida') = v_n
+     and coalesce((it->>'conferido')::boolean, false) is not true
+   limit 1;
+  if found then
+    return 'A série ' || btrim(p_serie) || ' já está reservada na ordem ' ||
+           coalesce(nullif(btrim(v_onde),''), 'de outro técnico') ||
+           ', que ainda não foi conferida.';
   end if;
 
   return '';
@@ -243,13 +292,18 @@ end
 $fn$;
 
 comment on function public.fab_recusa_serie_saida(text, text) is
-  'A série de saída é obrigatória e única na empresa; SC-… é da sucata e 123456 segue a regra antiga. 18/12/2026.';
+  'A série de saída é obrigatória e única no SISTEMA (series e equipamentos das duas empresas, sucatas e séries reservadas por outra ordem); SC-… é da sucata e 123456 segue a regra antiga. 21/12/2026.';
 
 -- ---------------------------------------------------------------------
--- 4. REABRIR SÓ SE NENHUM SEMINOVO ANDOU
+-- 4. REABRIR SÓ SE NENHUM SEMINOVO ANDOU — E NULO NUNCA LIBERA
 --    Regra dele: reabrir DESFAZ a entrada dos seminovos. Se algum já
 --    foi vendido, transferido ou movimentado, BLOQUEIA com a mensagem
 --    — reabrir desfaria uma entrada que já saiu.
+--    Acerto de 21/12: não achar a série também BLOQUEIA, e a série
+--    procurada é a QUE ESTA ORDEM CRIOU (fabOrdemId gravado pela
+--    Conferência na série e no movimento da entrada), para a 123456
+--    nunca cair no aparelho de outra ordem. Além da série, nenhum
+--    movimento daquele seminovo DEPOIS da entrada.
 -- ---------------------------------------------------------------------
 create or replace function public.fab_recusa_reabrir(p_ordem jsonb, p_nome text)
 returns text
@@ -259,10 +313,13 @@ set search_path = public, pg_temp
 as $fn$
 declare
   v_lj   text := coalesce(nullif(btrim(coalesce(p_ordem->>'loja','')),''), 'mf');
+  v_id   text := coalesce(p_ordem->>'id','');
   v_it   jsonb;
   v_ser  text;
   v_sit  text;
   v_loc  text;
+  v_pid  text;
+  v_em   text;
   v_r    text;
 begin
   v_r := public.fab_recusa_bancada(p_ordem, p_nome, null, 'reabrir');
@@ -272,22 +329,62 @@ begin
 
   for v_it in select x from jsonb_array_elements(coalesce(p_ordem->'itens','[]'::jsonb)) x
   loop
-    v_ser := public.fab_serie_norm(v_it->>'serieSaida');
-    if v_ser = '' then
-      continue;                      -- este aparelho não virou seminovo
+    v_ser := public.est_serie_norm(v_it->>'serieSaida');
+    if v_ser = '' or coalesce((v_it->>'conferido')::boolean, false) is not true then
+      continue;    -- este aparelho não entrou no estoque: não há entrada a desfazer
     end if;
-    select coalesce(d.data->>'situacao',''), coalesce(d.data->>'local','')
-      into v_sit, v_loc
+
+    -- a série QUE ESTA ORDEM criou, pelo vínculo que a Conferência grava
+    select coalesce(d.data->>'situacao',''), coalesce(d.data->>'local',''),
+           coalesce(d.data->>'produtoId','')
+      into v_sit, v_loc, v_pid
       from public.docs d
      where d.colecao = 'series'
        and coalesce(d.loja, 'mf') = v_lj
-       and public.fab_serie_norm(d.data->>'serie') = v_ser
+       and public.est_serie_norm(d.data->>'serie') = v_ser
+       and coalesce(d.data->>'fabOrdemId','') = v_id
      limit 1;
-    if found and (v_sit <> 'estoque' or v_loc <> 'empresa') then
+
+    -- NULO NUNCA LIBERA: não achei a série desta ordem, não reabro
+    if not found then
+      return 'Não dá para reabrir: não achei o seminovo série ' ||
+             btrim(coalesce(v_it->>'serieSaida','')) ||
+             ' no estoque como aparelho desta ordem. Confira a entrada antes de reabrir.';
+    end if;
+
+    if coalesce(v_sit,'') <> 'estoque' or coalesce(v_loc,'') <> 'empresa' then
       return 'Não dá para reabrir: o seminovo série ' || btrim(coalesce(v_it->>'serieSaida','')) ||
              ' não está mais no almoxarifado (' ||
              case when coalesce(v_sit,'') = '' then 'movimentado' else v_sit end ||
              '). Reabrir desfaria uma entrada que já saiu.';
+    end if;
+
+    -- e nenhum movimento daquele seminovo DEPOIS da entrada desta ordem
+    select coalesce(d.data->>'em','')
+      into v_em
+      from public.docs d
+     where d.colecao = 'movest'
+       and coalesce(d.loja, 'mf') = v_lj
+       and coalesce(d.data->>'fabOrdemId','') = v_id
+       and coalesce(d.data->>'destino','') = 'empresa'
+     order by coalesce(d.data->>'em','') desc
+     limit 1;
+    if not found then
+      return 'Não dá para reabrir: não achei o movimento de entrada do seminovo série ' ||
+             btrim(coalesce(v_it->>'serieSaida','')) || ' desta ordem.';
+    end if;
+
+    perform 1
+       from public.docs d
+      where d.colecao = 'movest'
+        and coalesce(d.loja, 'mf') = v_lj
+        and coalesce(d.data->>'produtoId','') = v_pid
+        and coalesce(d.data->>'em','') > v_em
+        and coalesce(d.data->>'origem','') = 'empresa'
+      limit 1;
+    if found then
+      return 'Não dá para reabrir: o seminovo série ' || btrim(coalesce(v_it->>'serieSaida','')) ||
+             ' já teve movimento no estoque depois da entrada desta ordem.';
     end if;
   end loop;
 
@@ -296,7 +393,7 @@ end
 $fn$;
 
 comment on function public.fab_recusa_reabrir(jsonb, text) is
-  'Bloqueia a reabertura quando algum seminovo da ordem já saiu do almoxarifado. 18/12/2026.';
+  'Bloqueia a reabertura quando a série desta ordem não é achada, quando o seminovo já saiu do almoxarifado ou quando teve movimento depois da entrada. 21/12/2026.';
 
 -- ---------------------------------------------------------------------
 -- 5. OS GRANTS
@@ -309,7 +406,7 @@ revoke all on function public.fab_pode_bancada(jsonb, text)               from p
 revoke all on function public.fab_pode_conferir(jsonb, text)              from public, anon;
 revoke all on function public.fab_pode_reabrir(jsonb, text)               from public, anon;
 revoke all on function public.fab_recusa_bancada(jsonb, text, integer, text) from public, anon;
-revoke all on function public.fab_serie_norm(text)                        from public, anon;
+revoke all on function public.fab_ehnum_sucata(text)                      from public, anon;
 revoke all on function public.fab_serie_repetivel(text)                   from public, anon;
 revoke all on function public.fab_recusa_serie_saida(text, text)          from public, anon;
 revoke all on function public.fab_recusa_reabrir(jsonb, text)             from public, anon;
@@ -319,7 +416,7 @@ grant execute on function public.fab_pode_bancada(jsonb, text)               to 
 grant execute on function public.fab_pode_conferir(jsonb, text)              to authenticated, service_role;
 grant execute on function public.fab_pode_reabrir(jsonb, text)               to authenticated, service_role;
 grant execute on function public.fab_recusa_bancada(jsonb, text, integer, text) to authenticated, service_role;
-grant execute on function public.fab_serie_norm(text)                        to authenticated, service_role;
+grant execute on function public.fab_ehnum_sucata(text)                      to authenticated, service_role;
 grant execute on function public.fab_serie_repetivel(text)                   to authenticated, service_role;
 grant execute on function public.fab_recusa_serie_saida(text, text)          to authenticated, service_role;
 grant execute on function public.fab_recusa_reabrir(jsonb, text)             to authenticated, service_role;
@@ -383,13 +480,79 @@ select public.fab_recusa_bancada(
 -- minha_empresa recusa de propósito — é a mesma recusa que a (d) do
 -- supabase/fabricacao.sql explica.
 
+-- (e) PONTO 1 — A NORMA DA SÉRIE É A DO SISTEMA (21/12)
+--     A fab_serie_norm não existe mais: quem normaliza é a est_serie_norm,
+--     que só tira espaço das pontas e passa para maiúsculas.
+select public.est_serie_norm(' wf-os3009 ')           as norma_mantem_o_traco,
+       public.fab_serie_repetivel('123456')           as repetivel_certa,
+       public.fab_serie_repetivel('123-456')          as com_traco_nao_e_repetivel,
+       public.fab_recusa_serie_saida('123-456', 'mf') as com_traco_e_conferida,
+       to_regprocedure('public.fab_serie_norm(text)') as norma_velha_apagada;
+-- esperado: norma_mantem_o_traco = 'WF-OS3009'; repetivel_certa = true;
+--           com_traco_nao_e_repetivel = false; com_traco_e_conferida com aviso
+--           ou '' conforme exista a série, nunca liberada por ser "123456";
+--           norma_velha_apagada = NULL (a função antiga não está no banco).
+
+-- (f) PONTO 2 — ÚNICA NO SISTEMA, não só na empresa e não só no estoque.
+--     Para cada série que já existe em algum lugar, as DUAS empresas têm
+--     de recusar. Lê só os dez primeiros casos de cada origem.
+with achados as (
+  select 'series'       as origem, d.data->>'serie' as serie from public.docs d
+   where d.colecao = 'series' and coalesce(d.data->>'serie','') <> '' limit 10
+  union all
+  select 'equipamentos', d.data->>'serie' from public.docs d
+   where d.colecao = 'equipamentos' and coalesce(d.data->>'serie','') <> ''
+     and coalesce((d.data->>'ativo')::boolean, true) limit 10
+  union all
+  select 'sucata', d.data->>'serie' from public.docs d
+   where d.colecao = 'usados' and coalesce((d.data->>'fab')::boolean, false)
+     and coalesce(d.data->>'serie','') <> '' limit 10
+)
+select a.origem, a.serie,
+       public.fab_recusa_serie_saida(a.serie, 'mf') as recusa_mf,
+       public.fab_recusa_serie_saida(a.serie, 'wf') as recusa_wf
+  from achados a
+ where public.est_serie_norm(a.serie) <> '123456'
+   and (coalesce(public.fab_recusa_serie_saida(a.serie, 'mf'), '') = ''
+     or coalesce(public.fab_recusa_serie_saida(a.serie, 'wf'), '') = '');
+-- esperado: NENHUMA LINHA. Qualquer linha aqui é uma série que o banco
+-- deixaria repetir — e a mensagem tem de dizer onde ela já está.
+
+-- (g) PONTO 3 — REABRIR: NULO NUNCA LIBERA
+--     Ordem de exemplo montada aqui, com uma série que não existe: como
+--     não há série DESTA ordem no estoque, tem de bloquear.
+select public.fab_recusa_reabrir(
+         jsonb_build_object(
+           'id','ordem-que-nao-existe-21122026','loja','mf','situacao','concluida','versao',1,
+           'itens', jsonb_build_array(
+             jsonb_build_object('serieSaida','serie-que-nao-existe-21122026','conferido',true))),
+         'nome que nao existe') as reabre_sem_serie,
+       public.fab_recusa_reabrir(
+         jsonb_build_object(
+           'id','ordem-que-nao-existe-21122026','loja','mf','situacao','concluida','versao',1,
+           'itens', jsonb_build_array(
+             jsonb_build_object('serieSaida','','conferido',false))),
+         'nome que nao existe') as reabre_sem_seminovo;
+-- esperado: as duas com aviso em português (a permissão recusa antes, e
+-- mesmo passando dela a série não achada bloqueia). Nenhuma vazia, nenhum nulo.
+
+-- (h) PONTO 4 — O NÚMERO INTERNO DA SUCATA, escrito de qualquer jeito
+select public.fab_recusa_serie_saida('SC-2026-00001', 'mf') as com_traco,
+       public.fab_recusa_serie_saida('SC 2026 00001', 'mf') as com_espaco,
+       public.fab_recusa_serie_saida('sc202600001',   'mf') as grudado,
+       public.fab_recusa_serie_saida('SCX-2026-1',    'mf') as nao_e_numero_interno;
+-- esperado: com_traco, com_espaco e grudado com o aviso do número interno;
+-- nao_e_numero_interno segue a conferência normal da série (não é SC-ANO-…).
+
 -- =====================================================================
 --  COMO VOLTAR ATRÁS (nada depende disto, então a volta é limpa)
 -- =====================================================================
 --    drop function if exists public.fab_recusa_reabrir(jsonb, text);
 --    drop function if exists public.fab_recusa_serie_saida(text, text);
 --    drop function if exists public.fab_serie_repetivel(text);
---    drop function if exists public.fab_serie_norm(text);
+--    drop function if exists public.fab_ehnum_sucata(text);
+--    (a fab_serie_norm nao existe mais neste arquivo: a norma e a public.est_serie_norm,
+--     que e do sistema e NAO se apaga)
 --    drop function if exists public.fab_recusa_bancada(jsonb, text, integer, text);
 --    drop function if exists public.fab_pode_reabrir(jsonb, text);
 --    drop function if exists public.fab_pode_conferir(jsonb, text);
