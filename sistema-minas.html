@@ -4463,8 +4463,25 @@ img{max-width:100%}
               <option value="cancelada">Cancelada</option>
             </select>
             <select id="osTipo" style="max-width:200px"><option value="">Todos os tipos</option></select>
+            <!-- v714: onde a OS foi atendida e onde o aparelho esta agora -->
+            <select id="osOnde" style="max-width:230px" title="Onde foi atendida">
+              <option value="">Atendida em qualquer lugar</option>
+              <option value="interna">Interna (na loja)</option>
+              <option value="externa">Externa (na casa do cliente)</option>
+              <option value="veio">Externa que veio para a loja</option>
+              <option value="semlocal">Sem local definido</option>
+            </select>
+            <select id="osAparelho" style="max-width:200px" title="Onde está o aparelho">
+              <option value="">Aparelho: todos</option>
+              <option value="naloja">Está na loja agora</option>
+              <option value="fora">Não está na loja</option>
+            </select>
+            <select id="osPerBase" style="max-width:180px" title="A data do filtro é a da abertura ou a da conclusão">
+              <option value="abertura">Data de abertura</option>
+              <option value="conclusao">Data de conclusão</option>
+            </select>
             <select id="osPer" style="max-width:170px" title="Filtrar pela data">
-            <option value="">Qualquer data de abertura</option><option value="dia">Dia</option><option value="semana">Semana</option><option value="mes">Mês</option><option value="periodo">Período</option>
+            <option value="">Qualquer data</option><option value="dia">Dia</option><option value="semana">Semana</option><option value="mes">Mês</option><option value="periodo">Período</option>
           </select>
           <span class="mp-datas per-campos" id="osPerCampos" hidden><input type="date" id="osPerDe" aria-label="Dia"><span id="osPerAteR">até</span><input type="date" id="osPerAte" aria-label="Até"><input type="month" id="osPerMes" aria-label="Mês"></span>
             <span class="count" id="osCount"></span><span class="sp"></span>
@@ -72744,34 +72761,98 @@ function totalOS(o){
   var p=(o.pecas||[]).reduce(function(a,i){return a+(+i.valor||0)*(i.qtd||1);},0);
   return Math.round((p+(+o.mao||0)+(+o.taxa||0)-(+o.desconto||0)+totalItensOS(o))*100)/100;
 }
-function renderOS(){
+/* FILTROS DA LISTA DE OS (v714, pedido dele: analisar o que já foi concluído e o que está ou não na loja).
+   Só filtro: nada é gravado. Cada OS cai em UM lugar de atendimento: interna é local "loja" que NÃO veio
+   da visita externa; a que veio (veioDeExternaOS) é só "Externa que veio para a loja"; sem local é a OS
+   antiga sem o campo. O aparelho "está na loja" pela MESMA conta do botão "Equipamentos em custódia"
+   (custodiaAbertas: custódia da OS nesta empresa que não está "devolvido"). */
+function ondeDaOS(o){
+  if(!o)return "semlocal";
+  if(veioDeExternaOS(o))return "veio";
+  if(o.local==="externo")return "externa";
+  if(o.local==="loja")return "interna";
+  return "semlocal";
+}
+var ONDE_OS_TXT={interna:"internas",externa:"externas",veio:"externas que vieram para a loja",semlocal:"sem local definido"};
+/* a data da conclusão: a concluidaEm; sem ela, o dia do evento do histórico que levou a OS à situação
+   final; sem ele, a data de entrega. OS que não está numa situação final não tem conclusão. */
+function dataConclusaoOS(o){
+  if(!o||!osFechada(o))return "";
+  var d=String(o.concluidaEm||"").slice(0,10);
+  if(/^\d{4}-\d{2}-\d{2}$/.test(d))return d;
+  var fim=sitDaOS(o),nomes={entregue:["Entregue (finalizada)","Entregue"],encRecusada:["Encerrada recusada"],cancelada:["Cancelada"]}[fim]||[];
+  var h=o.historico||[];
+  for(var i=h.length-1;i>=0;i--){
+    var t=String(h[i]&&h[i].texto||""),q=String(h[i]&&h[i].quando||"").slice(0,10);
+    if(!/^\d{4}-\d{2}-\d{2}$/.test(q))continue;
+    if(nomes.some(function(n){return t.indexOf("→ "+n)>=0||t.indexOf(n)===0;}))return q;
+  }
+  d=String(o.entrega||"").slice(0,10);
+  return /^\d{4}-\d{2}-\d{2}$/.test(d)?d:"";
+}
+function textoPeriodoOS(fx){
+  if(!fx)return "";
+  if($("osPer").value==="mes"){var m=fx.de.slice(0,7);return "em "+rotuloComp(m);}
+  if($("osPer").value==="dia")return "em "+dataCurta(fx.de);
+  return "em "+textoPeriodo(fx);
+}
+/* a lista filtrada, com o que o contador conta à parte; a tela e o roteiro usam a mesma */
+function osDaLista(){
   var q=semAcento($("osBusca").value||""),s=$("osSit").value,tp=$("osTipo").value;
-  ligarPeriodo("os",renderOS);var fxO=faixaPeriodo("os");
-  if(!$("osTipo").options.length||$("osTipo").options.length===1)
-    OS_TIPOS.forEach(function(t){var o=document.createElement("option");o.value=t.k;o.textContent=t.n;$("osTipo").appendChild(o);});
+  var onde=$("osOnde")?$("osOnde").value:"",apar=$("osAparelho")?$("osAparelho").value:"";
+  var conc=!!$("osPerBase")&&$("osPerBase").value==="conclusao";
+  var fxO=faixaPeriodo("os");
+  var naLoja={};custodiaAbertas().forEach(function(k){naLoja[k.osId]=true;});
   var base=ordens.filter(function(o){return o.loja===lojaAtual&&minhaOS(o);});
-  /* a lista passou a andar pelos 12 status novos (09/10) */
+  var semData=0;
   var lista=base.filter(function(o){
       if(s==="abertas")return !osFechada(o);
       return !s||sitDaOS(o)===s;})
     .filter(function(o){return !tp||o.tipo===tp;})
-    .filter(function(o){return dentroPeriodo(fxO,o.abertura||o.criadoEm||o.data);})
+    .filter(function(o){return !onde||ondeDaOS(o)===onde;})
+    .filter(function(o){return !apar||(apar==="naloja")===!!naLoja[o.id];})
+    .filter(function(o){
+      if(!conc)return dentroPeriodo(fxO,o.abertura||o.criadoEm||o.data);
+      if(!osFechada(o))return false;
+      var d=dataConclusaoOS(o);
+      if(!d){semData++;return false;}
+      return dentroPeriodo(fxO,d);})
     .filter(function(o){
       if(!q)return true;
       return semAcento(String(o.numero)+" "+(o.cliente||"")+" "+(o.serie||"")+" "+(o.equipamento||"")).indexOf(q)>=0;})
     .sort(maisNovoPrimeiro);
-  var abertas=base.filter(function(o){return !osFechada(o);});
+  var partes=[lista.length+" OS"];
+  if(onde)partes.push(ONDE_OS_TXT[onde]);
+  if(apar)partes.push(apar==="naloja"?"aparelho na loja":"aparelho fora da loja");
+  if(tp)partes.push(osTipoN(tp));
+  if(s&&s!=="abertas")partes.push(sitOS(s).n.toLowerCase());
+  if(conc)partes.push("concluídas"+(fxO?" "+textoPeriodoOS(fxO):""));
+  else if(fxO)partes.push("abertas "+textoPeriodoOS(fxO));
+  var txt=partes.join(" · ")+(conc&&semData?" · "+semData+" concluída(s) sem data de conclusão ficaram de fora":"");
+  return {lista:lista,base:base,semData:semData,texto:txt,naLoja:naLoja};
+}
+window.__osFiltroMF={lista:osDaLista,onde:ondeDaOS,conclusao:dataConclusaoOS};
+function renderOS(){
+  ligarPeriodo("os",renderOS);
+  if($("osPerBase")&&!$("osPerBase").__ligado){$("osPerBase").__ligado=true;
+    /* pela conclusão, "Em andamento" não teria nada: passa para Todas (só a tela; nada é gravado) */
+    $("osPerBase").onchange=function(){if(this.value==="conclusao"&&$("osSit").value==="abertas")$("osSit").value="";renderOS();};}
+  if(!$("osTipo").options.length||$("osTipo").options.length===1)
+    OS_TIPOS.forEach(function(t){var o=document.createElement("option");o.value=t.k;o.textContent=t.n;$("osTipo").appendChild(o);});
+  /* a lista passou a andar pelos 12 status novos (09/10); v714: os quadros e o contador seguem TODOS os filtros */
+  var fl=osDaLista(),lista=fl.lista,base=fl.base;
+  var abertas=lista.filter(function(o){return !osFechada(o);});
   var atrasadas=abertas.filter(function(o){return o.prazo&&o.prazo<hojeISO();});
-  var aguardando=base.filter(function(o){
+  var aguardando=lista.filter(function(o){
     return ["agEquip","orcDisp","agAssin","novoOrc","recDevol"].indexOf(sitDaOS(o))>=0;});
-  var fab=base.filter(function(o){return osGarantiaFabrica(o)&&sitDaOS(o)!=="cancelada"&&!o.fabricantePagou;});
+  var fab=lista.filter(function(o){return osGarantiaFabrica(o)&&sitDaOS(o)!=="cancelada"&&!o.fabricantePagou;});
   $("osKpis").innerHTML=
     '<div class="kpi"><div class="l">Em andamento</div><div class="v">'+abertas.length+"</div></div>"+
     '<div class="kpi"><div class="l">Fora do prazo</div><div class="v" style="color:'+(atrasadas.length?"var(--crit)":"inherit")+'">'+atrasadas.length+"</div></div>"+
     '<div class="kpi"><div class="l">Aguardando o cliente</div><div class="v">'+aguardando.length+"</div></div>"+
     '<div class="kpi"><div class="l">A cobrar do fabricante</div><div class="v">'+fab.length+"</div></div>"+
     '<div class="kpi"><div class="l">Valor em aberto</div><div class="v">'+BRL(abertas.reduce(function(a,o){return a+totalOS(o);},0))+"</div></div>";
-  $("osCount").textContent=lista.length+" OS"+(fxO?" · abertas em "+textoPeriodo(fxO):"");
+  $("osCount").textContent=fl.texto;
   /* limpeza das OS de teste: só o Administrador, e só quando há OS nesta loja (05/10) */
   if($("osLimpar"))$("osLimpar").hidden=!(ehAdministrador()&&base.length>0);
   var b=$("osBody");b.innerHTML="";
@@ -97532,6 +97613,7 @@ function ligar(){
         x.setAttribute("aria-pressed",String(x===b));});};});
 
   $("osBusca").oninput=renderOS;$("osSit").onchange=renderOS;$("osTipo").onchange=renderOS;
+  if($("osOnde"))$("osOnde").onchange=renderOS;if($("osAparelho"))$("osAparelho").onchange=renderOS;
   /* "Nova OS" leva ao Atendimento: a OS nasce do contato com o cliente (regra dele, 03/10) */
   /* limpeza das OS de teste, antes do módulo novo (decisão dele, 05/10) */
   if($("osLimpar"))$("osLimpar").onclick=abrirLimpezaOS;
