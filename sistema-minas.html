@@ -2353,6 +2353,9 @@ tr.cf-nb>td{background:color-mix(in srgb,var(--crit) 8%,transparent)}
 .pdfl-tab .num{text-align:right;white-space:nowrap}
 .pdfl-tab .t-sub{font-size:9.5px;color:#5a6472}
 .pdfl-tab .pill{white-space:normal}
+.rs-cli-tip{font-size:11px;font-weight:700;padding:2px 6px}
+.rs-cli{min-width:0}
+.rp-th,.pdfl-tab th.rp-th{white-space:normal!important}
 @media (min-width:1600px){.ap{font-size:17px}.ap-q-v{font-size:44px}.ap-cab h2{font-size:30px}}
 @media (max-width:900px){.ap-quadros,.ap-tres{grid-template-columns:1fr}.ap-inds{grid-template-columns:repeat(2,minmax(0,1fr))}.ap-duas{grid-template-columns:1fr}}
 @media (max-width:560px){.ap{padding:10px;border-radius:12px}.ap-topo{padding:10px}.ap-per button{padding:7px 10px}.ap-inds{grid-template-columns:1fr}
@@ -5723,8 +5726,22 @@ img{max-width:100%}
           <span class="sp"></span>
           <button class="btn" type="button" id="rs_buscar">Ver o trajeto</button>
           <button class="btn ghost" type="button" id="rs_conferir">Conferir as paradas agora</button>
+          <button class="btn ghost" type="button" id="rs_pdf" hidden>Gerar PDF</button>
         </div>
         <div style="padding:0 16px 16px" id="rs_corpo"></div>
+      </div>
+      <!-- PONTUALIDADE NA AGENDA (21/12, pedido dele): por período, com PDF -->
+      <div class="card flush" id="rpt_card">
+        <div class="toolbar"><p class="sect-t" style="margin:0">Relatório do período: pontualidade na agenda e paradas</p></div>
+        <div class="toolbar">
+          <div class="fld" style="margin:0"><label for="rpt_quem">Vendedor</label><select id="rpt_quem"></select></div>
+          <div class="fld" style="margin:0"><label for="rpt_de">De</label><input id="rpt_de" type="date"></div>
+          <div class="fld" style="margin:0"><label for="rpt_ate">Até</label><input id="rpt_ate" type="date"></div>
+          <span class="sp"></span>
+          <button class="btn" type="button" id="rpt_gerar">Gerar relatório</button>
+          <button class="btn ghost" type="button" id="rpt_pdf" hidden>Gerar PDF</button>
+        </div>
+        <div style="padding:0 16px 16px" id="rpt_corpo"></div>
       </div>
     </section>
 
@@ -63957,6 +63974,28 @@ function infoPdfLista(tela){
       cont:($("atendCount")||{}).textContent||"",resumo:"",
       tabela:tabelaDaTelaPdf("atendBody",true),per:fa?fa.de+"_a_"+fa.ate:hojeISO()};
   }
+  if(tela==="pontualidade"){
+    var ep=rpEstado;if(!ep.lido||ep.carregando||ep.erro||!(ep.linhas.length||ep.paradas.length))return null;
+    return {tit:"Rastreio do período",sub:dataBR(ep.de)+" a "+dataBR(ep.ate)+" · "+(ep.quem||"todos os vendedores"),
+      cont:ep.linhas.length+(ep.linhas.length===1?" atividade agendada":" atividades agendadas")+" · "+ep.paradas.length+(ep.paradas.length===1?" parada":" paradas"),
+      resumo:ep.linhas.length?"<span>"+esc(textoContaAgenda(contaAgenda(ep.linhas)))+"</span>":"",
+      tabela:htmlPontualidade(true),per:ep.de+"_a_"+ep.ate+(ep.quem?"_"+nomeArqPdf(ep.quem):"")};
+  }
+  if(tela==="rastreio"){
+    if(!rastroLido||rastroErro||rastroCarregando)return null;
+    /* o quadro do dia de trabalho, sem a explicação de baixo */
+    var jor="";
+    try{var dj=document.createElement("div");dj.innerHTML=quadroJornada();var tj=dj.querySelector("table");
+      if(tj){tj.className="pdfl-tab";jor='<p class="pdfl-s" style="margin:6px 0 3px"><b>Dia de trabalho</b></p>'+tj.outerHTML+
+        '<p class="pdfl-s" style="margin:10px 0 3px"><b>Paradas</b></p>';}}catch(eJ){}
+    var tabR=rastroParadas.length?tabelaParadasRastreio(true):'<table class="pdfl-tab"><tbody><tr><td>Nenhuma parada neste dia.</td></tr></tbody></table>';
+    return {tit:"Rastreio dos Vendedores",sub:dataBR(rsDia||hojeISO())+" · "+(rsQuem||"todos os vendedores"),
+      cont:rastroParadas.length+(rastroParadas.length===1?" parada":" paradas"),resumo:resumoKpisPdf("rs_kpis"),
+      tabela:jor+tabR+'<p class="pdfl-s" style="margin-top:8px">Cliente mais perto: pela localização exata do cadastro do cliente ou do '+
+        "endereço de instalação do aparelho, até 1 km (localização aproximada por CEP, bairro ou cidade não conta). "+
+        "Atendimento: o do cliente mais perto, do mesmo vendedor, no dia; senão o registrado durante a parada.</p>"+(function(){try{return tabelaAgendaRastreio(true);}catch(eAg2){return "";}})(),
+      per:(rsDia||hojeISO())+(rsQuem?"_"+nomeArqPdf(rsQuem):"")};
+  }
   if(tela==="agenda"){
     var sp=$("agendaPessoa"),pes=sp?sp.value:"";
     if(soMeus()&&pes)return null;
@@ -91638,6 +91677,329 @@ function paradaEmCliente(p){
   });
   return achou;
 }
+/* O CLIENTE MAIS PERTO DA PARADA (21/12, pedido dele: "que venha o nome de cada cliente mais próximo
+   referente ao ponto de parada"). Só a localização EXATA conta — a do cadastro do cliente ou a do
+   endereço de instalação do aparelho; ponto aproximado (CEP, bairro, cidade) nunca conta distância
+   (v580). Até 1 km; mais longe que isso o nome não diz nada sobre a parada. Só lê; nada é gravado. */
+var RAIO_NOME_CLIENTE=1000;
+function pontosDeClientesGeo(){
+  var out=[];
+  (typeof clientes!=="undefined"?clientes:[]).forEach(function(c){
+    if(!c||!c.geo||(c.loja&&c.loja!==lojaAtual)||geoAprox(c))return;
+    var g=coordDe(c.geo);if(!g)return;
+    out.push({la:g.la,lo:g.lo,id:c.id,nome:c.nome||"",via:"pelo cadastro"});
+  });
+  (typeof equipamentos!=="undefined"?equipamentos:[]).forEach(function(e){
+    if(!e||!e.endInst||!e.endInst.geo||(e.loja&&e.loja!==lojaAtual)||geoAproxEnd(e.endInst))return;
+    var g=coordDe(e.endInst.geo);if(!g)return;
+    var c=e.clienteId?cliPorId(e.clienteId):null,nome=(c&&c.nome)||e.cliente||"";
+    if(nome)out.push({la:g.la,lo:g.lo,id:(c&&c.id)||e.clienteId||"",nome:nome,via:"pelo endereço de instalação"});
+  });
+  return out;
+}
+function clienteMaisPertoDaParada(p,pontos){
+  if(!p||!isFinite(+p.lat)||!isFinite(+p.lng))return null;
+  var m=null;
+  (pontos||pontosDeClientesGeo()).forEach(function(q){
+    var d=metrosEntre({lat:+p.lat,lng:+p.lng},{lat:q.la,lng:q.lo});
+    if(!m||d<m.metros)m={id:q.id,nome:q.nome,via:q.via,metros:d};
+  });
+  return (m&&m.metros<=RAIO_NOME_CLIENTE)?m:null;
+}
+function textoMetros(m){m=+m||0;return m<1000?(Math.round(m)+" m"):((Math.round(m/100)/10).toFixed(1).replace(".",",")+" km");}
+/* o horário do atendimento: o que ficou registrado na ficha (início marcado), senão a hora em que foi lançado */
+function horaDoAtendimento(r){return (r&&(r.inicio||horaDoISO(r.criadoEm||"")))||"";}
+/* atividade ainda em aberto é horário MARCADO, não atendimento feito */
+function rotuloDoAtendimento(r){return (r&&r.natureza==="atividade"&&comoFicou(r)==="aberta")?"agendado":"atendimento";}
+function nomeDoAtendimento(r){if(!r)return "";var c=r.clienteId?cliPorId(r.clienteId):null;return r.cliente||(c&&c.nome)||"";}
+/* o atendimento daquela parada: primeiro o do cliente mais perto, do mesmo vendedor, no mesmo dia (o
+   mais perto do horário da parada); senão o registrado durante a parada (a regra que já existia) */
+function atendimentoDaParada(p,cli){
+  var dia=diaDoISO(p.inicio),t0=new Date(p.inicio).getTime(),achado=null,melhor=Infinity;
+  if(cli&&cli.id)(typeof atendimentos!=="undefined"?atendimentos:[]).forEach(function(r){
+    if(!r||r.excluida||r.clienteId!==cli.id||r.colaborador!==p.vendedor)return;
+    if(r.natureza==="atividade"){var cf=comoFicou(r);if(cf==="cancelada"||cf==="reagendada")return;}   /* não aconteceu ali */
+    var q=String(r.data||"").slice(0,10)===dia&&r.inicio?(dia+"T"+r.inicio+":00"):(r.criadoEm||"");
+    if(diaDoISO(q)!==dia)return;
+    var d=Math.abs(new Date(q).getTime()-t0);if(isNaN(d))d=1e15;
+    if(d<melhor){melhor=d;achado=r;}
+  });
+  if(achado)return achado;
+  /* a regra antiga (registrado durante a parada) só vale para o que ACONTECEU: atividade em aberto, sem visita,
+     cancelada ou reagendada marcada para logo depois não é o atendimento daquela parada */
+  var r0=atendimentoNaParada(p.vendedor,p.inicio,p.fim);
+  if(r0&&r0.natureza==="atividade"&&comoFicou(r0)!=="realizada")return null;
+  return r0;
+}
+/* a célula "Cliente mais perto" da tabela das paradas (tela e PDF) */
+function celulaClienteParada(p,pontos){
+  if(p.na_loja)return '<span class="t-sub">—</span>';
+  var c=clienteMaisPertoDaParada(p,pontos),at=atendimentoDaParada(p,c),s;
+  s=c?("<b>"+esc(c.nome)+'</b><div class="t-sub">a '+textoMetros(c.metros)+" · "+esc(c.via)+"</div>")
+    :'<span class="t-sub">nenhum cliente com localização a menos de 1 km</span>';
+  if(at){
+    var na=nomeDoAtendimento(at),h=horaDoAtendimento(at);
+    s+='<div class="t-sub">'+rotuloDoAtendimento(at)+((!c||na!==c.nome)&&na?": "+esc(na):"")+(h?" às "+esc(h):"")+"</div>";
+  }
+  /* num bloco só: no celular a tabela vira ficha e cada filho da célula iria para um lado */
+  return '<div class="rs-cli">'+s+"</div>";
+}
+/* a tabela das paradas: a da tela e a do PDF (sem o botão do mapa) */
+function tabelaParadasRastreio(pdf){
+  var pts=pontosDeClientesGeo();
+  return '<table'+(pdf?' class="pdfl-tab"':"")+'><thead><tr><th>Vendedor</th><th>Chegada</th><th>Saída</th>'+
+    '<th class="num">Parado</th><th>Onde</th><th>Cliente mais perto</th><th>Situação</th>'+(pdf?"":"<th></th>")+"</tr></thead><tbody>"+
+    rastroParadas.map(function(p){
+      var foraExp=paradaForaDoExpediente(p);
+      var cls=foraExp?"p-mut":(p.na_loja?"p-mut":(p.no_almoco?"p-mut":(p.com_atendimento?"p-ok":"p-crit")));
+      var sit=p.na_loja?("na loja"+(p.loja_nome?" ("+esc(p.loja_nome)+")":"")):
+        (p.no_almoco?"no almoço":(p.com_atendimento?"com atendimento":"SEM atendimento"));
+      if(!p.conferido_em)sit="conferindo…";
+      /* fora do expediente a parada aparece em cinza, com o nome da faixa — ela continua
+         gravada e some dos avisos e dos números do topo (regra dele de 21/10) */
+      if(foraExp)sit=esc(foraExp);
+      return '<tr'+(foraExp?' style="opacity:.6"':"")+"><td>"+esc(p.vendedor)+"</td>"+
+        "<td>"+esc(horaDoISO(p.inicio))+"</td><td>"+esc(p.fim?horaDoISO(p.fim):"ainda parado")+"</td>"+
+        '<td class="num"><b>'+(+p.minutos||0)+" min</b></td>"+
+        "<td>"+esc(p.endereco||((+p.lat).toFixed(5)+", "+(+p.lng).toFixed(5)))+"</td>"+
+        "<td>"+celulaClienteParada(p,pts)+"</td>"+
+        '<td><span class="pill '+cls+'">'+sit+"</span></td>"+
+        (pdf?"":'<td class="num"><a class="btn ghost sm" target="_blank" rel="noopener" href="https://www.google.com/maps?q='+
+          (+p.lat)+","+(+p.lng)+'">Ver no mapa</a></td>')+"</tr>";
+    }).join("")+"</tbody></table>";
+}
+window.__clienteParadaMF={perto:clienteMaisPertoDaParada,atend:atendimentoDaParada,pontos:pontosDeClientesGeo};
+/* A AGENDA DO DIA × A CHEGADA (21/12, pedido dele: "saber se o vendedor esteve no cliente agendado no
+   horário ou quantos min antecipado ou quantos min atrasado"). Para cada atividade AGENDADA do vendedor
+   no dia (a de quem executa; cancelada e reagendada não contam: ele não precisava ir), o lugar é o da
+   própria atividade (enderecoDaAtividade: OS, aparelho, pedido da instalação, cadastro) e só a localização
+   EXATA confere. A chegada é a parada a até 100 m (RAIO_CLIENTE_GEO) mais perto do horário marcado; sem
+   parada, a passagem pelos pontos do trajeto (sem os 10 minutos parado). Diferença = chegada − horário
+   marcado; até 20 minutos (TOL_AGENDA_RASTREIO) para mais ou para menos é "no horário". Só lê; nada é gravado. */
+var TOL_AGENDA_RASTREIO=20;   /* 21/12, decisão dele: 20 minutos */
+function vendedoresDoRastreioLido(){
+  var v={};if(rsQuem)v[rsQuem]=1;
+  (rastroParadas||[]).forEach(function(p){if(p.vendedor)v[p.vendedor]=1;});
+  (rastroPontos||[]).forEach(function(p){if(p.vendedor)v[p.vendedor]=1;});
+  return Object.keys(v);
+}
+function chegadaNaAtividade(a,g,marcado,paradas,pontos){
+  var alvo={lat:g.la,lng:g.lo},t0=marcado.getTime(),melhor=null,dm=Infinity;
+  (paradas||[]).forEach(function(p){
+    if(p.vendedor!==a.colaborador||!isFinite(+p.lat)||!isFinite(+p.lng))return;
+    var m=metrosEntre({lat:+p.lat,lng:+p.lng},alvo);if(m>RAIO_CLIENTE_GEO)return;
+    var ini=new Date(p.inicio).getTime(),fim=p.fim?new Date(p.fim).getTime():ini;
+    var d=(t0>=ini&&t0<=fim)?0:Math.min(Math.abs(t0-ini),Math.abs(t0-fim));
+    if(d<dm){dm=d;melhor={em:p.inicio,saiu:p.fim||"",metros:m,parada:true,minutos:+p.minutos||0};}
+  });
+  if(melhor)return melhor;
+  /* sem parada: a passagem pelos pontos — a chegada é o primeiro ponto da sequência perto do endereço */
+  var pts=(pontos||[]).filter(function(p){return p.vendedor===a.colaborador&&isFinite(+p.lat)&&isFinite(+p.lng);})
+    .sort(function(x,y){return new Date(x.em).getTime()-new Date(y.em).getTime();});
+  var perto=pts.map(function(p){return metrosEntre({lat:+p.lat,lng:+p.lng},alvo)<=RAIO_CLIENTE_GEO;});
+  var iBest=-1;dm=Infinity;
+  pts.forEach(function(p,i){if(!perto[i])return;var d=Math.abs(new Date(p.em).getTime()-t0);if(d<dm){dm=d;iBest=i;}});
+  if(iBest<0)return null;
+  var i0=iBest;while(i0>0&&perto[i0-1])i0--;
+  var i1=iBest;while(i1<pts.length-1&&perto[i1+1])i1++;
+  return {em:pts[i0].em,saiu:pts[i1].em,metros:metrosEntre({lat:+pts[i0].lat,lng:+pts[i0].lng},alvo),parada:false};
+}
+/* as atividades agendadas de quem executa, no dia (cancelada e reagendada não contam) */
+function agendadasDoDia(dia,nomes){
+  return (typeof atendimentos!=="undefined"?atendimentos:[]).filter(function(a){
+    if(!a||a.excluida||(a.natureza!=="atividade"&&!a.eraAtividade))return false;
+    if(String(a.data||"").slice(0,10)!==dia||!a.inicio||(nomes||[]).indexOf(a.colaborador)<0)return false;
+    var cf=comoFicou(a);return cf!=="cancelada"&&cf!=="reagendada";
+  }).sort(function(x,y){return ordAZ(x.colaborador||"",y.colaborador||"")||String(x.inicio).localeCompare(String(y.inicio));});
+}
+/* dia, pessoas, paradas e pontos: sem eles, os do trajeto lido na tela */
+function agendaDoDiaRastreio(dia,nomes,paradas,pontos){
+  dia=dia||rsDia||hojeISO();nomes=nomes||vendedoresDoRastreioLido();
+  paradas=paradas||rastroParadas||[];pontos=pontos||rastroPontos||[];
+  return agendadasDoDia(dia,nomes).map(function(a){
+    var end=enderecoDaAtividade(a)||{},g=coordDe(end.geo),aprox=nivelAprox(end.geoNivel);
+    var marcado=new Date(dia+"T"+a.inicio+":00"+FUSO_BR);
+    var r={a:a,dia:dia,cliente:nomeDoAtendimento(a)||"—",marcado:a.inicio,situacao:comoFicou(a)};
+    if(!g||aprox){r.semLocal=aprox?"localização aproximada ("+GEO_APROX[aprox]+")":"sem localização no endereço";return r;}
+    var ch=chegadaNaAtividade(a,g,marcado,paradas,pontos);
+    if(!ch){
+      /* nenhum ponto nem parada da pessoa no dia: o aplicativo não registrou — não é "não foi" */
+      var temTraj=paradas.some(function(p){return p.vendedor===a.colaborador;})||pontos.some(function(p){return p.vendedor===a.colaborador;});
+      if(temTraj)r.naoEsteve=true;else r.semTrajeto=true;
+      return r;
+    }
+    r.chegada=ch;r.dif=Math.round((new Date(ch.em).getTime()-marcado.getTime())/60000);
+    return r;
+  });
+}
+function textoDifAgenda(r){
+  if(r.semLocal)return {t:"não dá para conferir: "+r.semLocal,c:"p-mut"};
+  if(r.semTrajeto)return {t:"sem trajeto no dia (o aplicativo não registrou)",c:"p-mut"};
+  if(r.naoEsteve)return {t:"não esteve no endereço",c:"p-crit"};
+  var d=r.dif,ab=Math.abs(d);
+  if(ab<=TOL_AGENDA_RASTREIO)return {t:"no horário"+(d?" ("+ab+" min "+(d<0?"antes":"depois")+")":""),c:"p-ok"};
+  return d<0?{t:textoMinAgenda(ab)+" antecipado",c:"p-warn"}:{t:textoMinAgenda(ab)+" atrasado",c:"p-crit"};
+}
+function textoMinAgenda(ab){return ab>=60?(Math.floor(ab/60)+"h"+(ab%60<10?"0":"")+(ab%60)):(ab+" min");}
+/* a conta de uma lista: no horário, antecipadas, atrasadas, não esteve e as que não dá para conferir */
+function contaAgenda(rs){
+  var c={total:rs.length,ok:0,ant:0,atr:0,nao:0,sem:0,minAtr:0,minAnt:0};
+  rs.forEach(function(r){
+    if(r.semLocal||r.semTrajeto){c.sem++;return;}
+    if(r.naoEsteve){c.nao++;return;}
+    var ab=Math.abs(r.dif);
+    if(ab<=TOL_AGENDA_RASTREIO)c.ok++;else if(r.dif<0){c.ant++;c.minAnt+=ab;}else{c.atr++;c.minAtr+=ab;}
+  });
+  c.conf=c.ok+c.ant+c.atr+c.nao;
+  return c;
+}
+function textoContaAgenda(c){
+  return c.ok+" no horário · "+c.ant+" antecipada(s) · "+c.atr+" atrasada(s) · "+c.nao+" sem passagem no endereço"+
+    (c.sem?" · "+c.sem+" sem como conferir":"");
+}
+var SIT_ATIV_RASTREIO={aberta:"em aberto",realizada:"realizada",nao:"realizada sem visita"};
+function linhaAgendaRastreio(r,comDia){
+  var dt=textoDifAgenda(r),ch=r.chegada;
+  return "<tr>"+(comDia?"<td>"+esc(dataBR(r.dia))+"</td>":"")+"<td>"+esc(r.a.colaborador||"")+"</td><td>"+esc(r.cliente)+
+    (r.a.tipo?'<div class="t-sub">'+esc(r.a.tipo)+"</div>":"")+"</td><td>"+esc(r.marcado)+"</td>"+
+    "<td>"+(ch?esc(horaDoISO(ch.em))+'<div class="t-sub">'+(ch.parada?("parado até "+esc(ch.saiu?horaDoISO(ch.saiu):"—")):
+      ("passou sem parar 10 min"+(ch.saiu&&ch.saiu!==ch.em?" · até "+esc(horaDoISO(ch.saiu)):"")))+
+      " · a "+textoMetros(ch.metros)+"</div>":"—")+"</td>"+
+    '<td><span class="pill '+dt.c+'">'+esc(dt.t)+"</span></td>"+
+    "<td>"+esc(SIT_ATIV_RASTREIO[r.situacao]||r.situacao)+"</td></tr>";
+}
+function cabAgendaRastreio(comDia,pdf){
+  return '<table'+(pdf?' class="pdfl-tab"':"")+"><thead><tr>"+(comDia?"<th>Dia</th>":"")+
+    "<th>Vendedor</th><th>Cliente</th><th>Agendado</th><th>Chegou</th><th>Diferença</th><th>Atividade</th></tr></thead><tbody>";
+}
+var NOTA_AGENDA_RASTREIO="A chegada é a parada a até 100 m do endereço da atividade mais perto do horário marcado (sem parada, a passagem pelo trajeto); "+
+  "só a localização exata do endereço confere. Até "+TOL_AGENDA_RASTREIO+" minutos para mais ou para menos conta como no horário. "+
+  "Cancelada e reagendada não entram.";
+function tabelaAgendaRastreio(pdf){
+  var rs=agendaDoDiaRastreio();
+  if(!rs.length)return pdf?"":'<div class="sect"><p class="sect-t">Agenda do dia × chegada</p><p class="help">Nenhuma atividade agendada para '+
+    (rsQuem?esc(rsQuem):"os vendedores do trajeto")+" neste dia.</p></div>";
+  var res=textoContaAgenda(contaAgenda(rs));
+  var tab=cabAgendaRastreio(false,pdf)+rs.map(function(r){return linhaAgendaRastreio(r,false);}).join("")+"</tbody></table>";
+  if(pdf)return '<p class="pdfl-s" style="margin:10px 0 3px"><b>Agenda do dia × chegada</b> · '+esc(res)+"</p>"+tab+'<p class="pdfl-s" style="margin-top:4px">'+esc(NOTA_AGENDA_RASTREIO)+"</p>";
+  return '<div class="sect"><p class="sect-t">Agenda do dia × chegada</p><p class="help">'+esc(res)+'</p><div class="tw">'+tab+'</div><p class="help">'+esc(NOTA_AGENDA_RASTREIO)+"</p></div>";
+}
+/* ===== RELATÓRIO DE PONTUALIDADE NA AGENDA (21/12, pedido dele: "gere um relatório com essas informações
+   e opção de gerar PDF"). Período de até 31 dias (o rastreio guarda 90 e a entrada traz os 5.000 atendimentos
+   mais recentes), um vendedor ou todos os rastreados. Lê o banco dia a dia e SÓ nos dias com atividade
+   agendada: as paradas do dia e, só para quem ficou sem parada no endereço, os pontos do trajeto. Resumo por
+   vendedor (no horário, antecipadas, atrasadas, não esteve, sem como conferir, pontualidade e média) e a
+   lista de cada atividade. Só lê; nada é gravado. ===== */
+var RP_MAX_DIAS=31;
+var rpEstado={lido:false,carregando:false,erro:"",de:"",ate:"",quem:"",linhas:[],paradas:[],progresso:""};
+function diasDoPeriodo(de,ate){var l=[],d=de;while(d&&d<=ate&&l.length<=400){l.push(d);d=somaDias(d,1);}return l;}
+function nomesDaPontualidade(quem){return quem?[quem]:nomesDoFiltroRastreio();}
+async function gerarPontualidade(){
+  if(!recebeAvisoRastreio()){toast("Esta tela é do Gerente e do Administrador.");return;}
+  if(!db||!modoBanco()||!db.rastro){toast("O relatório funciona com o banco ligado.");return;}
+  if(rpEstado.carregando)return;
+  var de=$("rpt_de").value,ate=$("rpt_ate").value,quem=$("rpt_quem").value||"";
+  if(!de||!ate||de>ate){toast("Escolha o período: a data inicial não pode passar da final.");return;}
+  var dias=diasDoPeriodo(de,ate);
+  if(dias.length>RP_MAX_DIAS){toast("Escolha até "+RP_MAX_DIAS+" dias.");return;}
+  var nomes=nomesDaPontualidade(quem);
+  rpEstado={lido:false,carregando:true,erro:"",de:de,ate:ate,quem:quem,linhas:[],paradas:[],progresso:""};renderPontualidade();
+  try{
+    var linhas=[],todas=[];
+    for(var i=0;i<dias.length;i++){
+      var dia=dias[i];
+      rpEstado.progresso="lendo "+dataBR(dia)+" ("+(i+1)+" de "+dias.length+" dias)";renderPontualidade();
+      /* as paradas de todo dia do período (uma leitura por dia); os pontos, só onde a agenda precisa */
+      var par=await db.rastro.paradas(quem,iniDia(dia),fimDia(dia))||[];
+      todas=todas.concat(par);
+      if(!agendadasDoDia(dia,nomes).length)continue;
+      var rs=agendaDoDiaRastreio(dia,nomes,par,[]);
+      var falta={};rs.forEach(function(r){if(r.naoEsteve||r.semTrajeto)falta[r.a.colaborador]=1;});
+      var pts=[],quemF=Object.keys(falta);
+      for(var k=0;k<quemF.length;k++)pts=pts.concat(await db.rastro.pontos(quemF[k],iniDia(dia),fimDia(dia))||[]);
+      if(quemF.length)rs=agendaDoDiaRastreio(dia,nomes,par,pts);
+      linhas=linhas.concat(rs);
+    }
+    rpEstado.linhas=linhas;rpEstado.paradas=todas;rpEstado.lido=true;
+  }catch(e){rpEstado.erro=(e&&e.message)||String(e);}
+  rpEstado.carregando=false;rpEstado.progresso="";
+  renderPontualidade();
+}
+function porVendedorPontualidade(linhas){
+  var por={};linhas.forEach(function(r){var v=r.a.colaborador||"—";(por[v]=por[v]||[]).push(r);});
+  return Object.keys(por).sort(function(a,b){return ordAZ(a,b);}).map(function(v){return {v:v,c:contaAgenda(por[v])};});
+}
+function sitParadaPeriodo(p){
+  if(!p.conferido_em)return {t:"conferindo…",c:"p-mut"};
+  if(p.na_loja)return {t:"na loja"+(p.loja_nome?" ("+p.loja_nome+")":""),c:"p-mut"};
+  if(p.no_almoco)return {t:"no almoço",c:"p-mut"};
+  return p.com_atendimento?{t:"com atendimento",c:"p-ok"}:{t:"SEM atendimento",c:"p-crit"};
+}
+function htmlParadasPeriodo(pdf){
+  var ps=(rpEstado.paradas||[]).slice().sort(function(a,b){return new Date(a.inicio).getTime()-new Date(b.inicio).getTime()||ordAZ(a.vendedor||"",b.vendedor||"");});
+  var sem=ps.filter(function(p){return p.conferido_em&&!p.na_loja&&!p.no_almoco&&!p.com_atendimento;}).length;
+  var tit="Paradas do período ("+ps.length+(ps.length===1?" parada":" paradas")+" · "+sem+" sem atendimento)";
+  if(!ps.length)return pdf?'<p class="pdfl-s" style="margin:10px 0 3px"><b>Paradas do período</b> · nenhuma</p>':
+    '<div class="sect"><p class="sect-t">Paradas do período</p><p class="help">Nenhuma parada no período.</p></div>';
+  var pts=pontosDeClientesGeo();
+  var tab='<table'+(pdf?' class="pdfl-tab"':"")+'><thead><tr><th>Dia</th><th>Vendedor</th><th>Chegada</th><th>Saída</th><th class="num">Parado</th>'+
+    "<th>Onde</th><th>Cliente mais perto</th><th>Situação</th></tr></thead><tbody>"+ps.map(function(p){
+      var st=sitParadaPeriodo(p);
+      return "<tr><td>"+esc(dataBR(diaDoISO(p.inicio)))+"</td><td>"+esc(p.vendedor||"")+"</td><td>"+esc(horaDoISO(p.inicio))+"</td>"+
+        "<td>"+esc(p.fim?horaDoISO(p.fim):"—")+'</td><td class="num"><b>'+(+p.minutos||0)+" min</b></td>"+
+        "<td>"+esc(p.endereco||((+p.lat).toFixed(5)+", "+(+p.lng).toFixed(5)))+"</td><td>"+celulaClienteParada(p,pts)+"</td>"+
+        '<td><span class="pill '+st.c+'">'+esc(st.t)+"</span></td></tr>";
+    }).join("")+"</tbody></table>";
+  if(pdf)return '<p class="pdfl-s" style="margin:12px 0 3px"><b>'+esc(tit)+"</b></p>"+tab;
+  return '<div class="sect"><p class="sect-t">'+esc(tit)+'</p><div class="tw">'+tab+"</div></div>";
+}
+function htmlPontualidade(pdf){
+  var e=rpEstado,ls=e.linhas;
+  if(!ls.length)return (pdf?'<p class="pdfl-s" style="margin:4px 0 3px"><b>Pontualidade na agenda</b> · nenhuma atividade agendada no período</p>':
+    '<div class="sect"><p class="sect-t">Pontualidade na agenda</p><p class="help">Nenhuma atividade agendada no período.</p></div>')+htmlParadasPeriodo(pdf);
+  var resumo=porVendedorPontualidade(ls),tot=contaAgenda(ls);
+  var tr=function(nome,c,forte){
+    var pct=c.conf?Math.round(c.ok/c.conf*100)+"%":"—";
+    var td=function(x){return '<td class="num">'+(forte?"<b>"+x+"</b>":x)+"</td>";};
+    return "<tr><td>"+(forte?"<b>"+esc(nome)+"</b>":esc(nome))+"</td>"+td(c.total)+td(c.ok)+td(c.ant)+td(c.atr)+td(c.nao)+td(c.sem)+td(pct)+
+      td(c.atr?textoMinAgenda(Math.round(c.minAtr/c.atr)):"—")+td(c.ant?textoMinAgenda(Math.round(c.minAnt/c.ant)):"—")+"</tr>";
+  };
+  var cab='<table'+(pdf?' class="pdfl-tab"':"")+'><thead><tr><th>Vendedor</th><th class="num rp-th">Agendadas</th><th class="num rp-th">No horário</th>'+
+    '<th class="num rp-th">Antecipadas</th><th class="num rp-th">Atrasadas</th><th class="num rp-th">Não esteve</th><th class="num rp-th">Sem como conferir</th>'+
+    '<th class="num rp-th">Pontualidade</th><th class="num rp-th">Atraso médio</th><th class="num rp-th">Antecipação média</th></tr></thead><tbody>';
+  var tabRes=cab+resumo.map(function(x){return tr(x.v,x.c,false);}).join("")+(resumo.length>1?tr("Total",tot,true):"")+"</tbody></table>";
+  var tabDet=cabAgendaRastreio(true,pdf)+ls.map(function(r){return linhaAgendaRastreio(r,true);}).join("")+"</tbody></table>";
+  var nota=NOTA_AGENDA_RASTREIO+" Pontualidade = no horário ÷ as que deu para conferir (sem as sem localização exata e os dias sem trajeto).";
+  if(pdf)return '<p class="pdfl-s" style="margin:4px 0 3px"><b>Pontualidade na agenda · resumo por vendedor</b></p>'+tabRes+
+    '<p class="pdfl-s" style="margin:10px 0 3px"><b>Cada atividade agendada</b></p>'+tabDet+'<p class="pdfl-s" style="margin-top:6px">'+esc(nota)+"</p>"+htmlParadasPeriodo(true);
+  return '<div class="sect"><p class="sect-t">Pontualidade na agenda · resumo por vendedor</p><div class="tw">'+tabRes+"</div></div>"+
+    '<div class="sect"><p class="sect-t">Cada atividade agendada ('+ls.length+")</p>"+'<div class="tw">'+tabDet+'</div><p class="help">'+esc(nota)+"</p></div>"+htmlParadasPeriodo(false);
+}
+function renderPontualidade(){
+  var h=$("rpt_corpo");if(!h)return;
+  try{
+    var sel=$("rpt_quem"),nomes=nomesDoFiltroRastreio(),ch=nomes.join("|");
+    if(sel&&sel.__chaveNomes!==ch){sel.__chaveNomes=ch;var g=sel.value;
+      sel.innerHTML='<option value="">Todos os vendedores</option>'+nomes.map(function(n){return '<option value="'+esc(n)+'">'+esc(n)+"</option>";}).join("");
+      if(g&&nomes.indexOf(g)>=0)sel.value=g;}
+    if($("rpt_de")&&!$("rpt_de").value)$("rpt_de").value=hojeISO().slice(0,8)+"01";
+    if($("rpt_ate")&&!$("rpt_ate").value)$("rpt_ate").value=hojeISO();
+  }catch(e){}
+  var e=rpEstado;
+  if($("rpt_pdf"))$("rpt_pdf").hidden=!(e.lido&&!e.carregando&&!e.erro&&(e.linhas.length||e.paradas.length));
+  if($("rpt_gerar"))$("rpt_gerar").disabled=!!e.carregando;
+  if(!modoBanco()){h.innerHTML='<div class="note">O relatório funciona com o banco ligado.</div>';return;}
+  if(e.carregando){h.innerHTML='<div class="note">Montando o relatório… '+esc(e.progresso||"")+"</div>";return;}
+  if(e.erro){h.innerHTML='<div class="note crit"><b>Não deu para ler o rastreio.</b> Confira a internet e tente de novo.<div class="t-sub">'+esc(e.erro)+"</div></div>";return;}
+  if(!e.lido){h.innerHTML='<p class="help">Escolha o período (até '+RP_MAX_DIAS+' dias) e o vendedor e toque em <b>Gerar relatório</b>: para cada atividade '+
+    "agendada, se ele chegou ao endereço no horário ou quantos minutos antes ou depois; e todas as paradas do período, com o cliente mais perto.</p>";return;}
+  if(!e.linhas.length&&!e.paradas.length){h.innerHTML='<div class="empty"><div class="big">Nenhuma parada nem atividade agendada no período</div>'+
+    esc(dataBR(e.de))+" a "+esc(dataBR(e.ate))+(e.quem?" · "+esc(e.quem):"")+"</div>";return;}
+  h.innerHTML='<p class="help"><b>'+esc(dataBR(e.de))+" a "+esc(dataBR(e.ate))+"</b> · "+esc(e.quem||"todos os vendedores")+" · "+
+    (e.linhas.length?esc(textoContaAgenda(contaAgenda(e.linhas))):"nenhuma atividade agendada")+"</p>"+htmlPontualidade(false);
+}
+window.__pontualidadeMF={gerar:gerarPontualidade,estado:function(){return rpEstado;},render:renderPontualidade};
+window.__agendaRastreioMF={linhas:agendaDoDiaRastreio,texto:textoDifAgenda};
 /* a parada dá início ao dia? só loja ou cliente */
 function paradaDeTrabalho(p){
   return !!p.na_loja||paradaEmCliente(p);
@@ -92643,25 +93005,39 @@ async function desenharRotaDia(){
   /* O CAMINHO PELAS RUAS vem depois do mapa aberto, de propósito: a busca leva alguns
      segundos e ninguém fica olhando tela branca por causa dela. */
   encaixarNoMapa(L,rotas,rsDia||hojeISO(),rotasPorVendedor(pontosParaEncaixe()));
+  var ptsCli=pontosDeClientesGeo();
   rastroParadas.forEach(function(p){
     if(!isFinite(+p.lat)||!isFinite(+p.lng))return;
     var cor=(p.na_loja||p.no_almoco)?"#8795A5":(p.com_atendimento?"#1E8E3E":"#C62828");
+    /* 21/12, pedido dele: a parada PERTO DO ENDEREÇO de um cliente (até 100 m, RAIO_CLIENTE_GEO, a mesma distância
+       que já reconhece a chegada no cliente) leva o nome dele e o horário daquele atendimento escritos
+       ao lado da bolinha; mais longe, até 1 km, o nome do mais perto só aparece ao tocar */
+    var cliP=p.na_loja?null:clienteMaisPertoDaParada(p,ptsCli),atP=p.na_loja?null:atendimentoDaParada(p,cliP);
+    var hAt=atP?horaDoAtendimento(atP):"",perto=cliP&&cliP.metros<=RAIO_CLIENTE_GEO;
+    var rotCli=perto?(cliP.nome+" · "+(hAt?rotuloDoAtendimento(atP)+" "+hAt:("parado "+horaDoISO(p.inicio)+(p.fim?"–"+horaDoISO(p.fim):"")))):"";
     var sit=p.na_loja?("na loja"+(p.loja_nome?" ("+p.loja_nome+")":"")):
       (p.no_almoco?"no almoço":(p.com_atendimento?"com atendimento":"SEM atendimento"));
     if(!p.conferido_em)sit="conferindo…";
-    L.circleMarker([+p.lat,+p.lng],{radius:10,color:"#fff",weight:2,
-      fillColor:cor,fillOpacity:.95}).addTo(mapaRota)
+    var mk=L.circleMarker([+p.lat,+p.lng],{radius:10,color:"#fff",weight:2,
+      fillColor:cor,fillOpacity:.95}).addTo(mapaRota);
+    mk
       .bindPopup("<b>"+esc(p.vendedor||"")+"</b><br>"+
         "Chegou "+esc(horaDoISO(p.inicio))+" · saiu "+esc(p.fim?horaDoISO(p.fim):"ainda parado")+"<br>"+
         "<b>"+(+p.minutos||0)+" minutos parado</b><br>"+
         esc(p.endereco||"")+"<br>"+sit+
-        (p.atendimento?("<br>Atendimento: "+esc(p.atendimento)):""));
+        (p.atendimento?("<br>Atendimento: "+esc(p.atendimento)):"")+
+        (cliP?("<br>"+(perto?"Cliente":"Cliente mais perto")+": <b>"+esc(cliP.nome)+"</b> (a "+textoMetros(cliP.metros)+")"):"")+
+        (atP&&hAt?("<br>"+(rotuloDoAtendimento(atP)==="agendado"?"Agendado":"Atendimento")+" às "+esc(hAt)+(nomeDoAtendimento(atP)&&(!cliP||nomeDoAtendimento(atP)!==cliP.nome)?" · "+esc(nomeDoAtendimento(atP)):"")):""));
+    if(rotCli)mk.bindTooltip(rotCli,{permanent:true,direction:"right",offset:[10,0],className:"rs-cli-tip",opacity:.95});
   });
   try{mapaRota.fitBounds(L.latLngBounds(linha).pad(0.2));}catch(e){}
   setTimeout(function(){try{mapaRota.invalidateSize();}catch(e){}},80);
 }
 function renderRastreio(){
   var h=$("rs_corpo");if(!h)return;
+  try{renderPontualidade();}catch(eRp){console.warn("pontualidade",eRp);}
+  /* "Gerar PDF" do dia buscado (21/12): só com o trajeto lido */
+  if($("rs_pdf"))$("rs_pdf").hidden=!(recebeAvisoRastreio()&&modoBanco()&&rastroLido&&!rastroErro&&!rastroCarregando);
   /* o campo do vendedor e o dia, guardando o que já estava escolhido */
   try{
     var sel=$("rs_quem");
@@ -92724,25 +93100,7 @@ function renderRastreio(){
     tabela='<div class="empty"><div class="big">Nenhuma parada neste dia</div>'+
       "O aplicativo registra parada de "+RASTREIO.minutos+" minutos ou mais no mesmo lugar.</div>";
   }else{
-    tabela='<div class="tw"><table><thead><tr><th>Vendedor</th><th>Chegada</th><th>Saída</th>'+
-      '<th class="num">Parado</th><th>Onde</th><th>Situação</th><th></th></tr></thead><tbody>'+
-      rastroParadas.map(function(p){
-        var foraExp=paradaForaDoExpediente(p);
-        var cls=foraExp?"p-mut":(p.na_loja?"p-mut":(p.no_almoco?"p-mut":(p.com_atendimento?"p-ok":"p-crit")));
-        var sit=p.na_loja?("na loja"+(p.loja_nome?" ("+esc(p.loja_nome)+")":"")):
-          (p.no_almoco?"no almoço":(p.com_atendimento?"com atendimento":"SEM atendimento"));
-        if(!p.conferido_em)sit="conferindo…";
-        /* fora do expediente a parada aparece em cinza, com o nome da faixa — ela continua
-           gravada e some dos avisos e dos números do topo (regra dele de 21/10) */
-        if(foraExp)sit=esc(foraExp);
-        return '<tr'+(foraExp?' style="opacity:.6"':"")+"><td>"+esc(p.vendedor)+"</td>"+
-          "<td>"+esc(horaDoISO(p.inicio))+"</td><td>"+esc(p.fim?horaDoISO(p.fim):"ainda parado")+"</td>"+
-          '<td class="num"><b>'+(+p.minutos||0)+" min</b></td>"+
-          "<td>"+esc(p.endereco||((+p.lat).toFixed(5)+", "+(+p.lng).toFixed(5)))+"</td>"+
-          '<td><span class="pill '+cls+'">'+sit+"</span></td>"+
-          '<td class="num"><a class="btn ghost sm" target="_blank" rel="noopener" href="https://www.google.com/maps?q='+
-            (+p.lat)+","+(+p.lng)+'">Ver no mapa</a></td></tr>';
-      }).join("")+"</tbody></table></div>";
+    tabela='<div class="tw">'+tabelaParadasRastreio(false)+"</div>";
   }
   var lista="";
   if(sem.length){
@@ -92755,7 +93113,8 @@ function renderRastreio(){
           (+p.lat)+","+(+p.lng)+'">abrir no mapa</a></div>';
       }).join("")+"</div>";
   }
-  h.innerHTML=mapa+tabela+lista;
+  var agendaR="";try{agendaR=tabelaAgendaRastreio(false);}catch(eAg){console.warn("agenda x rastreio",eAg);}
+  h.innerHTML=mapa+tabela+agendaR+lista;
   /* o mapa da rota e desenhado DEPOIS de o div existir na tela (20/10) */
   try{desenharRotaDia();}catch(e){console.warn("rota",e);}
   try{renderAgora();}catch(e){}
@@ -98690,6 +99049,9 @@ function ligar(){
   if($("rs_aparelhos"))$("rs_aparelhos").onclick=function(){abrirAparelhosRastro();};
   if($("ap_fechar"))$("ap_fechar").onclick=function(){$("aparModal").hidden=true;};
   if($("ap_atualizar"))$("ap_atualizar").onclick=function(){renderAparelhosRastro();};
+  if($("rs_pdf"))$("rs_pdf").onclick=function(){gerarPdfLista("rastreio",$("rs_pdf"));};
+  if($("rpt_gerar"))$("rpt_gerar").onclick=gerarPontualidade;
+  if($("rpt_pdf"))$("rpt_pdf").onclick=function(){gerarPdfLista("pontualidade",$("rpt_pdf"));};
   $("rs_conferir").onclick=async function(){
     var b=$("rs_conferir");b.disabled=true;b.textContent="Conferindo…";
     var n=0,erro="";
