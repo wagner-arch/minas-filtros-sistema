@@ -10281,6 +10281,21 @@ img{max-width:100%}
 </div>
 
 <!-- v706: o serviço e o recibo para o PRESTADOR pelo WhatsApp, com o link -->
+<div class="modal" id="excModal" hidden>
+  <div class="box">
+    <h3 id="ex_titulo">Exceção: comissão 100%</h3>
+    <div class="sub" id="ex_sub"></div>
+    <div id="ex_corpo" style="margin-top:12px"></div>
+    <div class="fld" style="margin-top:12px"><label for="ex_motivo" id="ex_lblMotivo">Motivo <span class="req">*</span></label>
+      <textarea id="ex_motivo" rows="3" placeholder="Mínimo de 10 letras: o que foi combinado e com quem"></textarea></div>
+    <div id="ex_alerta"></div>
+    <div class="actions">
+      <button class="btn" type="button" id="ex_ok">Liberar</button>
+      <button class="btn mut" type="button" id="ex_cancelar">Cancelar</button>
+    </div>
+  </div>
+</div>
+
 <div class="modal" id="epModal" hidden>
   <div class="box">
     <h3 id="ep_titulo">Enviar ao prestador</h3>
@@ -25628,6 +25643,8 @@ function calcular(){
      para decidir a tabela em que o item cai e para a base. O frete fica de fora, porque não
      comissiona. */
   var fatorDescCom=fatorDescontoComissao(comp);
+  /* v716: o pedido salvo que está sendo editado com a exceção de comissão 100% (e ainda igual) */
+  var excTela=false;try{excTela=!!(pedEditando&&exc100Vale(pedEditando,itens,formas));}catch(eEx){excTela=false;}
   var somaTab=somaTabelaCarrinho();   /* v581: uma vez para a tabela inteira, não por linha */
   /* a tabela é redesenhada a cada conta: se o cursor está num valor de item, ele volta para lá */
   var focoVU=(document.activeElement&&document.activeElement.getAttribute&&document.activeElement.getAttribute("data-vu"));
@@ -25639,7 +25656,7 @@ function calcular(){
     var depI=cobPl?0:centavos(baseDoItem(i)*fatorDescCom),
         unit=cobPl?0:centavos(valorBaseItem(i)*fatorDescCom),
         fx=cobPl?{f:0,n:"plano",cls:"p-ok"}:faixa(unit,p);
-    if(!cobPl){base+=depI*fx.f;pontos+=(i.pontos||0)*(i.qtd||1)*fx.f;if(fx.f===0)abaixo=true;}
+    if(!cobPl){var fE=fatorDaFaixa(fx,null,excTela);base+=depI*fE;pontos+=(i.pontos||0)*(i.qtd||1)*fE;if(fx.f===0)abaixo=true;}
     /* em que tabela este produto caiu — mostrado na Comissão ao vivo e refeito a cada mudança
        de valor, forma ou parcelas (regra dele, 20/09) */
     if(!cobPl)linhasFaixa.push({nome:i.nome,fx:fx,unit:unit,valor:+i.valor||0,qtd:(i.qtd||1),p:p});
@@ -29571,6 +29588,7 @@ function renderPedidos(){
       '<td><span class="pill '+(ehTeste(p)?"p-warn":cls)+'">'+esc(p.status)+"</span>"+
       (ehTeste(p)?' <span class="pill p-warn">TESTE</span>':"")+
       (pend?' <span class="pill p-warn">autorização pendente</span>':"")+
+      (exc100Vale(p)?' <span class="pill p-ok" title="'+esc(textoExc100(p))+'">comissão 100% por exceção</span>':"")+
       htmlLixeira("pedido",p.id)+"</td>";
     tr.onclick=function(){abrirPedido(p);};
     b.appendChild(tr);
@@ -47103,6 +47121,146 @@ var pdVisao="cliente";
    a visão comissão do pedido, como o prospector, o vendedor e o instalador já veem */
 function podeVerComissaoPed(p){return ehGestor()||
   [p.prospector,p.vendedor,p.instalador,p.respInstalacao,p.manutPor,p.levouPor].indexOf(usuarioAtual)>=0;}
+/* ---------- a exceção de comissão 100% no pedido (v716) ---------- */
+var EXC100={p:null,modo:""};
+function podeExc100(){try{return podeAcao("liberarComissao100");}catch(e){return false;}}
+function textoExc100(p){
+  var e=p&&p.excecao100;if(!e)return "";
+  return "Comissão 100% por exceção · liberada por "+(e.por||"—")+" em "+dataBR(String(e.em||"").slice(0,10))+" · "+(e.motivo||"");
+}
+/* os itens que estão na faixa de 70% (sem a exceção) — a mesma conta de sempre */
+function contaSemExc100(p,itens,formas){
+  return recalcPedido(itens||p.itens||[],formas||p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,false);
+}
+function contaComExc100(p,itens,formas){
+  return recalcPedido(itens||p.itens||[],formas||p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,true);
+}
+function itens70Ped(p,itens,formas){return contaSemExc100(p,itens,formas).linhas.filter(function(l){return itemSobePorExc(l.fx);});}
+/* mês da comissão já fechado: nem liberar nem retirar. Sem fechamento no sistema, libera. */
+/* MÊS FECHADO NUNCA MUDA (regra dele, 21/12). A exceção liberada com o mês aberto vale para aquele
+   mês. Se a venda for reaberta e alterada depois que o mês fechou, o acerto no mês corrente
+   (gerarAjustes) compara os DOIS LADOS SEM a exceção: só a mudança de verdade dos itens vira acerto —
+   a exceção não entra nem sai por ali. Fora do mês fechado, nada muda (o próprio mês se recalcula). */
+function exc100NoMesFechado(p){
+  if(!p||!exc100Vale(p))return null;
+  var c=compComissao(p)||comp(p.data);
+  if(!c||!mesFechado(p.loja,c))return null;
+  var s=contaSemExc100(p);   /* os itens de ANTES da alteração, sem a exceção */
+  return {base:s.base,pontos:s.pontos};
+}
+function acertoSemExc100(p,ant100,antes,depois){
+  if(!ant100)return {antes:antes,depois:depois};
+  var s=contaSemExc100(p);   /* os itens de DEPOIS da alteração, sem a exceção */
+  return {antes:Object.assign({},antes,{base:ant100.base,pontos:ant100.pontos}),depois:{base:s.base,pontos:s.pontos}};
+}
+function bloqueioMesExc100(p){
+  var d=dataContaVenda(p);
+  if(d&&mesFechado(p.loja,comp(d)))return "A comissão deste mês já foi fechada";
+  return "";
+}
+function htmlExc100(p,r){
+  var e=p.excecao100,h="";
+  var itensT=(pedRasc&&pedRasc.id===p.id)?pedRasc.itens:p.itens,formasT=(pedRasc&&pedRasc.id===p.id)?pedRasc.formas:p.formas;
+  var vale=e&&exc100Vale(p,itensT,formasT);
+  var podeMexer=podeExc100()&&p.loja===lojaAtual&&!ehCanceladaPed(p);
+  if(vale){
+    h+='<div class="note ok" id="pd_exc100Marca" style="margin-top:10px"><b>'+esc(textoExc100(p))+"</b>"+
+      '<div class="t-sub">Os itens na faixa de 70% contam 100% na base de comissão. O item abaixo do mínimo segue a autorização de sempre.</div>'+
+      (podeMexer?'<div style="margin-top:8px"><button class="btn ghost sm" type="button" id="pd_exc100Tirar">Retirar a exceção</button></div>':"")+"</div>";
+  }else if(e||p.exc100Perdida){
+    h+='<div class="note crit" id="pd_exc100Perdida" style="margin-top:10px"><b>Exceção 100% perdida: o pedido mudou depois da liberação — libere de novo.</b></div>';
+  }
+  if(!vale&&podeMexer&&itens70Ped(p,itensT,formasT).length)
+    h+='<div style="margin-top:10px"><button class="btn sm" type="button" id="pd_exc100">Abrir exceção: comissão 100%</button></div>';
+  return h;
+}
+function ligarExc100Ped(p){
+  if($("pd_exc100"))$("pd_exc100").onclick=function(){abrirExc100(p,"liberar");};
+  if($("pd_exc100Tirar"))$("pd_exc100Tirar").onclick=function(){abrirExc100(p,"retirar");};
+}
+function abrirExc100(p,modo){
+  if(!podeExc100())return toast("Só quem tem a permissão \"Liberar a exceção de comissão 100%\" faz isso.");
+  if(p.loja!==lojaAtual)return toast("Este pedido é de outra empresa.");
+  EXC100={p:p,modo:modo};
+  var sA=contaSemExc100(p),sB=contaComExc100(p),its=itens70Ped(p);
+  $("ex_titulo").textContent=modo==="retirar"?"Retirar a exceção: comissão 100%":"Abrir exceção: comissão 100%";
+  $("ex_sub").textContent="Pedido "+p.numero+" · "+(p.cliente||"")+" · vendedor "+(p.vendedor||"—");
+  $("ex_corpo").innerHTML='<div class="calc">'+
+      '<div class="r"><span>Base de comissão '+(modo==="retirar"?"sem a exceção (volta a ser)":"atual")+"</span><span>"+BRL(sA.base)+"</span></div>"+
+      '<div class="r sep big"><span>Base com a exceção</span><span>'+BRL(sB.base)+"</span></div></div>"+
+    (its.length?'<div class="tw" style="margin-top:10px"><table><thead><tr><th>Item que passa de 70% para 100%</th><th class="num">Base do item</th></tr></thead><tbody>'+
+      its.map(function(l){return "<tr><td>"+esc(l.i.nome||"")+'</td><td class="num">'+BRL(l.depI*0.7)+" → "+BRL(l.depI)+"</td></tr>";}).join("")+"</tbody></table></div>"
+      :'<p class="help">Nenhum item está na faixa de 70% neste pedido.</p>')+
+    '<p class="help" style="margin-top:8px">O valor de nenhum item muda. Item abaixo do mínimo não entra: segue a autorização de desconto de sempre.'+
+      (modo==="liberar"?" Se o pedido mudar depois (itens, valores ou formas), a exceção cai sozinha.":"")+"</p>"+
+    (modo==="retirar"&&p.excecao100?'<div class="note" style="margin-top:8px">'+esc(textoExc100(p))+"</div>":"");
+  $("ex_lblMotivo").innerHTML=(modo==="retirar"?"Motivo para retirar":"Motivo")+' <span class="req">*</span>';
+  $("ex_motivo").value="";$("ex_alerta").innerHTML="";
+  $("ex_ok").textContent=modo==="retirar"?"Retirar":"Liberar";
+  var m=$("excModal");if(m.parentNode!==document.body||document.body.lastElementChild!==m)document.body.appendChild(m);
+  m.hidden=false;
+  var bm=bloqueioMesExc100(p);
+  $("ex_ok").disabled=!!bm;   /* mês fechado: o botão nem age (e a gravação confere de novo) */
+  if(bm)$("ex_alerta").innerHTML='<div class="note crit"><b>'+esc(bm)+".</b></div>";
+}
+function confirmarExc100(){return travaSalvar("confirmarExc100",confirmarExc100__corpo,this,arguments);}
+async function confirmarExc100__corpo(){
+  var mem=EXC100.p,modo=EXC100.modo;if(!mem)return;
+  function alerta(t){$("ex_alerta").innerHTML='<div class="note crit"><b>'+esc(t)+"</b></div>";}
+  /* a permissão é conferida de novo na hora de gravar, não só no botão */
+  if(!podeExc100())return alerta("Você não tem a permissão \"Liberar a exceção de comissão 100%\".");
+  var motivo=String($("ex_motivo").value||"").trim();
+  if(motivo.length<10)return alerta("Escreva o motivo, com pelo menos 10 letras.");
+  /* o pedido como está no banco: se mudou em outro aparelho, a tela é atualizada e nada é gravado */
+  var bc=null;
+  try{bc=await lerDoBancoOuMem("pedidos",mem.id,mem);}catch(eL){return alerta("Não consegui ler o pedido no banco ("+motivoBanco(eL)+"). Nada foi gravado.");}
+  if(!bc)return alerta("Não achei este pedido no banco. Nada foi gravado.");
+  if(versaoPedRasc(bc)!==versaoPedRasc(mem)||JSON.stringify(bc.excecao100||null)!==JSON.stringify(mem.excecao100||null)){
+    Object.keys(bc).forEach(function(k){mem[k]=bc[k];});
+    $("excModal").hidden=true;if(pedRasc&&!pedRasc.sujo)pedRasc=null;
+    try{renderPedDet();}catch(eR){}
+    return toast("O pedido "+mem.numero+" mudou em outro aparelho: a tela foi atualizada. Confira e faça de novo.");
+  }
+  if(bc.loja!==lojaAtual)return alerta("Este pedido é de outra empresa.");
+  if(ehCanceladaPed(bc))return alerta("Pedido cancelado.");
+  var bm=bloqueioMesExc100(bc);if(bm)return alerta(bm+".");
+  var antes=contaSemExc100(bc),depois=contaComExc100(bc);
+  if(modo==="liberar"){
+    if(exc100Vale(bc))return alerta("A exceção já está liberada neste pedido.");
+    var its=itens70Ped(bc);
+    if(!its.length)return alerta("Nenhum item deste pedido está na faixa de 70%.");
+    if(bc.excecao100)bc.excecao100Hist=(bc.excecao100Hist||[]).concat([Object.assign({},bc.excecao100,{fim:"perdida",fimEm:agoraCarimbo(),fimPor:usuarioAtual,fimMotivo:"o pedido mudou depois da liberação"})]);
+    bc.excecao100={por:usuarioAtual,em:agoraCarimbo(),motivo:motivo,assinatura:assinaturaExc100(bc.itens,bc.formas),
+      itens:its.map(function(l){return l.i.nome||"";}),baseAntes:centavos(antes.base),baseDepois:centavos(depois.base)};
+    delete bc.exc100Perdida;
+    bc.base=depois.base;bc.pontos=depois.pontos;
+    registrarEvento(bc,"Exceção de comissão 100% liberada: "+motivo+" · base de comissão "+BRL(antes.base)+" → "+BRL(depois.base)+
+      " ("+its.map(function(l){return l.i.nome||"";}).join(", ")+")");
+  }else{
+    if(!bc.excecao100)return alerta("Este pedido não tem a exceção.");
+    bc.excecao100Hist=(bc.excecao100Hist||[]).concat([Object.assign({},bc.excecao100,{fim:"retirada",fimEm:agoraCarimbo(),fimPor:usuarioAtual,fimMotivo:motivo})]);
+    bc.excecao100=null;delete bc.exc100Perdida;
+    bc.base=antes.base;bc.pontos=antes.pontos;
+    registrarEvento(bc,"Exceção de comissão 100% retirada: "+motivo+" · base de comissão "+BRL(depois.base)+" → "+BRL(antes.base));
+  }
+  try{await gravaConf("pedidos",bc);}
+  catch(eG){return alerta("Não foi salvo ("+motivoBanco(eG)+"). Confira a internet e tente de novo.");}
+  Object.keys(bc).forEach(function(k){mem[k]=bc[k];});
+  if(!bc.excecao100)mem.excecao100=null;
+  if(!("exc100Perdida" in bc))delete mem.exc100Perdida;
+  $("excModal").hidden=true;if(pedRasc&&!pedRasc.sujo)pedRasc=null;
+  try{anotarMudancaDados();}catch(eM){}
+  try{renderPedDet();}catch(eR2){}
+  try{render();}catch(eR3){}
+  toast(modo==="liberar"?"Exceção liberada: o pedido "+mem.numero+" conta 100% na comissão.":"Exceção retirada do pedido "+mem.numero+".");
+}
+function ligarExc100(){
+  if(!$("excModal"))return;
+  $("ex_cancelar").onclick=function(){$("excModal").hidden=true;EXC100={p:null,modo:""};};
+  $("ex_ok").onclick=function(){confirmarExc100();};
+}
+window.__exc100MF={assinatura:assinaturaExc100,vale:exc100Vale,fator:fatorDaFaixa,conferir:conferirExc100,abrir:abrirExc100,
+  confirmar:function(){return confirmarExc100();},texto:textoExc100,itens70:itens70Ped,bloqueio:bloqueioMesExc100};
 function htmlVisaoPedido(p,r,verRemun){
   if(!vendaNova()||verRemun)return "";
   var pode=podeVerComissaoPed(p);
@@ -47113,7 +47271,8 @@ function htmlVisaoPedido(p,r,verRemun){
   if(pdVisao!=="comissao")return h+'<p class="help">O que o cliente paga: os itens, as formas de pagamento e o total acima.</p>';
   var semInst=!!p.prestadorId;
   var linhas=(r.linhas||[]).map(function(l){
-    return "<tr><td>"+esc(l.i.nome)+'</td><td><span class="pill '+l.fx.cls+'">'+esc(l.fx.n)+'</span></td><td class="num">'+BRL(l.depI)+"</td></tr>";}).join("");
+    return "<tr><td>"+esc(l.i.nome)+'</td><td><span class="pill '+l.fx.cls+'">'+esc(l.fx.n)+"</span>"+
+      (l.exc?' <span class="pill p-ok">conta 100% (exceção)</span>':"")+'</td><td class="num">'+BRL(l.depI)+"</td></tr>";}).join("");
   var b=+r.base||0;
   return h+'<div class="calc" style="margin-top:12px">'+
       '<div class="r"><span>Valor depreciado</span><span>'+BRL(r.dep)+"</span></div>"+
@@ -47131,7 +47290,8 @@ function htmlVisaoPedido(p,r,verRemun){
       }).join("")+
     "</div>"+
     (motivoDaDivisao(p)?'<p class="help" id="pd_motivoDiv" style="margin-top:8px">'+esc(motivoDaDivisao(p))+
-      ". O técnico da bancada não entra na comissão.</p>":"");
+      ". O técnico da bancada não entra na comissão.</p>":"")+
+    htmlExc100(p,r);
 }
 /* ===== v517: CONTA A PAGAR DO FRETE POR CONTA DA LOJA =====
    Na aprovação nasce "Frete do pedido N" no Contas a Pagar, para o financeiro completar o
@@ -60771,7 +60931,8 @@ function renderExtratoRem(){
       "<td>"+esc(v.p.cliente||"—")+'<div class="t-sub">pedido '+esc(v.p.numero)+"</div></td>"+
       "<td>"+esc(produtoMaisCaro(v.p))+"</td>"+
       "<td>"+v.pos.map(function(q){return '<div style="margin:2px 0"><span class="pill p-acc">'+q.n+" "+q.pct+"%</span> "+BRL(q.v)+"</div>";}).join("")+
-        (ehInstPrestador(v.p)?'<div class="t-sub">Instalação por '+esc(v.p.instalador)+": os 20% não vão para ninguém.</div>":"")+"</td>"+
+        (ehInstPrestador(v.p)?'<div class="t-sub">Instalação por '+esc(v.p.instalador)+": os 20% não vão para ninguém.</div>":"")+
+        (exc100Vale(v.p)?'<div class="t-sub"><b>'+esc(textoExc100(v.p))+"</b></div>":"")+"</td>"+
       '<td class="num"><b>'+BRL(v.pos.reduce(function(t,q){return t+q.v;},0))+"</b></td></tr>";
   }).join("")+x.ajustes.map(function(a){
     return "<tr><td>"+esc(dataCurta(a.quando))+"</td><td>Ajuste · pedido "+esc(String(a.pedido))+
@@ -66949,6 +67110,7 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   }
   var descAut0=descontoDaAutorizacao(p);   /* antes de trocar os itens (v532) */
   var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
+  var ant100=exc100NoMesFechado(p);   /* exceção 100%: mês fechado, o acerto não leva a exceção */
   var assNova=assinaturaSoRedesenhada?"":assinaturaParaDoc();
   p.historico=(p.historico||[]);
   p.historico.push({quando:agoraCarimbo(),por:usuarioAtual,
@@ -66958,6 +67120,7 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   fixarVenc1(formas,p.data);   /* v548 */
   p.itens=itens.slice();p.formas=formas.slice();
   p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;
+  conferirExc100(p);   /* v716: a conta da tela já veio sem a exceção se a venda mudou */
   p.modelo="base";p.totalBase=r.totalBase;p.acrescimo=r.acrescimo;
   p.frete=(r.comp?r.comp.frete:0);p.descontoGeral=(r.comp?r.comp.desc:0);
   /* v517: quem paga o frete (na edição vale o que está na tela; a marca da meta não muda) */
@@ -67039,7 +67202,8 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
     toast("A alteração não foi gravada — veja o aviso em vermelho.");
     return null;
   }
-  try{await gerarAjustes(p,antes,{base:r.base,pontos:r.pontos},"Pedido "+p.numero+" editado");}catch(e){console.warn(e);}
+  try{var ac100=acertoSemExc100(p,ant100,antes,{base:r.base,pontos:r.pontos});
+    await gerarAjustes(p,ac100.antes,ac100.depois,"Pedido "+p.numero+" editado");}catch(e){console.warn(e);}
   try{await criarReqsDaVenda(p);}catch(eRv){console.warn("requisição da venda",eRv);}
   /* v515: renegociado sem a troca → a sucata volta ao cliente; com troca nova → a sucata entra */
   try{await ajustarSucataDoPedido(p,"pedido renegociado sem a troca");}catch(eSc){console.warn("sucata",eSc);}
@@ -77861,7 +78025,7 @@ var AVISO_DEP_FORMAS="O valor depreciado do pedido não bate com as formas de pa
 function conferirDepAntesDeGravar(p){
   var x=depNaoBate(p);if(!x)return true;
   var r=null;
-  try{r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);}catch(eR){r=null;}
+  try{r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p));}catch(eR){r=null;}
   if(r&&Math.abs((+r.dep||0)-x.formas)<=1){
     console.warn("depreciado refeito pelas formas antes de gravar",p.numero,x.dep,"→",r.dep);
     p.depreciado=r.dep;return true;
@@ -77871,7 +78035,53 @@ function conferirDepAntesDeGravar(p){
   return false;
 }
 window.__depFormasMF={depDaForma:depDaForma,somaDepFormas:somaDepFormas,depNaoBate:depNaoBate};
-function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora){
+/* ===== EXCEÇÃO DE COMISSÃO 100% (18/12/2026, v716, regra dele) =====
+   Pela escada de 23/10 qualquer desconto derruba o item da Tabela 100% para a faixa de 70%. Às
+   vezes o Wagner combina que aquela venda conta 100%: o Administrador (ação liberarComissao100)
+   libera NO PEDIDO, com motivo. Aí o item na faixa de 70% conta f=1 (base e pontos). O item
+   ABAIXO DO MÍNIMO não muda (fatorAbaixo, a autorização de sempre) e a campanha também não.
+   A exceção vale só enquanto o pedido for o mesmo da liberação: guarda a "assinatura" (itens,
+   valores, total e formas) e, se algo mudar, cai sozinha — vai para excecao100Hist, nunca é
+   apagada. É a MESMA conta (recalcPedido / calcular) para a tela, a Visão comissão e a lista.
+   ATENÇÃO (18/12): a folha, a meta, o painel e o campeão pagam e contam sobre o depreciado
+   inteiro (a faixa de 70% ainda não vale neles — pendência nº 1). Quando valer, devem ler o fator
+   pela fatorDaFaixa, e a exceção passa a valer neles sem conta nova. */
+function assinaturaExc100(itens,formas){
+  var its=(itens||[]).map(function(i){
+    return [String(i.pid||""),+i.qtd||1,centavos(+i.valor||0),i.valorBase==null?null:centavos(+i.valorBase||0),
+      centavos(+i.desconto||0),i.descontoTipo==="pct"?"pct":"rs"];});
+  var tot=centavos((itens||[]).reduce(function(a,i){return a+(+i.valor||0)*(+i.qtd||1);},0));
+  var fs=(formas||[]).filter(function(x){return x&&(+x.valor||0)!==0;}).map(function(x){return [String(x.tipo||""),+x.parc||1,centavos(+x.valor||0)];});
+  return JSON.stringify({itens:its,total:tot,formas:fs});
+}
+/* a exceção vale para estes itens e formas? (sem lista, os do próprio pedido) */
+function exc100Vale(p,itens,formas){
+  var e=p&&p.excecao100;
+  if(!e||!e.assinatura)return false;
+  return e.assinatura===assinaturaExc100(itens||p.itens,formas||p.formas);
+}
+function itemSobePorExc(fx){return !!fx&&fx.f===0.7&&fx.n==="70%";}
+/* o fator de um item: abaixo do mínimo segue a autorização; 70% sobe a 100% com a exceção */
+function fatorDaFaixa(fx,fatorAbaixo,exc){
+  if(fx.f===0&&fatorAbaixo!=null)return +fatorAbaixo;
+  if(exc&&itemSobePorExc(fx))return 1;
+  return fx.f;
+}
+/* o pedido mudou depois da liberação: a exceção cai, vai para o histórico e o pedido diz isso.
+   Chamada nos caminhos que regravam itens e formas (edição pelas etapas, ficha da venda reaberta,
+   produto incluído ou tirado na instalação). Devolve se ela continua valendo. */
+function conferirExc100(p){
+  if(!p||!p.excecao100)return false;
+  if(exc100Vale(p))return true;
+  var e=p.excecao100;
+  p.excecao100Hist=(p.excecao100Hist||[]).concat([Object.assign({},e,{fim:"perdida",fimEm:agoraCarimbo(),fimPor:usuarioAtual,
+    fimMotivo:"o pedido mudou depois da liberação"})]);
+  p.excecao100=null;
+  p.exc100Perdida={em:agoraCarimbo(),por:usuarioAtual};
+  registrarEvento(p,"Exceção de comissão 100% perdida: o pedido mudou depois da liberação (liberada por "+(e.por||"—")+"). Libere de novo, se for o caso.");
+  return false;
+}
+function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora,exc){
   /* Desconto Especial: repartido entre os itens antes de decidir a tabela e a comissão — a mesma
      conta da tela (`fatorDescontoComissao`). Sem ele, o desconto derrubava só o depreciado. */
   var fDesc=1;
@@ -77915,10 +78125,10 @@ function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora){
     var depI=novoM?centavos(vbI*(i.qtd||1)*fDesc):(partesP[ix]||0);
     var unit=novoM?centavos(vbI*fDesc):centavos(depI/(i.qtd||1));
     var fx=faixa(unit,p);
-    var f=(fx.f===0&&fatorAbaixo!=null)?+fatorAbaixo:fx.f;
+    var f=fatorDaFaixa(fx,fatorAbaixo,exc);   /* v716: com a exceção de comissão 100%, a faixa de 70% conta 1 */
     base+=depI*f;pontos+=(+i.pontos||0)*(i.qtd||1)*f;
     if(fx.f===0){abaixo=true;depAbaixo+=depI;}
-    linhas.push({i:i,p:p,depI:depI,unit:unit,fx:fx});
+    linhas.push({i:i,p:p,depI:depI,unit:unit,fx:fx,exc:!!(exc&&itemSobePorExc(fx))});
   });
   /* o que o cliente pagou com o purificador usado sai da base (regra do Wagner, 20/09):
      a faixa de cada item continua sendo a do valor cheio — a troca não empurra a venda
@@ -77986,7 +78196,7 @@ function renderPedDet(){
       itens:JSON.parse(JSON.stringify(p.itens||[])),formas:JSON.parse(JSON.stringify(p.formas||[]))};
   try{faixaTeste("pd_testeFaixa",p,"esta venda");}catch(eT){}   /* v376 */
   try{avisoEstoquePendentePed(p);}catch(eEp){}   /* v678 */
-  var ed=editavel(p),r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);
+  var ed=editavel(p),r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p,pedRasc.itens,pedRasc.formas));
   /* regra dele (22/09): a ficha do pedido salvo é SÓ LEITURA. Quem quer mudar toca em
      "Editar o pedido" e o pedido volta às sete etapas, com tudo preenchido. O ajuste solto
      dentro da ficha continua existindo só no caminho da reabertura de venda já encerrada. */
@@ -78120,6 +78330,7 @@ function renderPedDet(){
 
   Array.prototype.forEach.call(document.querySelectorAll("#pd_visoes [data-pdv]"),function(b){b.onclick=function(){
     pdVisao=b.getAttribute("data-pdv");try{renderPedDet();}catch(e){}};});
+  try{ligarExc100Ped(p);}catch(eEx){}   /* v716 */
   /* avisos e ações conforme o estado */
   var av="",ac="";
   var reb=p.reabertura;
@@ -78486,7 +78697,7 @@ function ligarPedDet(){
     gravarPedido(p);toast("Alterações descartadas — venda reencerrada.");renderPedDet();render();});
   on("pd_salvar",async function(){
     sincBaseDepFormas(pedRasc.formas,false);   /* v658: forma incluída na ficha ganha o depreciado dela */
-    var r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);
+    var r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p,pedRasc.itens,pedRasc.formas));
     if(!pedRasc.itens.length){toast("A venda precisa de ao menos um item.");return;}
     /* v606: venda com sinal — o que falta é o saldo da encomenda, não um erro */
     var sinalP=!!p.sinalEnc&&r.dif>0.009&&r.dif<(+r.total||0)-0.009;
@@ -78508,6 +78719,7 @@ function ligarPedDet(){
       novaSol={motivo:mt.trim(),por:usuarioAtual,quando:hojeISO()+" "+agoraHM(),reenvio:!!p.descontoRecusado};
     }
     var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
+    var ant100=exc100NoMesFechado(p);   /* exceção 100%: mês fechado, o acerto não leva a exceção */
     var motivo=(p.reabertura?p.reabertura.motivo:"edição antes do encerramento");
     p.historico=(p.historico||[]);
     p.historico.push({quando:iso(new Date()),por:usuarioAtual,
@@ -78531,6 +78743,7 @@ function ligarPedDet(){
       else p.troca=null;
     }
     p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;marcarDepRecalc(p);
+    conferirExc100(p);   /* v716: a conta já veio sem a exceção se os itens ou as formas mudaram */
     if(assGuardada)p.assinaturaImg=assGuardada;
     /* v684: a alteração NUNCA desliga a marca. Antes, sem a imagem na memória, ia "assinado:false"
        por cima de um pedido assinado (a trava do banco devolvia a imagem, mas não a marca). */
@@ -78585,7 +78798,8 @@ function ligarPedDet(){
     /* v515: reaberto e renegociado sem a troca → a sucata volta ao cliente */
     try{await ajustarSucataDoPedido(p,eraReaberta?"pedido reaberto e renegociado sem a troca":"pedido alterado sem a troca");}catch(eSc){console.warn("sucata",eSc);}
     /* mês de origem já fechado? então a diferença vira crédito ou débito no mês corrente */
-    var gerados=await gerarAjustes(p,antes,{base:r.base,pontos:r.pontos},
+    var ac100=acertoSemExc100(p,ant100,antes,{base:r.base,pontos:r.pontos});
+    var gerados=await gerarAjustes(p,ac100.antes,ac100.depois,
       "Pedido "+p.numero+" alterado — "+motivo);
     if(gerados.length){
       p.historico[p.historico.length-1].ajustes=gerados.map(function(a){
@@ -79099,7 +79313,7 @@ function abrirAutDesconto(p){
   if(!pode("aprovarDesconto")){toast("Só quem aprova venda abaixo da tabela autoriza o desconto.");return;}
   ligarDesconto();
   descAutPed=p;descAutFator=null;
-  var r=recalcPedido(p.itens||[],p.formas||[],null,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase),s=p.solicitacaoDesconto;
+  var r=recalcPedido(p.itens||[],p.formas||[],null,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p)),s=p.solicitacaoDesconto;
   $("da_sub").textContent="Pedido "+p.numero+" · "+p.cliente+" · vendedor "+(p.vendedor||"—")+" · total "+BRL(p.total)+" · depreciado "+BRL(r.dep);
   $("da_motivo").innerHTML=s
     ? '<div class="note warn"><b>Motivo de '+esc(s.por)+"</b> ("+esc(dataCurta(s.quando))+String(s.quando||"").slice(10)+"): "+esc(s.motivo)+"</div>"
@@ -79112,7 +79326,7 @@ function abrirAutDesconto(p){
 }
 function previaAutDesconto(){
   var p=descAutPed;if(!p||descAutFator==null)return;
-  var r=recalcPedido(p.itens||[],p.formas||[],descAutFator,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase),conta=r.dep-r.depAbaixo*(1-descAutFator);
+  var r=recalcPedido(p.itens||[],p.formas||[],descAutFator,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p)),conta=r.dep-r.depAbaixo*(1-descAutFator);
   $("da_alerta").innerHTML="";
   $("da_previa").innerHTML='<div class="note ok"><b>'+esc(nomeTabelaDesc(descAutFator))+":</b> a venda conta "+BRL(conta)+
     " na comissão, nas metas e na folha ("+BRL(r.depAbaixo)+" abaixo da tabela × "+Math.round(descAutFator*100)+"%"+
@@ -79125,7 +79339,7 @@ async function autorizarDesconto(p,fator){
   if(!pode("aprovarDesconto")){toast("Só quem aprova venda abaixo da tabela autoriza o desconto.");return false;}
   if((p.status||"").indexOf("esconto")<0)return false;
   if(fator==null){abrirAutDesconto(p);return false;}
-  var r=recalcPedido(p.itens||[],p.formas||[],fator,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase),tab=nomeTabelaDesc(fator);
+  var r=recalcPedido(p.itens||[],p.formas||[],fator,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p)),tab=nomeTabelaDesc(fator);
   p.abaixoTabela=true;
   p.descontoAutorizado={por:usuarioAtual,quando:hojeISO()+" "+agoraHM(),tabela:tab,fator:+fator,depAbaixo:Math.round(r.depAbaixo*100)/100,
     descItens:descontoTotalItens(p.itens||[])};
@@ -79260,7 +79474,8 @@ var instAberta=null,instPag={tipo:""},instModo="";
 function atualizarTotaisPedido(p){
   sincBaseDepFormas(p.formas||[],false);   /* v658: a forma incluída na instalação ganha o depreciado dela */
   marcarDepRecalc(p);
-  var r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase);
+  conferirExc100(p);   /* v716: produto incluído ou tirado depois da liberação derruba a exceção */
+  var r=recalcPedido(p.itens||[],p.formas||[],fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p));
   p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;
   if(p.descontoAutorizado)p.descontoAutorizado.depAbaixo=Math.round((r.depAbaixo||0)*100)/100;
   return r;
@@ -79483,7 +79698,7 @@ function renderInstalacao(){
       toast(it.nome+" saiu da venda.");};});
   /* cobrança: o que entrou na instalação precisa de forma de pagamento — o financeiro
      só aprova com as formas somando o total */
-  var r=recalcPedido(p.itens||[],p.formas||[],null,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase),falta=r.dif;
+  var r=recalcPedido(p.itens||[],p.formas||[],null,+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p)),falta=r.dif;
   var pagInst=(p.formas||[]).map(function(f,ix){return {f:f,ix:ix};}).filter(function(x){return x.f.daInstalacao;});
   var pag='<div class="calc">'+
     '<div class="r"><span>Total da venda</span><span>'+BRL(r.total)+"</span></div>"+
@@ -79831,6 +80046,8 @@ function docPedido(p,c){
     })()+
     '<div class="os-tot"><span>TOTAL DO PEDIDO</span><b>'+BRL(p.total)+"</b></div>"+
     formas.map(function(f,ix){return docTabelaForma(f,ix,dataV);}).join("")+
+    /* v716: a exceção de comissão 100% sai no papel enquanto vale (regra dele, 18/12) */
+    (exc100Vale(p)?cx("COMISSÃO",'<div class="os-par">'+par("Exceção",esc(textoExc100(p)))+"</div>"):"")+
     (p.instalacao
       ? cx("INSTALAÇÃO FUTURA",'<div class="os-par">'+par("Data",esc(dataCurta(pr[0])))+par("Horário",esc(pr[1]||""))+
           par("Responsável",esc(respInstalacao(p)||""))+
@@ -87520,7 +87737,11 @@ var ACOES=[
   ["alterarEncomenda","Alterar ou cancelar encomenda depois da aprovação financeira"],
   /* v621 (27/11, decisão dele): os formulários de evento com sorteio. Quem tem esta marca
      cria, encerra e sorteia; o Administrador tem sempre. */
-  ["marketing","Formulários de evento e sorteio (criar, encerrar e sortear)"]
+  ["marketing","Formulários de evento e sorteio (criar, encerrar e sortear)"],
+  /* (18/12, regra dele): a venda com desconto conta 100% na comissão quando o Administrador
+     libera, com motivo. A ação é gravada no banco por ele, só na função Administrador (o Gerente
+     não tem); o código só lê. */
+  ["liberarComissao100","Liberar a exceção de comissão 100% num pedido com desconto (com motivo, fica no histórico)"]
 ];
 var TODAS_TELAS=GRUPOS_TELA.reduce(function(a,g){return a.concat(g.telas.map(function(t){return t[0];}));},[]);
 /* as telas do dia a dia, que as funções padrão recebem. NÃO é o grupo do menu: o grupo
@@ -87600,6 +87821,9 @@ async function migrarAcoesNovas(){
       f.acoes=(f.acoes||[]).concat(["alterarEncomenda"]);}
     f.alterarEncV="2026-11-25";mudou=true;
   });
+  /* "Liberar a exceção de comissão 100%" (liberarComissao100) NÃO entra aqui: regra dele (21/12),
+     dado do banco não muda pelo código. Ele grava a ação na função Administrador de cada empresa
+     (config/funcoes e config/wf:funcoes) antes da publicação; sem ela no banco, o botão não aparece. */
   if(mudou)await gravarFuncoes();
 }
 var TELAS_FORA_MIGRACAO=["trafego","fabrica"];   /* v703: a Fabricacao e marcada a mao em Permissoes */
@@ -87683,6 +87907,7 @@ var ACOES_POR_PERFIL_ANTES={exportar:["Administrador"],apagarRegistros:["Adminis
   verPontoEquipe:["Administrador","Financeiro","Gerente"],
   /* v621: a marca nasce só no Administrador; ele dá a quem cuida do marketing */
   marketing:["Administrador"]};
+  /* liberarComissao100 fica fora daqui de propósito: sem as funções carregadas, ninguém libera */
 function ehTravaAdmin(n,tipo,k,perfil){
   return (perfil||perfilDe(n))==="Administrador"&&TRAVA_ADMIN[tipo].indexOf(k)>=0;
 }
@@ -99476,6 +99701,7 @@ function navegacaoBasica(){
   try{ligarCatalogoLojas();}catch(e){console.warn("catalogo das lojas",e);}
   try{ligarPrestadores();}catch(e){console.warn("prestadores",e);}
   try{ligarPrestVenda();ligarPrestLink();}catch(e){console.warn("prestador na venda",e);}
+  try{ligarExc100();}catch(e){console.warn("exceção de comissão 100%",e);}
   try{ligarArrastoGeral();}catch(e){console.warn("arrasto da tela",e);}
   try{ligarPrintTela();subirPrintsGuardados();}catch(e){console.warn("print de tela",e);}
   try{ligarSino();}catch(e){console.warn("sino",e);}
