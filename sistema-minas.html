@@ -50757,11 +50757,28 @@ function multasDoVeic(id){
   return multas.filter(function(m){return m.veiculoId===id;})
     .sort(function(a,b){return String(b.dataHora||"").localeCompare(String(a.dataHora||""));});
 }
+/* GERIR VEÍCULOS (v717, pedido dele): a gestão ou quem tem a ação "gerirVeiculos" — vê a frota da empresa
+   aberta, cadastra e edita veículo e lança abastecimento, manutenção, multa, vistoria e entrega (posse).
+   podeAcao: enquanto as funções não carregaram, ninguém ganha a ação por engano. */
+function podeGerirVeiculos(){return ehGestor()||podeAcao("gerirVeiculos");}
+/* inativar (Fora de uso) mexe nas contas fixas da frota: continua só da gestão */
+function podeInativarVeiculo(){return ehGestor();}
+/* condutor sem "Gerir veículos" (decisão dele, 21/12): no veículo dele só lança abastecimento e atualiza o km;
+   editar o cadastro, lançar manutenção e lançar multa pedem a ação */
+function podeEditarCadVeic(){return podeGerirVeiculos();}
+function podeLancarCustoVeic(v){return podeGerirVeiculos()&&podeMexerNoVeic(v);}
+var MSG_GERIR_VEIC="Você não tem a permissão \"Gerir veículos\". Peça ao Administrador.";
+/* o veículo é desta empresa e a pessoa pode mexer nele: a gestão e quem gere a frota, em qualquer um;
+   o colaborador, como sempre, só no que está com ele */
+function podeMexerNoVeic(v){
+  if(!v||(v.loja&&v.loja!==lojaAtual))return false;
+  return veiculosVisiveis().indexOf(v)>=0;
+}
 /* os veiculos que a pessoa enxerga: a gestao ve a frota, o colaborador ve o que esta
    com ele (pela posse aceita de hoje, ou pelo condutor do cadastro) */
 function veiculosVisiveis(){
   var todos=veiculosDaLoja();
-  if(ehGestor())return todos;
+  if(podeGerirVeiculos())return todos;
   return todos.filter(function(v){
     try{ if(condutorAtual(v.id)===usuarioAtual)return true; }catch(e){}
     return (v.condutor||"")===usuarioAtual;
@@ -50770,7 +50787,7 @@ function veiculosVisiveis(){
 function renderVeiculos(){
   if(!$("vcBody"))return;
   /* o colaborador nao cadastra veiculo nem lanca custo da frota: a tela e de consulta */
-  var soMeu=!ehGestor();
+  var soMeu=!podeGerirVeiculos();
   if($("vcNovo"))$("vcNovo").hidden=soMeu;
   var q=($("vcBusca").value||"").toLowerCase(),f=$("vcFiltro").value;
   var ini=iso(new Date(new Date().getFullYear(),new Date().getMonth(),1));
@@ -50835,6 +50852,15 @@ function abrirVeiculo(v){
   $("vc_guarda").value=d.guarda||"loja";
   $("vc_tipo").value=d.tipo||"Utilitário";$("vc_comb").value=d.combustivel||"Flex";
   $("vc_sit").value=d.situacao||"proprio";$("vc_status").value=d.status||"ativo";
+  /* sem "Gerir veículos", o condutor só atualiza o km do veículo dele: o resto do cadastro fica travado */
+  var soKmVc=!!v&&!podeEditarCadVeic();
+  Array.prototype.forEach.call($("vcForm").querySelectorAll("input[id^='vc_'],select[id^='vc_']"),function(el){
+    el.disabled=soKmVc&&el.id!=="vc_km";});
+  $("vcSalvar").textContent=soKmVc?"Atualizar km":"Salvar veículo";
+  $("vcManutNova").hidden=!podeGerirVeiculos();$("vcMulta").hidden=!podeGerirVeiculos();
+  /* v717: inativar (Fora de uso) é só da gestão; quem gere a frota vê o campo, sem mudar */
+  $("vc_status").disabled=soKmVc||!podeInativarVeiculo();
+  $("vc_status").title=podeInativarVeiculo()?"":"Só a gestão põe o veículo fora de uso.";
   opcoes("vc_cond",USUARIOS.filter(function(u){return u.ativo!==false;}),
     function(u){return u.nome;},function(u){return u.nome+" · "+u.perfil;},"— escolha —");
   $("vc_cond").value=d.condutor||"";
@@ -51014,40 +51040,73 @@ async function salvarVeiculo__corpo(){
   if(!modelo)falta.push("modelo");
   if(!cond)falta.push("condutor responsável");
   if(!(km>=0))falta.push("km atual");
+  /* v717: a permissão é conferida de novo aqui, não só no botão */
+  if(!editandoVc&&!podeGerirVeiculos()){
+    $("vc_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_GERIR_VEIC)+"</b></div>";toast(MSG_GERIR_VEIC);return;}
+  if(editandoVc&&!podeMexerNoVeic(editandoVc)){
+    $("vc_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_GERIR_VEIC)+"</b></div>";toast(MSG_GERIR_VEIC);return;}
+  var stNovo=$("vc_status").value,stAntes=editandoVc?(editandoVc.status||"ativo"):"ativo";
+  if(stNovo!==stAntes&&!podeInativarVeiculo()){
+    $("vc_alerta").innerHTML='<div class="note crit"><b>Só a gestão põe o veículo fora de uso ou de volta em uso.</b></div>';return;}
   if(falta.length){
     $("vc_alerta").innerHTML='<div class="note crit"><b>Falta preencher:</b> '+esc(falta.join(", "))+".</div>";return;}
   var rep=veiculos.filter(function(v){return v.placa===placa&&(!editandoVc||v.id!==editandoVc.id);})[0];
   if(rep){$("vc_alerta").innerHTML='<div class="note crit"><b>Já existe veículo com a placa '+esc(placa)+".</b></div>";return;}
   var v=editandoVc||{id:uid(),loja:lojaAtual,criadoEm:hojeISO(),criadoPor:usuarioAtual};
-  v.placa=placa;v.marca=marca;v.modelo=modelo;v.condutor=cond;
-  v.ano=parseInt($("vc_ano").value,10)||0;v.cor=$("vc_cor").value.trim();
-  v.tipo=$("vc_tipo").value;v.combustivel=$("vc_comb").value;v.situacao=$("vc_sit").value;v.status=$("vc_status").value;
-  v.renavam=$("vc_renavam").value.trim();v.chassi=String($("vc_chassi").value||"").toUpperCase().trim();
-  v.km=Math.max(km,+v.km||0);
-  v.consumo=numMF($("vc_consumo").value)||0;
-  v.compraData=$("vc_compraData").value;v.compraValor=numMF($("vc_compraValor").value)||0;
-  v.crlv=$("vc_crlv").value;v.ipva=$("vc_ipva").value;
-  v.seguradora=$("vc_seguradora").value.trim();v.apolice=$("vc_apolice").value.trim();
-  v.seguroVenc=$("vc_seguroVenc").value;v.franquia=numMF($("vc_franquia").value)||0;
-  v.obs=$("vc_obs").value.trim();
-  v.guarda=$("vc_guarda").value;
-  v.guardaNome=$("vc_guardaNome").value.trim();
-  v.guardaEnd=$("vc_guardaEnd").value.trim();
-  v.guardaGeo=$("vc_guardaGeo").value.trim();
-  v.guardaValor=numMF($("vc_guardaValor").value)||0;
+  /* v717: o histórico do cadastro (quem fez e quando), no padrão dos outros cadastros */
+  var CAMPOS_HIST_VC={placa:"placa",marca:"marca",modelo:"modelo",condutor:"condutor",ano:"ano",cor:"cor",tipo:"tipo",
+    combustivel:"combustível",situacao:"situação",status:"uso",renavam:"renavam",chassi:"chassi",km:"km",consumo:"consumo",
+    compraData:"data da compra",compraValor:"valor de compra",crlv:"licenciamento",ipva:"IPVA",seguradora:"seguradora",
+    apolice:"apólice",seguroVenc:"vencimento do seguro",franquia:"franquia",obs:"observações",guarda:"guarda",
+    guardaNome:"estacionamento",guardaEnd:"endereço da guarda",guardaGeo:"geolocalização da guarda",guardaValor:"valor da vaga"};
+  var antesVc={};Object.keys(CAMPOS_HIST_VC).forEach(function(k){antesVc[k]=editandoVc?editandoVc[k]:undefined;});
+  var histAntesN=(v.historico||[]).length;
+  var n={};
+  n.placa=placa;n.marca=marca;n.modelo=modelo;n.condutor=cond;
+  n.ano=parseInt($("vc_ano").value,10)||0;n.cor=$("vc_cor").value.trim();
+  n.tipo=$("vc_tipo").value;n.combustivel=$("vc_comb").value;n.situacao=$("vc_sit").value;n.status=$("vc_status").value;
+  n.renavam=$("vc_renavam").value.trim();n.chassi=String($("vc_chassi").value||"").toUpperCase().trim();
+  n.km=Math.max(km,+v.km||0);
+  n.consumo=numMF($("vc_consumo").value)||0;
+  n.compraData=$("vc_compraData").value;n.compraValor=numMF($("vc_compraValor").value)||0;
+  n.crlv=$("vc_crlv").value;n.ipva=$("vc_ipva").value;
+  n.seguradora=$("vc_seguradora").value.trim();n.apolice=$("vc_apolice").value.trim();
+  n.seguroVenc=$("vc_seguroVenc").value;n.franquia=numMF($("vc_franquia").value)||0;
+  n.obs=$("vc_obs").value.trim();
+  n.guarda=$("vc_guarda").value;
+  n.guardaNome=$("vc_guardaNome").value.trim();
+  n.guardaEnd=$("vc_guardaEnd").value.trim();
+  n.guardaGeo=$("vc_guardaGeo").value.trim();
+  n.guardaValor=numMF($("vc_guardaValor").value)||0;
+  var mudouK=Object.keys(CAMPOS_HIST_VC).filter(function(k){
+    /* vazio, zero e o padrão do formulário contam como iguais (veículo antigo sem o campo) */
+    var PAD={guarda:"loja",tipo:"Utilitário",combustivel:"Flex",situacao:"proprio",status:"ativo"};
+    function nz(x,k){if(x==null||x==="")x=PAD[k]||"";return (x===0||x==="0")?"":String(x);}
+    return nz(antesVc[k],k)!==nz(n[k],k);});
+  /* sem "Gerir veículos": só o km muda (conferido aqui, não só nos campos travados) */
+  if(editandoVc&&!podeEditarCadVeic()&&mudouK.some(function(k){return k!=="km";})){
+    $("vc_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_GERIR_VEIC)+"</b></div>";toast(MSG_GERIR_VEIC);return;}
+  Object.keys(n).forEach(function(k){v[k]=n[k];});
+  var mudouVc=mudouK.map(function(k){return CAMPOS_HIST_VC[k];});
+  v.historico=v.historico||[];
+  if(!editandoVc)v.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,texto:"Veículo cadastrado"});
+  else if(mudouVc.length)v.historico.push({quando:hojeISO(),hora:agoraHM(),por:usuarioAtual,texto:"Veículo alterado: "+mudouVc.join(", ")});
+  if(editandoVc&&mudouVc.length){v.alteradoEm=hojeISO();v.alteradoPor=usuarioAtual;}
   if(!editandoVc)veiculos.push(v);
-  await grava("veiculos",v);
+  try{await grava("veiculos",v);}
+  catch(eGv){if(v.historico.length>histAntesN)v.historico.length=histAntesN;throw eGv;}
   editandoVc=v;vcAberto=v;
   $("vcFicha").hidden=false;$("vcTitulo").textContent="Veículo "+nomeVeic(v);
   ajustarGuardaVeic();renderPainelVeic();renderVeiculos();
-  var nv=0;try{nv=await lancarVagasDoMes();}catch(e){console.warn(e);}
+  /* a vaga do estacionamento vira conta a pagar: só a gestão e quem tem "Gerir veículos" */
+  var nv=0;if(podeGerirVeiculos()){try{nv=await lancarVagasDoMes();}catch(e){console.warn(e);}}
   if(nv){renderPagar();renderFluxo();try{renderDRE();}catch(e){}}
   toast("Veículo "+placa+" salvo."+(nv?" Vaga do mês lançada em Contas a Pagar.":""));
 }
 /* ---------- vistoria ---------- */
 function abrirVistoria(modo){
   var v=vcAberto;if(!v){toast("Abra o veículo primeiro.");return;}
-  if(!ehAlmoxOuGestor()){toast("A vistoria é do responsável pelo Almoxarifado ("+responsavelAlmox()+").");return;}
+  if(!(ehAlmoxOuGestor()||podeGerirVeiculos())||!podeMexerNoVeic(v)){toast("A vistoria é do responsável pelo Almoxarifado ("+responsavelAlmox()+").");return;}
   vsCtx={modo:modo||"mensal",veiculoId:v.id};vsFotos={};vsAvarias=[];
   $("vs_titulo").textContent=modo==="entrega"?"Entregar o veículo"
     :(modo==="devolucao"?"Devolução do veículo":"Vistoria do mês");
@@ -51110,6 +51169,9 @@ function renderAvariasVist(){
 function salvarVistoria(){return travaSalvar("salvarVistoria",salvarVistoria__corpo,this,arguments);}
 async function salvarVistoria__corpo(){
   var v=vcAberto;if(!v||!vsCtx)return;
+  /* v717: conferido de novo na hora de gravar */
+  if(!(ehAlmoxOuGestor()||podeGerirVeiculos())||!podeMexerNoVeic(v)){
+    $("vs_alerta").innerHTML='<div class="note crit"><b>A vistoria é do responsável pelo Almoxarifado ou de quem gere a frota.</b></div>';return;}
   var falta=ladosReq().filter(function(l){return !vsFotos[l.k];}).map(function(l){return l.n;});
   var km=parseInt($("vs_km").value,10);
   if(!$("vs_data").value||!$("vs_hora").value||!(km>0)){
@@ -51243,6 +51305,7 @@ function avisarPosseVeiculo(){renderSino();}
 /* ---------- multa ---------- */
 function abrirMulta(){
   var v=vcAberto;if(!v){toast("Abra o veículo primeiro.");return;}
+  if(!podeLancarCustoVeic(v)){toast(MSG_GERIR_VEIC);return;}
   $("mt_sub").textContent=nomeVeic(v);
   $("mt_data").value=hojeISO();$("mt_hora").value=agoraHM();
   $("mt_valor").value="";$("mt_infracao").value="";$("mt_pontos").value="";
@@ -51268,6 +51331,7 @@ function mostrarResponsavelMulta(){
 function salvarMulta(){return travaSalvar("salvarMulta",salvarMulta__corpo,this,arguments);}
 async function salvarMulta__corpo(){
   var v=vcAberto;if(!v)return;
+  if(!podeLancarCustoVeic(v)){$("mt_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_GERIR_VEIC)+"</b></div>";return;}
   var val=numMF($("mt_valor").value)||0,inf=$("mt_infracao").value.trim();
   if(!$("mt_data").value||!$("mt_hora").value||!inf||!(val>0)){
     $("mt_alerta").innerHTML='<div class="note crit"><b>Data, hora, infração e valor são obrigatórios.</b></div>';return;}
@@ -51326,6 +51390,7 @@ function previaAbast(){
 function salvarAbast(){return travaSalvar("salvarAbast",salvarAbast__corpo,this,arguments);}
 async function salvarAbast__corpo(){
   var v=vcAberto;if(!v)return;
+  if(!podeMexerNoVeic(v)){$("ab_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_GERIR_VEIC)+"</b></div>";return;}
   var data=$("ab_data").value,km=parseInt($("ab_km").value,10);
   var lt=numMF($("ab_litros").value)||0,val=numMF($("ab_valor").value)||0;
   if(!data||!(km>0)||!(lt>0)||!(val>0)){
@@ -51364,6 +51429,7 @@ async function salvarAbast__corpo(){
 }
 function abrirManutVeic(){
   var v=vcAberto;if(!v){toast("Abra o veículo primeiro.");return;}
+  if(!podeLancarCustoVeic(v)){toast(MSG_GERIR_VEIC);return;}
   mcIds=null;
   $("mc_sub").textContent=nomeVeic(v)+" · odômetro atual "+(+v.km||0).toLocaleString("pt-BR")+" km";
   opcoes("mc_tipo",SERV_VEIC,function(s){return s.k;},function(s){return s.n;},null);
@@ -51396,6 +51462,7 @@ function sugerirProximaManut(){
 function salvarManutVeic(){return travaSalvar("salvarManutVeic",salvarManutVeic__corpo,this,arguments);}
 async function salvarManutVeic__corpo(){
   var v=vcAberto;if(!v)return;
+  if(!podeLancarCustoVeic(v)){$("mc_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_GERIR_VEIC)+"</b></div>";return;}
   var data=$("mc_data").value,km=parseInt($("mc_km").value,10);
   var desc=$("mc_desc").value.trim(),val=numMF($("mc_valor").value)||0;
   if(!data||!(km>0)||!desc||!(val>0)){
@@ -73044,6 +73111,8 @@ function osDaLista(){
   return {lista:lista,base:base,semData:semData,texto:txt,naLoja:naLoja};
 }
 window.__osFiltroMF={lista:osDaLista,onde:ondeDaOS,conclusao:dataConclusaoOS};
+/* v717: gancho do roteiro da permissão Gerir veículos */
+window.__gerirVeicMF={pode:function(){return podeGerirVeiculos();},inativar:function(){return podeInativarVeiculo();}};
 function renderOS(){
   ligarPeriodo("os",renderOS);
   if($("osPerBase")&&!$("osPerBase").__ligado){$("osPerBase").__ligado=true;
@@ -87741,7 +87810,11 @@ var ACOES=[
   /* (18/12, regra dele): a venda com desconto conta 100% na comissão quando o Administrador
      libera, com motivo. A ação é gravada no banco por ele, só na função Administrador (o Gerente
      não tem); o código só lê. */
-  ["liberarComissao100","Liberar a exceção de comissão 100% num pedido com desconto (com motivo, fica no histórico)"]
+  ["liberarComissao100","Liberar a exceção de comissão 100% num pedido com desconto (com motivo, fica no histórico)"],
+  /* v717 (21/12, pedido dele): quem cuida da frota sem precisar de "Ver tudo". Nasce DESLIGADA em todas as
+     funções (fica fora da ACOES_POR_PERFIL_ANTES e da função Administrador de fábrica); o Wagner marca em
+     Permissões. Inativar veículo continua só da gestão (ehGestor). */
+  ["gerirVeiculos","Gerir veículos (cadastrar, editar e lançar custos da frota)"]
 ];
 var TODAS_TELAS=GRUPOS_TELA.reduce(function(a,g){return a.concat(g.telas.map(function(t){return t[0];}));},[]);
 /* as telas do dia a dia, que as funções padrão recebem. NÃO é o grupo do menu: o grupo
@@ -87756,7 +87829,7 @@ var funcoes=[];
 var SEED_FUNCOES=[
   {nome:"Administrador",desc:"Enxerga e aprova tudo",telas:TODAS_TELAS.slice(),
     /* v530: a baixa de título é só do Financeiro — nem o Administrador */
-    acoes:ACOES.map(function(a){return a[0];}).filter(function(a){return a!=="baixarTitulos";})},
+    acoes:ACOES.map(function(a){return a[0];}).filter(function(a){return a!=="baixarTitulos"&&a!=="gerirVeiculos";})},
   /* o Financeiro VÊ TUDO, mas nas Configurações só olha (Etapa 2, regra dele de 23/10) — menos
      Cadastro de Caixas, Centros de Custo e Formas de Pagamento, que ele mexe (02/12) */
   {nome:"Financeiro",desc:"Vê tudo; nas Configurações só olha, menos Caixas, Centros de Custo e Formas de Pagamento",
