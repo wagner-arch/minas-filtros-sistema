@@ -92217,6 +92217,11 @@ function atendimentoDaParada(p,cli){
 function celulaClienteParada(p,pontos){
   if(p.na_loja)return '<span class="t-sub">—</span>';
   var c=clienteMaisPertoDaParada(p,pontos),at=atendimentoDaParada(p,c),s;
+  /* 22/12 (conferência dele): a parada de uma instalação do dia mostra o ENDEREÇO DA INSTALAÇÃO como o mais perto
+     (o da agenda), senão a coluna dizia "nenhum cliente a menos de 1 km" com a instalação logo embaixo */
+  var ipC=instalacaoPertoDaParada(p);
+  if(ipC&&(!c||ipC.metros<c.metros))c={id:ipC.ped.clienteId,nome:ipC.ped.cliente||"",metros:ipC.metros,
+    via:"endereço da instalação do pedido "+String(ipC.ped.numero||"")};
   s=c?("<b>"+esc(c.nome)+'</b><div class="t-sub">a '+textoMetros(c.metros)+" · "+esc(c.via)+"</div>")
     :'<span class="t-sub">nenhum cliente com localização a menos de 1 km</span>';
   if(at){
@@ -92387,11 +92392,17 @@ function linhaAgendaRastreio(r,comDia){
     "<td><div>"+situacaoAgendaRastreio(r)+"</div></td></tr>";
 }
 /* a chegada: parado até quando e QUANTO TEMPO ficou (22/12) */
+/* 22/12 (conferência dele): UMA informação só, a mais certa. Parada ou pontos parados: "ficou cerca de X min (de HH:MM a HH:MM)";
+   só pontos soltos andando: "no máximo X min" (do ponto anterior ao seguinte). */
 function textoChegadaAgenda(ch){
-  if(ch.parada)return "parado até "+esc(ch.saiu?horaDoISO(ch.saiu):"—")+(ch.minutos?" · ficou "+textoMinAgenda(ch.minutos):"");
-  var mx=ch.maxMin>0?"no máximo "+textoMinAgenda(ch.maxMin):"";
-  if(ch.parou)return "parada curta (menos de 10 min)"+(mx?" · "+mx:"")+(ch.saiu&&ch.saiu!==ch.em?" · até "+esc(horaDoISO(ch.saiu)):"");
-  return "passou sem parar 10 min"+(ch.saiu&&ch.saiu!==ch.em?" · até "+esc(horaDoISO(ch.saiu)):"")+(mx?" · "+mx:"");
+  var de=ch.em?horaDoISO(ch.em):"",ate=ch.saiu?horaDoISO(ch.saiu):"";
+  if(ch.parada||ch.parou){
+    var mi=ch.parada?ch.minutos:ch.minMin;
+    if(!ate)return "parado desde "+esc(de);
+    if(!(mi>0)||de===ate)return "parado às "+esc(de)+" (menos de 1 min entre os pontos)";
+    return "ficou cerca de "+textoMinAgenda(mi)+" (de "+esc(de)+" a "+esc(ate)+")";
+  }
+  return "passou sem parar"+(ch.maxMin>0?" · no máximo "+textoMinAgenda(ch.maxMin):"");
 }
 /* a coluna da direita: a situação da atividade, ou a da instalação como a Agenda mostra */
 function situacaoAgendaRastreio(r){
@@ -92688,11 +92699,17 @@ function paradaSemAtendimento(p){
 /* 22/12 (pedido dele): a parada a até 100 m do endereço EXATO de uma instalação do dia da própria pessoa (com ou sem hora)
    conta como atendida. Só na tela e no PDF: o com_atendimento gravado no banco não muda. */
 function instalacaoDaParada(p){
-  if(!p||p.na_loja||p.com_atendimento||!isFinite(+p.lat)||!isFinite(+p.lng))return null;
+  if(!p||p.com_atendimento)return null;
+  var ip=instalacaoPertoDaParada(p);return ip?ip.ped:null;
+}
+/* a instalação do dia mais perto da parada (até 100 m), com a distância */
+function instalacaoPertoDaParada(p){
+  if(!p||p.na_loja||!isFinite(+p.lat)||!isFinite(+p.lng))return null;
   var achou=null;
-  instalacoesRastreioDoDia(diaDoISO(p.inicio),[p.vendedor],true).some(function(a){
-    var e=enderecoDaAtividade(a)||{},g=coordDe(e.geo);if(!g||nivelAprox(e.geoNivel))return false;
-    if(metrosEntre({lat:+p.lat,lng:+p.lng},{lat:g.la,lng:g.lo})<=RAIO_CLIENTE_GEO){achou=a.ped;return true;}return false;
+  instalacoesRastreioDoDia(diaDoISO(p.inicio),[p.vendedor],true).forEach(function(a){
+    var e=enderecoDaAtividade(a)||{},g=coordDe(e.geo);if(!g||nivelAprox(e.geoNivel))return;
+    var m=metrosEntre({lat:+p.lat,lng:+p.lng},{lat:g.la,lng:g.lo});
+    if(m<=RAIO_CLIENTE_GEO&&(!achou||m<achou.metros))achou={ped:a.ped,metros:m};
   });
   return achou;
 }
@@ -93564,6 +93581,8 @@ async function desenharRotaDia(){
        que já reconhece a chegada no cliente) leva o nome dele e o horário daquele atendimento escritos
        ao lado da bolinha; mais longe, até 1 km, o nome do mais perto só aparece ao tocar */
     var cliP=p.na_loja?null:clienteMaisPertoDaParada(p,ptsCli),atP=p.na_loja?null:atendimentoDaParada(p,cliP);
+    var ipM=(p.na_loja||p.no_almoco)?null:instalacaoPertoDaParada(p);   /* 22/12: o endereço da instalação do dia é o mais perto, como na tabela */
+    if(ipM&&(!cliP||ipM.metros<cliP.metros))cliP={id:ipM.ped.clienteId,nome:ipM.ped.cliente||"",metros:ipM.metros};
     var hAt=atP?horaDoAtendimento(atP):"",perto=cliP&&cliP.metros<=RAIO_CLIENTE_GEO;
     var rotCli=perto?(cliP.nome+" · "+(hAt?rotuloDoAtendimento(atP)+" "+hAt:("parado "+horaDoISO(p.inicio)+(p.fim?"–"+horaDoISO(p.fim):"")))):"";
     var sit=p.na_loja?("na loja"+(p.loja_nome?" ("+p.loja_nome+")":"")):
