@@ -3371,7 +3371,7 @@ img{max-width:100%}
 
       <div class="card flush" id="prodLista">
         <div class="toolbar">
-          <input id="prodBusca" placeholder="Buscar por nome ou código">
+          <input id="prodBusca" placeholder="Buscar por nome, nome popular ou código">
           <button class="btn ghost" type="button" id="prodAtualizar" title="Buscar o que mudou no banco desde a última vez">Atualizar</button>
           <!-- SITUAÇÃO (22/10, pedido dele): a tela abre mostrando só os ativos, que é
                com o que se trabalha; o inativo continua a um toque de distância. -->
@@ -5107,6 +5107,7 @@ img{max-width:100%}
         <!-- faixa fixa do cliente de teste (21/10) -->
         <div id="pd_testeFaixa"></div>
         <div id="pd_estPend"></div>
+        <div id="pd_conclPend"></div>
 
         <!-- remuneração: só aparece enquanto o pedido está sendo EDITADO (regra dele, 24/09).
              Na consulta do pedido em aprovação ou fechado fica escondida — o lugar dela é
@@ -15430,7 +15431,9 @@ function renderProdutos(){
   var fg=sg?sg.value:"",fs=ss?ss.value:"";
   /* situação: a tela nasce em "só os ativos" (22/10, pedido dele) */
   var fsit=situacaoProdFiltro();
-  var lista=produtos.filter(function(p){return !q||(p.nome||"").toLowerCase().indexOf(q)>=0||(p.cod||"").toLowerCase().indexOf(q)>=0;})
+  /* v726 (pedido dele): a busca também acha pelo NOME POPULAR do cadastro, e sem ligar para acento */
+  var qS=semAcento(q);
+  var lista=produtos.filter(function(p){return !qS||semAcento(p.nome).indexOf(qS)>=0||semAcento(p.cod||"").indexOf(qS)>=0||semAcento(p.pop||"").indexOf(qS)>=0;})
     .filter(function(p){return !fsit||(p.status||"ativo")===fsit;})
     .filter(function(p){return !fg||(p.grupo||"")===fg;})
     .filter(function(p){return !fs||(p.subgrupo||"")===fs;})
@@ -26974,11 +26977,16 @@ window.__faltaManutMF=function(){return faltaManutNaVenda();};
 async function salvarPedido(){
   /* v700: tocar de novo enquanto grava não é recusa — nada é guardado por cima */
   var ocupadoSP=!!(salvandoPedidoEm&&Date.now()-salvandoPedidoEm<90000);
+  /* v726 (regra dele): rascunho na recusa SÓ quando o pedido de fato não foi gravado */
+  if(!ocupadoSP)pedGravadoNaVenda=null;
   var resSP,erroSP=null;
   try{resSP=await salvarPedidoTentar();}catch(eSP){erroSP=eSP;}
+  var gravouSP=!ocupadoSP&&!!pedGravadoNaVenda;
   /* gravou: a tela foi limpa (sem assinatura, sem itens) e não há o que guardar */
-  if(!ocupadoSP){try{await guardarRascunhoNaRecusa();}catch(eGr){console.warn("guardar na recusa",eGr);}}
-  if(erroSP)throw erroSP;
+  if(!ocupadoSP&&!gravouSP){try{await guardarRascunhoNaRecusa();}catch(eGr){console.warn("guardar na recusa",eGr);}}
+  if(!ocupadoSP)pedGravadoNaVenda=null;
+  if(erroSP&&!gravouSP)throw erroSP;
+  if(erroSP)console.warn("depois de gravar o pedido",erroSP);
   return resSP;
 }
 async function salvarPedidoTentar(){
@@ -27342,6 +27350,134 @@ function pedidoIgualRecente(cliId,origemId,total){
     var t=instanteDoRegistro(p);return t&&agora-t<10*60000;
   })[0]||null;
 }
+/* v726: o que o pedido faz na OS de origem — saiu de dentro do salvarPedidoAgora para poder ser
+   REFEITO pela ficha do pedido quando falhou depois da gravação (refazerConclusaoPedido). Refeito,
+   não repete a situação nem a linha do histórico. Devolve o aviso do fim da OS. */
+async function concluirOSDaVenda(ped,osDoPed,servAtendPed){
+  var msgOSFim="";
+    var jaLigada=osDoPed.pedidoId===ped.id;   /* refazendo pela ficha: a OS já está ligada a este pedido */
+    osDoPed.pedidoId=ped.id;osDoPed.itensOS=JSON.parse(JSON.stringify(ped.itens));osDoPed.formasOS=JSON.parse(JSON.stringify(ped.formas));
+    /* a OS se finaliza como o pedido (regra do Wagner, 14/09): sem instalação futura o cliente retira na loja e a OS
+       fecha agora; com instalação futura ela fecha quando a instalação for finalizada (finalizarInstalacao) */
+    var fimOS="";
+    /* v659 (regra dele): a OS que VEIO DO ATENDIMENTO EXTERNO não fecha pelo pedido — ela fecha
+       quando a SAÍDA do aparelho for concluída (cliente retirou, instalou ou entregou na casa do
+       cliente), que é o momento em que a custódia se encerra. O pagamento continua aqui, igual.
+       Só esta OS: as outras fecham pelo pedido exatamente como sempre. */
+    var saidaMandaOS=false;
+    try{saidaMandaOS=veioDeExternaOS(osDoPed)&&!(osDoPed.saida&&osDoPed.saida.concluidaEm);}catch(eSm){saidaMandaOS=false;}
+    if(saidaMandaOS){
+      fimOS=" · o aparelho veio do atendimento externo: a OS fecha quando a saída dele for concluída";
+      msgOSFim="OS "+osDoPed.numero+": pagamento lançado no pedido "+ped.numero+
+        ". Ela fica aberta até a saída do aparelho ser concluída.";
+    }else if(jaLigada&&(osDoPed.aguardaInstalacao||osDoPed.status==="entregue")){
+      /* v726: a situação já foi aplicada por este pedido — só o que pode ter ficado para trás */
+      if(osDoPed.status==="entregue")await fecharAtivsDaOSPeloPedido(osDoPed,ped);
+    }else if(["entregue","cancelada"].indexOf(osDoPed.status)<0){
+      if(ped.instalacao){
+        aplicarSitOS(osDoPed,"liberada","pedido "+ped.numero+" com instalação futura");
+        osDoPed.aguardaInstalacao=true;
+        fimOS=" · instalação futura em "+dataCurta(String(ped.instalacao).slice(0,10))+" com "+(ped.respInstalacao||ped.instalador||"—")+
+          " — a OS é finalizada quando a instalação for finalizada";
+        msgOSFim="OS "+osDoPed.numero+": instalação futura agendada; a OS é finalizada quando a instalação for finalizada.";
+      }else{
+        aplicarSitOS(osDoPed,"entregue","pedido "+ped.numero+" finalizado");
+        osDoPed.concluidaEm=hojeISO();osDoPed.concluidaPor=usuarioAtual;
+        osDoPed.entrega=hojeISO();
+        /* equipamento que o técnico trouxe sai do estoque dele ao finalizar a OS (v151) */
+        try{await baixarEquipClienteOS(osDoPed);}catch(eq){console.warn(eq);}
+        if(osDoPed.local==="externo"){
+          osDoPed.clienteNaoAprovou=!!servAtendPed;
+          osDoPed.retiradoPor=(servAtendPed?"Cliente não aprovou o serviço · cobrado o serviço de atendimento":"Serviço realizado na casa do cliente")+" · pedido "+ped.numero;
+          fimOS=" · atendimento externo: "+(servAtendPed?"cliente não aprovou, cobrado o serviço de atendimento":"serviço realizado na casa do cliente")+
+            " · segue o processo de todo pedido (Aprovação Financeira, estoque, Contas a Receber e comissão) · OS finalizada";
+          msgOSFim="OS "+osDoPed.numero+" finalizada: "+(servAtendPed?"cobrado o serviço de atendimento":"serviço realizado na casa do cliente")+
+            " no pedido "+ped.numero+", que segue para a Aprovação Financeira.";
+        }else{
+          osDoPed.retiradoPor="Cliente retira na loja · peças e serviços cobrados no pedido "+ped.numero;
+          fimOS=" · sem instalação futura: cliente retira na loja · peças e serviços cobrados no pedido, que segue o processo de todo pedido (Aprovação Financeira, estoque, Contas a Receber e comissão) · OS finalizada";
+          msgOSFim="OS "+osDoPed.numero+" finalizada: o cliente retira na loja e as peças e serviços foram cobrados no pedido "+ped.numero+", que segue para a Aprovação Financeira.";
+        }
+        /* OS finalizada: a atividade do técnico e a de origem, se abertas, se encerram com ela */
+        await fecharAtivsDaOSPeloPedido(osDoPed,ped);
+      }
+    }
+    /* v597: o orçamento que o cliente ainda NÃO pagou é cobrado dentro do pedido, como item
+       comum. Lançado o pedido, ele sai das listas de "a receber" e "a aprovar": a comissão vem
+       do pedido e não se paga duas vezes. */
+    var aOrc=osDoPed.orcamentoAdiantado;
+    if(aOrc&&aOrc.status==="lancado"&&(ped.itens||[]).some(function(i){return i&&i.orcamentoOS;})){
+      aOrc.status="recebidoNoPedido";aOrc.pedidoId=ped.id;aOrc.pedidoNumero=ped.numero;
+      aOrc.formasPedido=formasTexto(ped.formas)||"";aOrc.porNoPedido=usuarioAtual;
+      aOrc.recebidoNoPedidoEm=hojeISO();
+      osDoPed.historico=osDoPed.historico||[];
+      osDoPed.historico.push({quando:hojeISO(),por:usuarioAtual,
+        texto:"Serviço de Orçamento de "+BRL(aOrc.valor)+" cobrado dentro do pedido "+ped.numero+
+          (aOrc.formasPedido?" · "+aOrc.formasPedido:"")+" — sai das listas de orçamento a receber e a aprovar"});
+    }
+    osDoPed.historico=osDoPed.historico||[];
+    if(!pedidoJaLancadoNaOS(osDoPed,ped))osDoPed.historico.push({quando:hojeISO(),por:usuarioAtual,texto:"Pedido "+ped.numero+" lançado · "+BRL(ped.total)+
+      (formasTexto(ped.formas)?" · "+formasTexto(ped.formas):"")+fimOS});
+    await grava("ordens",osDoPed);
+  return msgOSFim;
+}
+async function fecharAtivsDaOSPeloPedido(osDoPed,ped){
+  var atFimOS=ativTecDaOS(osDoPed);
+  if(atFimOS&&atFimOS.status!=="finalizado")await concluirAtivPorAcao(atFimOS,"OS "+osDoPed.numero+" finalizada pelo pedido "+ped.numero);
+  if(osDoPed.origemAtiv){
+    var aOrOS=atendPorId(osDoPed.origemAtiv);
+    if(aOrOS&&aOrOS.status!=="finalizado")await concluirAtivPorAcao(aOrOS,"Concluída pela OS "+osDoPed.numero);
+  }
+}
+function pedidoJaLancadoNaOS(o,ped){
+  return (o.historico||[]).some(function(h){return h&&String(h.texto||"").indexOf("Pedido "+ped.numero+" lançado")===0;});
+}
+/* v726: o orçamento que virou este pedido — refeito pela ficha do pedido se falhou depois da gravação */
+async function concluirOrcDaVenda(ped,orcDoPed){
+  if(orcDoPed.situacao==="convertido"&&orcDoPed.pedidoId===ped.id){
+    if(db){try{await col("orcamentos").doc(orcDoPed.id).set(orcDoPed);}catch(e){console.warn(e);}}
+    return;
+  }
+    orcDoPed.situacao="convertido";
+    orcDoPed.convertidoEm=iso(new Date());
+    orcDoPed.pedidoId=ped.id;orcDoPed.pedidoNumero=ped.numero;
+    if(db){try{await col("orcamentos").doc(orcDoPed.id).set(orcDoPed);}catch(e){console.warn(e);}}
+    /* fechou: o lembrete do vencimento não precisa mais tocar o vendedor (v255) */
+    try{await encerrarRetornoOrcamento(orcDoPed,"Orçamento fechado — virou a venda "+ped.numero);}
+    catch(eRO){console.warn("retorno do orçamento",eRO);}
+}
+/* v726: o pedido na atividade de onde a venda nasceu — refeito pela ficha do pedido se falhou depois
+   da gravação; a ação do pedido não se repete */
+async function concluirAtivDaVenda(ped,ativ){
+  var fechouAtiv=false,retornoPosVenda=null;
+    /* quem marcou Vendido deixou o fecho guardado: com o pedido salvo, ele vale */
+    var fp=ativ.fechoPendente,fechoTxt="";
+    if(fp){
+      ativ.motivos=fp.motivos;
+      if(fp.completo)ativ.completo=fp.completo;
+      if(fp.falou===true||fp.falou===false)ativ.falouCliente=fp.falou;
+      if(fp.texto){
+        ativ.resultado=fp.texto;
+        ativ.obs=(ativ.obs?ativ.obs+"\n\n":"")+"→ "+hojeISO()+" ("+usuarioAtual+"): "+fp.texto;
+        fechoTxt=" · "+fp.motivos.join(", ")+" — "+fp.texto;
+      }
+      if(fp.retorno==="sim")retornoPosVenda=ativ;
+      delete ativ.fechoPendente;
+    }
+    if(!(ativ.acoes||[]).some(function(x){return x&&x.tipo==="pedido"&&x.id===ped.id;}))
+    await registrarAcaoAtiv(ativ,"pedido",ped.id,ped.numero,"Pedido "+ped.numero+" criado · "+BRL(ped.total));
+    /* VENDA LANÇADA POR QUEM NÃO EXECUTA (04/11, regra dele): atividade de hoje ou futura, ainda
+       antes do horário, continua ABERTA para quem executa, ligada ao pedido, com o aviso. Já
+       passou (a visita aconteceu e a venda veio depois) ou quem vende é quem executa: conclui. */
+    var oaV=ativ,qV=quando(oaV);
+    if(oaV.natureza==="atividade"&&(oaV.colaborador||"")!==usuarioAtual&&qV&&qV>new Date()){
+      oaV.vendaLancada={id:ped.id,numero:ped.numero,por:usuarioAtual,quando:hojeISO()};
+      await grava("atendimentos",oaV);
+      fechouAtiv=false;
+    } else
+    fechouAtiv=await concluirAtivPorAcao(ativ,"Concluída pelo pedido "+ped.numero+fechoTxt);
+  return {fechouAtiv:fechouAtiv,retornoPosVenda:retornoPosVenda};
+}
 async function salvarPedidoAgora(){
   /* segunda barreira da regra de 03/10: nem forçando pela tela a venda fecha sem contato de origem */
   if(vendaSemOrigem()){
@@ -27650,6 +27786,9 @@ async function salvarPedidoAgora(){
     ped.osId=osDoPed.id;ped.osNumero=osDoPed.numero;ped.osLocal=osDoPed.local||"";
     ped.obs=(ped.obs?ped.obs+"\n":"")+"Referente à OS "+osDoPed.numero+(servAtendPed?" · cliente não aprovou o serviço: cobrado o serviço de atendimento":"")+".";
   }
+  /* v726: a atividade de origem vai no pedido já na gravação — o encerramento dos rascunhos desta
+     venda (mesmo cliente, mesma origem) depende dela, e o pedido não fica sem origem se algo falhar depois */
+  if(pedOrigemAtiv&&pedOrigemAtiv.id)ped.origemAtiv=pedOrigemAtiv.id;
   var eraLead=(cli&&ehLead(cli));
   /* produto sem estoque de quem entrega: solicitação de retirada para o responsável pelo estoque (regra do Wagner, 14/09) */
   var nRetiradas=0;
@@ -27704,18 +27843,28 @@ async function salvarPedidoAgora(){
       return null;
     }
   }
+  /* v726 (regra dele): daqui para baixo o pedido JÁ ESTÁ GRAVADO. Se um passo falhar, ele não vira
+     rascunho: a tela diz "Pedido N registrado; não deu para concluir: (o passo)", e o passo é refeito
+     pela ficha do pedido, sem nunca gravar o pedido de novo (falhaDepoisDeGravar). */
+  pedGravadoNaVenda=ped;
+  var chavePosVenda="inicio",passoPosVenda="reservar as indicações do cliente";
+  try{
   /* v584: as indicações usadas ficam reservadas para este pedido */
   if(ped.indicacao){
     var errRes=await reservarIndicacoes(ped);
     if(errRes)setTimeout(function(){toast("O desconto de indicação foi lançado, mas a reserva no cadastro do cliente não gravou: "+errRes);},2000);
   }
   /* o plano que o vendedor informou vai para o purificador agora (29/10) */
+  passoPosVenda="gravar o plano informado no purificador";
   try{await gravarPlanosInformados(ped);}catch(ePg){console.warn("planos informados",ePg);}
   /* a requisição do que ele vai retirar no almoxarifado para esta venda (03/11) */
+  passoPosVenda="criar a requisição do almoxarifado";
   try{await criarReqsDaVenda(ped);}catch(eRv){console.warn("requisição da venda",eRv);}
   /* autorização de cliente em atendimento: vale para ESTE pedido e acaba aqui (22/09) */
+  passoPosVenda="encerrar a autorização do cliente";
   try{await consumirAutorizacao(ped.clienteId,"pedido "+ped.numero,{tipo:"pedido",id:ped.id},trvP.precisou);}catch(eA){console.warn("autorização",eA);}
   /* funil de vendas: pedido lançado fecha o cartão como Venda */
+  passoPosVenda="atualizar o funil de vendas";
   try{await atualizarFunilCliente(ped.clienteId,"pedido",ped.vendedor||usuarioAtual);}catch(eF){console.warn("funil",eF);}
   if(solDesc){
     registrarEvento(ped,"Autorização de desconto solicitada: "+solDesc.motivo);
@@ -27724,88 +27873,21 @@ async function salvarPedidoAgora(){
   }
   /* v515: a sucata da troca entra SOZINHA no estoque de quem instala (sem a pergunta "recebeu?").
      Com instalação para depois, ela entra quando a instalação for concluída. */
+  passoPosVenda="dar entrada na sucata da troca";
   var errSuc="";
   if(trocaNoPedido(ped)&&!instalacaoPendentePed(ped)){
     try{errSuc=await entrarSucataDoPedido(ped);}catch(eU){errSuc=motivoBanco(eU);}
   }
   trocaResp=null;
   if(osDoPed){
-    osDoPed.pedidoId=ped.id;osDoPed.itensOS=JSON.parse(JSON.stringify(ped.itens));osDoPed.formasOS=JSON.parse(JSON.stringify(ped.formas));
-    /* a OS se finaliza como o pedido (regra do Wagner, 14/09): sem instalação futura o cliente retira na loja e a OS
-       fecha agora; com instalação futura ela fecha quando a instalação for finalizada (finalizarInstalacao) */
-    var fimOS="";
-    /* v659 (regra dele): a OS que VEIO DO ATENDIMENTO EXTERNO não fecha pelo pedido — ela fecha
-       quando a SAÍDA do aparelho for concluída (cliente retirou, instalou ou entregou na casa do
-       cliente), que é o momento em que a custódia se encerra. O pagamento continua aqui, igual.
-       Só esta OS: as outras fecham pelo pedido exatamente como sempre. */
-    var saidaMandaOS=false;
-    try{saidaMandaOS=veioDeExternaOS(osDoPed)&&!(osDoPed.saida&&osDoPed.saida.concluidaEm);}catch(eSm){saidaMandaOS=false;}
-    if(saidaMandaOS){
-      fimOS=" · o aparelho veio do atendimento externo: a OS fecha quando a saída dele for concluída";
-      msgOSFim="OS "+osDoPed.numero+": pagamento lançado no pedido "+ped.numero+
-        ". Ela fica aberta até a saída do aparelho ser concluída.";
-    }else if(["entregue","cancelada"].indexOf(osDoPed.status)<0){
-      if(ped.instalacao){
-        aplicarSitOS(osDoPed,"liberada","pedido "+ped.numero+" com instalação futura");
-        osDoPed.aguardaInstalacao=true;
-        fimOS=" · instalação futura em "+dataCurta(String(ped.instalacao).slice(0,10))+" com "+(ped.respInstalacao||ped.instalador||"—")+
-          " — a OS é finalizada quando a instalação for finalizada";
-        msgOSFim="OS "+osDoPed.numero+": instalação futura agendada; a OS é finalizada quando a instalação for finalizada.";
-      }else{
-        aplicarSitOS(osDoPed,"entregue","pedido "+ped.numero+" finalizado");
-        osDoPed.concluidaEm=hojeISO();osDoPed.concluidaPor=usuarioAtual;
-        osDoPed.entrega=hojeISO();
-        /* equipamento que o técnico trouxe sai do estoque dele ao finalizar a OS (v151) */
-        try{await baixarEquipClienteOS(osDoPed);}catch(eq){console.warn(eq);}
-        if(osDoPed.local==="externo"){
-          osDoPed.clienteNaoAprovou=!!servAtendPed;
-          osDoPed.retiradoPor=(servAtendPed?"Cliente não aprovou o serviço · cobrado o serviço de atendimento":"Serviço realizado na casa do cliente")+" · pedido "+ped.numero;
-          fimOS=" · atendimento externo: "+(servAtendPed?"cliente não aprovou, cobrado o serviço de atendimento":"serviço realizado na casa do cliente")+
-            " · segue o processo de todo pedido (Aprovação Financeira, estoque, Contas a Receber e comissão) · OS finalizada";
-          msgOSFim="OS "+osDoPed.numero+" finalizada: "+(servAtendPed?"cobrado o serviço de atendimento":"serviço realizado na casa do cliente")+
-            " no pedido "+ped.numero+", que segue para a Aprovação Financeira.";
-        }else{
-          osDoPed.retiradoPor="Cliente retira na loja · peças e serviços cobrados no pedido "+ped.numero;
-          fimOS=" · sem instalação futura: cliente retira na loja · peças e serviços cobrados no pedido, que segue o processo de todo pedido (Aprovação Financeira, estoque, Contas a Receber e comissão) · OS finalizada";
-          msgOSFim="OS "+osDoPed.numero+" finalizada: o cliente retira na loja e as peças e serviços foram cobrados no pedido "+ped.numero+", que segue para a Aprovação Financeira.";
-        }
-        /* OS finalizada: a atividade do técnico e a de origem, se abertas, se encerram com ela */
-        var atFimOS=ativTecDaOS(osDoPed);
-        if(atFimOS&&atFimOS.status!=="finalizado")await concluirAtivPorAcao(atFimOS,"OS "+osDoPed.numero+" finalizada pelo pedido "+ped.numero);
-        if(osDoPed.origemAtiv){
-          var aOrOS=atendPorId(osDoPed.origemAtiv);
-          if(aOrOS&&aOrOS.status!=="finalizado")await concluirAtivPorAcao(aOrOS,"Concluída pela OS "+osDoPed.numero);
-        }
-      }
-    }
-    /* v597: o orçamento que o cliente ainda NÃO pagou é cobrado dentro do pedido, como item
-       comum. Lançado o pedido, ele sai das listas de "a receber" e "a aprovar": a comissão vem
-       do pedido e não se paga duas vezes. */
-    var aOrc=osDoPed.orcamentoAdiantado;
-    if(aOrc&&aOrc.status==="lancado"&&(ped.itens||[]).some(function(i){return i&&i.orcamentoOS;})){
-      aOrc.status="recebidoNoPedido";aOrc.pedidoId=ped.id;aOrc.pedidoNumero=ped.numero;
-      aOrc.formasPedido=formasTexto(ped.formas)||"";aOrc.porNoPedido=usuarioAtual;
-      aOrc.recebidoNoPedidoEm=hojeISO();
-      osDoPed.historico=osDoPed.historico||[];
-      osDoPed.historico.push({quando:hojeISO(),por:usuarioAtual,
-        texto:"Serviço de Orçamento de "+BRL(aOrc.valor)+" cobrado dentro do pedido "+ped.numero+
-          (aOrc.formasPedido?" · "+aOrc.formasPedido:"")+" — sai das listas de orçamento a receber e a aprovar"});
-    }
-    osDoPed.historico=osDoPed.historico||[];
-    osDoPed.historico.push({quando:hojeISO(),por:usuarioAtual,texto:"Pedido "+ped.numero+" lançado · "+BRL(ped.total)+
-      (formasTexto(ped.formas)?" · "+formasTexto(ped.formas):"")+fimOS});
-    await grava("ordens",osDoPed);
+    chavePosVenda="os";passoPosVenda="concluir a OS "+osDoPed.numero;
+    msgOSFim=await concluirOSDaVenda(ped,osDoPed,servAtendPed);
     pedOrigemOS=null;pedOSModo="";pedOSAtiv=null;pedOSServAtend=false;renderBannerOS();
   }
   /* agora sim o orçamento virou venda: os dois passam a se apontar (26/09) */
   if(orcDoPed){
-    orcDoPed.situacao="convertido";
-    orcDoPed.convertidoEm=iso(new Date());
-    orcDoPed.pedidoId=ped.id;orcDoPed.pedidoNumero=ped.numero;
-    if(db){try{await col("orcamentos").doc(orcDoPed.id).set(orcDoPed);}catch(e){console.warn(e);}}
-    /* fechou: o lembrete do vencimento não precisa mais tocar o vendedor (v255) */
-    try{await encerrarRetornoOrcamento(orcDoPed,"Orçamento fechado — virou a venda "+ped.numero);}
-    catch(eRO){console.warn("retorno do orçamento",eRO);}
+    chavePosVenda="orcamento";passoPosVenda="fechar o orçamento "+(orcDoPed.numero||"");
+    await concluirOrcDaVenda(ped,orcDoPed);
     pedOrigemOrc=null;
   }
 
@@ -27815,6 +27897,7 @@ async function salvarPedidoAgora(){
   /* manutenção periódica: a venda de produto com "Manutenção (dias)" só dá baixa depois da
      aprovação financeira (regra do Wagner, 14/09) — ver aprovarVenda */
 
+  chavePosVenda="cliente";passoPosVenda="atualizar o cadastro do cliente";
   if(eraLead&&cli){
     cli.virouClienteEm=iso(new Date());
     if(db){try{await col("clientes").doc(cli.id).set(cli);}catch(e){console.warn(e);}}
@@ -27834,39 +27917,19 @@ async function salvarPedidoAgora(){
      recusa era engolida — o rascunho voltava e virava outro pedido). Fica marcado "virou o
      pedido N" e sai da lista. Vale também para o rascunho do MESMO cliente e da mesma origem
      que não foi retomado. */
+  chavePosVenda="rascunhos";passoPosVenda="encerrar os pedidos incompletos desta venda";
   try{await marcarRascunhosDaVenda(ped,rascunhoAberto);}catch(eR){console.warn(eR);}
   rascunhoAberto=null;
   var fechouAtiv=false,retornoPosVenda=null;
   if(pedOrigemAtiv){
     ped.origemAtiv=pedOrigemAtiv.id;
     if(db){try{await col("pedidos").doc(ped.id).set(ped);}catch(e){}}
-    /* quem marcou Vendido deixou o fecho guardado: com o pedido salvo, ele vale */
-    var fp=pedOrigemAtiv.fechoPendente,fechoTxt="";
-    if(fp){
-      pedOrigemAtiv.motivos=fp.motivos;
-      if(fp.completo)pedOrigemAtiv.completo=fp.completo;
-      if(fp.falou===true||fp.falou===false)pedOrigemAtiv.falouCliente=fp.falou;
-      if(fp.texto){
-        pedOrigemAtiv.resultado=fp.texto;
-        pedOrigemAtiv.obs=(pedOrigemAtiv.obs?pedOrigemAtiv.obs+"\n\n":"")+"→ "+hojeISO()+" ("+usuarioAtual+"): "+fp.texto;
-        fechoTxt=" · "+fp.motivos.join(", ")+" — "+fp.texto;
-      }
-      if(fp.retorno==="sim")retornoPosVenda=pedOrigemAtiv;
-      delete pedOrigemAtiv.fechoPendente;
-    }
-    await registrarAcaoAtiv(pedOrigemAtiv,"pedido",ped.id,ped.numero,"Pedido "+ped.numero+" criado · "+BRL(ped.total));
-    /* VENDA LANÇADA POR QUEM NÃO EXECUTA (04/11, regra dele): atividade de hoje ou futura, ainda
-       antes do horário, continua ABERTA para quem executa, ligada ao pedido, com o aviso. Já
-       passou (a visita aconteceu e a venda veio depois) ou quem vende é quem executa: conclui. */
-    var oaV=pedOrigemAtiv,qV=quando(oaV);
-    if(oaV.natureza==="atividade"&&(oaV.colaborador||"")!==usuarioAtual&&qV&&qV>new Date()){
-      oaV.vendaLancada={id:ped.id,numero:ped.numero,por:usuarioAtual,quando:hojeISO()};
-      await grava("atendimentos",oaV);
-      fechouAtiv=false;
-    } else
-    fechouAtiv=await concluirAtivPorAcao(pedOrigemAtiv,"Concluída pelo pedido "+ped.numero+fechoTxt);
+    chavePosVenda="atividade";passoPosVenda="registrar o pedido na atividade de origem";
+    var rAtV=await concluirAtivDaVenda(ped,pedOrigemAtiv);
+    fechouAtiv=rAtV.fechouAtiv;retornoPosVenda=rAtV.retornoPosVenda;
     pedOrigemAtiv=null;
   }
+  chavePosVenda="tela";passoPosVenda="limpar a tela e abrir o envio ao cliente";
   limparPedido();
   toast(padrinho
     ? padrinho.nome+" ganhou uma estrela — "+cli.nome+" era indicação dele e acabou de comprar."
@@ -27908,6 +27971,9 @@ async function salvarPedidoAgora(){
   if(assMudouV)setTimeout(function(){toast(MSG_ASS_MUDOU+" (pedido "+ped.numero+").");},3200);   /* v700 */
   /* finalizou a venda: janela com "Enviar Pedido Venda para cliente via WhatsApp" */
   abrirVendaOk(ped);
+  }catch(ePos){
+    return await falhaDepoisDeGravar(ped,passoPosVenda,chavePosVenda,ePos,{servAtend:!!servAtendPed});
+  }
 }
 /* ---------- a venda nasce de um CONTATO, nunca da tela em branco (regra dele, 03/10) ----------
    "Preciso que o usuário não consiga efetivar o pedido, ou a OS, sem passar pelo atendimento ou por
@@ -27958,6 +28024,7 @@ function renderBloqueioVenda(){
    estoque, não gera comissão, não entra em metas, faturamento, financeiro nem relatório. Ele só
    aparece na lista de Pedidos, marcado Incompleto, e volta para a tela de onde parou. */
 var rascunhos=[],rascunhoAberto=null;
+var pedGravadoNaVenda=null;   /* v726: o pedido desta finalização já foi gravado (não vira rascunho) */
 /* prestadores de serviço (05/10): cadastro e tabela de preços são da empresa toda;
    remuneração e recibos são de cada loja */
 var prestadores=[],servPrest=[],remunPrest=[],recibosPrest=[];
@@ -29119,6 +29186,7 @@ async function salvarRascunhoVenda__corpo(opc){
    vira rascunho (ele já existe). */
 async function guardarRascunhoNaRecusa(){
   try{if(typeof pedEditando!=="undefined"&&pedEditando)return false;}catch(eP){}
+  if(pedGravadoNaVenda)return false;   /* v726: o pedido foi gravado — não é recusa */
   if(!assinaturaFeita||!itens||!itens.length)return false;
   if(vendaSemOrigem()||!clienteDaVenda())return false;
   var motivo="";
@@ -29143,13 +29211,116 @@ async function apagarRascunho(id){
   try{renderPedidos();}catch(e2){}
 }
 function rascunhoEncerrado(r){return !!(r&&(r.virouPedido||r.descartadoEm));}
+function mesmaOrigemRasc(r,p){
+  var a=[r.origemAtiv||"",r.osId||"",r.orcamentoId||""],b=[p.origemAtiv||"",p.osId||"",p.orcamentoId||""];
+  return !!(b[0]||b[1]||b[2])&&a.join("|")===b.join("|");
+}
+/* v726 (regra dele): o pedido JÁ FOI GRAVADO e um passo depois falhou. Ele não vira rascunho (o
+   pedido existe): a tela é limpa, o pedido guarda o que faltou e a ficha dele mostra
+   "Pedido N registrado; não deu para concluir: (o passo)" com o botão que refaz SÓ o que faltou —
+   o pedido nunca é gravado duas vezes. */
+var ORDEM_POS_VENDA=["inicio","os","orcamento","cliente","rascunhos","atividade","tela"];
+function msgConclusaoPendente(p){
+  var cp=p&&p.conclusaoPendente;
+  return cp?"Pedido "+p.numero+" registrado; não deu para concluir: "+(cp.passo||"o fim do pedido"):"";
+}
+async function falhaDepoisDeGravar(ped,passo,chave,err,ctx){
+  console.warn("pedido gravado, um passo depois falhou:",passo,err);
+  var motivo="";try{motivo=motivoBanco(err);}catch(eM){motivo="";}
+  if(!motivo)motivo=(err&&err.message)||String(err||"");
+  ped.conclusaoPendente={passo:passo||"o fim do pedido",chave:chave||"inicio",motivo:motivo,
+    em:agoraCarimbo(),por:usuarioAtual,servAtend:!!(ctx&&ctx.servAtend)};
+  try{registrarEvento(ped,"Pedido registrado, mas não deu para concluir: "+ped.conclusaoPendente.passo+(motivo?" ("+motivo+")":""));}catch(eEv){}
+  try{await gravaConf("pedidos",ped);}catch(eG){console.warn("marca do que faltou no pedido",eG);}
+  try{await marcarRascunhosDaVenda(ped,rascunhoAberto);}catch(eR){console.warn(eR);}
+  rascunhoAberto=null;
+  try{
+    pedOrigemAtiv=null;
+    if(pedOrigemOS){pedOrigemOS=null;pedOSModo="";pedOSAtiv=null;pedOSServAtend=false;try{renderBannerOS();}catch(eB){}}
+    pedOrigemOrc=null;
+  }catch(eO){}
+  try{limparPedido();}catch(eL){console.warn(eL);}
+  var msg=msgConclusaoPendente(ped);
+  try{render();ir("pedidos");abrirPedido(ped);}catch(eI){console.warn(eI);}
+  toast(msg+". O pedido está gravado: na ficha dele, toque em Concluir o que faltou.");
+  return ped;
+}
+var refazendoConclusao={};
+async function refazerConclusaoPedido(id){
+  var p=pedidos.filter(function(x){return x.id===id;})[0];
+  if(!p||!p.conclusaoPendente||refazendoConclusao[id])return false;
+  refazendoConclusao[id]=true;
+  var cp=p.conclusaoPendente,k=ORDEM_POS_VENDA.indexOf(cp.chave);if(k<0)k=0;
+  var passo="";
+  try{
+    if(k<=0){
+      passo="reservar as indicações do cliente";
+      if(p.indicacao){var eI=await reservarIndicacoes(p);if(eI)throw new Error(eI);}
+      passo="atualizar o funil de vendas";
+      try{await atualizarFunilCliente(p.clienteId,"pedido",p.vendedor||usuarioAtual);}catch(eF){console.warn("funil",eF);}
+    }
+    if(k<=1&&p.osId){
+      var o=ordens.filter(function(x){return x.id===p.osId;})[0];
+      if(o){passo="concluir a OS "+o.numero;await concluirOSDaVenda(p,o,!!cp.servAtend);}
+    }
+    if(k<=2&&p.orcamentoId){
+      var oc=orcamentos.filter(function(x){return x.id===p.orcamentoId;})[0];
+      if(oc){passo="fechar o orçamento "+(oc.numero||"");await concluirOrcDaVenda(p,oc);}
+    }
+    if(k<=4){passo="encerrar os pedidos incompletos desta venda";await marcarRascunhosDaVenda(p,null);}
+    if(k<=5&&p.origemAtiv){
+      var a=atendPorId(p.origemAtiv);
+      if(a){passo="registrar o pedido na atividade de origem";await concluirAtivDaVenda(p,a);}
+    }
+  }catch(e){
+    var mot="";try{mot=motivoBanco(e);}catch(eM){mot="";}
+    if(!mot)mot=(e&&e.message)||String(e||"");
+    cp.passo=passo||cp.passo;cp.motivo=mot;cp.tentouEm=agoraCarimbo();cp.tentouPor=usuarioAtual;
+    try{await gravaConf("pedidos",p);}catch(eG){}
+    delete refazendoConclusao[id];
+    toast(msgConclusaoPendente(p)+" ("+mot+"). Tente de novo.");
+    try{renderPedDet();}catch(eR){}
+    return false;
+  }
+  var antes=p.conclusaoPendente;
+  delete p.conclusaoPendente;
+  registrarEvento(p,"Concluído o que faltou depois do registro: "+antes.passo);
+  try{await gravaConf("pedidos",p);}
+  catch(eG2){
+    p.conclusaoPendente=antes;if(p.eventos)p.eventos.pop();
+    delete refazendoConclusao[id];
+    toast(RECUSA_BANCO+" (Motivo: "+motivoBanco(eG2)+")");
+    try{renderPedDet();}catch(eR2){}
+    return false;
+  }
+  delete refazendoConclusao[id];
+  toast("Pedido "+p.numero+": concluído o que faltou ("+antes.passo+").");
+  try{renderPedDet();}catch(eR3){}
+  try{renderPedidos();}catch(eR4){}
+  return true;
+}
+function avisoConclusaoPendentePed(p){
+  var el=$("pd_conclPend");if(!el)return;
+  if(!p||!p.conclusaoPendente){el.innerHTML="";return;}
+  var cp=p.conclusaoPendente;
+  el.innerHTML='<div class="note crit" data-concl-pend="1"><b>'+esc(msgConclusaoPendente(p))+".</b>"+
+    (cp.motivo?" Motivo: "+esc(cp.motivo)+".":"")+
+    " O pedido está gravado e não será lançado de novo. "+
+    '<button class="btn sm" type="button" id="pd_conclPendBt">Concluir o que faltou</button></div>';
+  var bt=$("pd_conclPendBt");
+  if(bt)bt.onclick=function(){bt.disabled=true;refazerConclusaoPedido(p.id).then(function(){},function(e){console.warn(e);});};
+}
+window.__conclPendMF={refazer:function(id){return refazerConclusaoPedido(id);},msg:function(p){return msgConclusaoPendente(p);},
+  gravado:function(){return pedGravadoNaVenda;}};
 async function marcarRascunhosDaVenda(ped,aberto){
   var alvo=rascunhos.filter(function(r){
     if(rascunhoEncerrado(r))return false;
     if(aberto&&r.id===aberto.id)return true;
-    /* o mesmo cliente e a mesma origem: o rascunho é desta venda, mesmo sem ter sido retomado */
-    return r.clienteId===ped.clienteId&&(r.loja||lojaAtual)===ped.loja&&
-      !!ped.origemAtiv&&(r.origemAtiv||"")===ped.origemAtiv;
+    /* o mesmo cliente e a mesma origem: o rascunho é desta venda, mesmo sem ter sido retomado.
+       v726 (regra dele): de QUALQUER pessoa, mas só da MESMA empresa; a origem é a atividade, a OS
+       e o orçamento juntos — outro cliente ou outra origem nunca são tocados. Só marcação. */
+    return !!ped.clienteId&&r.clienteId===ped.clienteId&&(r.loja||lojaAtual)===(ped.loja||lojaAtual)&&
+      mesmaOrigemRasc(r,ped);
   });
   for(var i=0;i<alvo.length;i++){
     var r=alvo[i];
@@ -67765,8 +67936,24 @@ function abrirPedidoDaOS(o,modo,ativ,opc){
       try{$("v_prod").value=srv.id;sincronizarValor();$("v_gar").value="Bronze";$("v_qtd").value="1";addItem();}catch(e){console.warn(e);}
     }else toast("Cadastre em Produtos o Serviço de atendimento técnico (grupo Serviços) para cobrar a visita.");
   }
+  /* v726: a assinatura guardada no "Salvar sem finalizar" volta para o quadro. OS antiga, sem o
+     campo, abre como sempre. */
+  var assOSVolta=false;
+  try{
+    var aOS=o.assinaturaPedOS;
+    if(aOS&&!o.pedidoId&&imgAssinaturaValida(aOS.img)){
+      desenharAssinaturaSalva(aOS.img);
+      assinaturaColhida={por:aOS.por||"",em:aOS.em||""};
+      assinaturaFoto=aOS.foto?JSON.parse(JSON.stringify(aOS.foto)):null;
+      var stO=$("v_sigStatus");
+      if(stO)stO.textContent="Assinatura guardada nesta OS"+(aOS.por?" (colhida por "+aOS.por+(aOS.em?" em "+dataHoraRasc(aOS.em):"")+")":"")+
+        ". Para trocar, toque em Limpar e assine de novo.";
+      assOSVolta=true;
+    }
+  }catch(eAo){console.warn("assinatura da OS",eAo);}
   irEtapa(2);   /* a OS abre direto em Itens/Pagamento — os dois na mesma tela (03/10) */
   renderBannerOS();
+  if(assOSVolta){try{mostrarAssinaturaMudou();}catch(eMu){}}
 }
 /* toque duplo nunca grava duas vezes (30/10) */
 function salvarRascunhoOS(){return travaSalvar("salvarRascunhoOS",salvarRascunhoOS__corpo,this,arguments);}
@@ -67779,13 +67966,25 @@ async function salvarRascunhoOS__corpo(){
     (formas[0]&&formas[0].tipo!=="Cartão de Crédito Sipag");
   o.formasOS=mexeu?JSON.parse(JSON.stringify(formas)):[];
   o.pecasServicosEm=hojeISO();o.pecasServicosPor=usuarioAtual;
+  /* v726 (regra dele): a assinatura do cliente vai junto — com quem colheu e quando — e volta ao
+     reabrir. Quadro limpo (o Limpar), a OS fica sem ela. */
+  var imgOS="";try{imgOS=assinaturaFeita?assinaturaDaVendaAtual():"";}catch(eIo){imgOS="";}
+  var assOSAntes=o.assinaturaPedOS||null;
+  if(imgAssinaturaValida(imgOS)){
+    var antO=assOSAntes||{};
+    o.assinaturaPedOS={img:imgOS,
+      por:(assinaturaColhida&&assinaturaColhida.por)||antO.por||usuarioAtual,
+      em:(assinaturaColhida&&assinaturaColhida.em)||antO.em||agoraCarimbo(),
+      foto:assinaturaFoto?JSON.parse(JSON.stringify(assinaturaFoto)):(antO.foto||null)};
+  }else if(assOSAntes)o.assinaturaPedOS=null;
   o.historico=o.historico||[];
   o.historico.push({quando:hojeISO(),por:usuarioAtual,texto:"Peças e serviços salvos na OS, sem finalizar · "+resumoItensOS(o.itensOS)+
-    (o.formasOS.length?" · pagamento previsto: "+formasTexto(o.formasOS):"")});
+    (o.formasOS.length?" · pagamento previsto: "+formasTexto(o.formasOS):"")+
+    (o.assinaturaPedOS?" · com a assinatura do cliente (colhida por "+(o.assinaturaPedOS.por||"—")+")":(assOSAntes?" · assinatura do cliente retirada":""))});
   await grava("ordens",o);
   sairModoOS();
   ir("os");abrirOS(o);renderOS();
-  toast("Peças e serviços salvos na OS "+o.numero+" · "+BRL(totalItensOS(o))+". O pedido não foi finalizado.");
+  toast("Peças e serviços salvos na OS "+o.numero+" · "+BRL(totalItensOS(o))+". O pedido não foi finalizado"+(o.assinaturaPedOS?"; a assinatura do cliente ficou guardada":"")+".");
 }
 function horaDaqui(min){
   var d=new Date(),t=d.getHours()*60+d.getMinutes()+min;
@@ -78890,6 +79089,7 @@ function renderPedDet(){
       itens:JSON.parse(JSON.stringify(p.itens||[])),formas:JSON.parse(JSON.stringify(p.formas||[]))};
   try{faixaTeste("pd_testeFaixa",p,"esta venda");}catch(eT){}   /* v376 */
   try{avisoEstoquePendentePed(p);}catch(eEp){}   /* v678 */
+  try{avisoConclusaoPendentePed(p);}catch(eCp){}   /* v726 */
   var ed=editavel(p),r=recalcPedido(pedRasc.itens,pedRasc.formas,fatorDesc(p),+p.descontoGeral||0,freteLojaDe(p),!!p.creditoForaBase,exc100Vale(p,pedRasc.itens,pedRasc.formas));
   /* regra dele (22/09): a ficha do pedido salvo é SÓ LEITURA. Quem quer mudar toca em
      "Editar o pedido" e o pedido volta às sete etapas, com tudo preenchido. O ajuste solto
