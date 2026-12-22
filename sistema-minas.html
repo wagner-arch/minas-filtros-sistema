@@ -11265,7 +11265,9 @@ img{max-width:100%}
     <div style="font-size:44px;line-height:1;text-align:center;margin-bottom:8px">&#128222;</div>
     <h3 style="text-align:center;color:var(--crit,#b42318)">Ligue para o Cliente AGORA ou chame no WhatsApp antes de finalizar essa atividade!</h3>
     <div class="sub" id="fmct_sub" style="text-align:center"></div>
-    <div id="fmct_tels" style="margin-top:14px"></div>
+    <div class="fld" id="fmct_msgBox" hidden style="margin-top:12px"><label for="fmct_msg">Mensagem para o cliente (pode mudar antes de enviar)</label>
+      <textarea id="fmct_msg" rows="3"></textarea></div>
+    <div id="fmct_tels" style="margin-top:10px"></div>
     <div class="fld" id="fmct_resBox" hidden style="margin-top:10px"><label for="fmct_res">O que aconteceu no contato? <span class="req">*</span></label>
       <textarea id="fmct_res" rows="3" placeholder="Ex.: não atendeu; atendeu e pediu para voltar amanhã às 10h; está viajando…"></textarea></div>
     <div id="fmct_feito" style="margin-top:10px"></div>
@@ -66381,7 +66383,48 @@ var fmContatos=[];
    Justificar (não realizada) também passa pela caixa. ctReg = a atividade da caixa; ctSempre = pede sempre
    (Justificar), senão só com o motivo "não estava"; ctRes = o relato, gravado em cada tentativa (resultado). */
 var ctReg=null,ctSempre=false,ctRes="";
-function zerarContatoAntes(a,sempre){ctReg=a;ctSempre=!!sempre;fmContatos=[];ctRes="";try{$("fmct_res").value="";}catch(e){}}
+function zerarContatoAntes(a,sempre){ctReg=a;ctSempre=!!sempre;fmContatos=[];ctRes="";ctZapFora=false;ctEnviando=false;
+  try{$("fmct_res").value="";$("fmct_msg").value=msgClienteNaoEstava(a);}catch(e){}}
+/* 22/12 (decisão dele): a mensagem SAI PELO WHATSAPP DO SISTEMA, também no celular (só nesta caixa — exceção
+   à regra da v690), e a tentativa só conta com o envio CONFIRMADO pelo servidor (envioId). Sem conexão: pede
+   para conectar (não há saída sem comprovante). Ligação comum só para número sem WhatsApp (fixo, ou conferido
+   sem WhatsApp) ou com o WhatsApp do sistema fora do ar — essa ainda não se comprova (só o toque). */
+var ctZapFora=false,ctEnviando=false;
+function msgClienteNaoEstava(a){
+  var c=cliPorId(a&&a.clienteId)||{},n=primeiroNome(c.nome||(a&&a.cliente)||"");
+  n=n?n.charAt(0).toUpperCase()+n.slice(1).toLowerCase():"";
+  return "Olá"+(n?", "+n:"")+"! Passei aí agora para dar manutenção e não te encontrei. Você está chegando? Estou aqui te aguardando!";
+}
+function telTemZapCt(t){return !!celularBRZap(t)&&!semZapConferido(t);}
+async function enviarZapContatoAntes(t,bt){
+  var a=ctReg||fmReg;if(!a||ctEnviando)return;
+  var msg=String($("fmct_msg").value||"").trim();
+  if(!msg){toast("Escreva a mensagem antes de enviar.");return;}
+  var c=cliPorId(a.clienteId)||null;
+  ctEnviando=true;if(bt){bt.disabled=true;bt.textContent="Enviando pelo seu WhatsApp…";}
+  /* as janelas do envio (conectar, esperar os 20 s, número sem WhatsApp) aparecem sem esta caixa por cima */
+  $("contatoAntesModal").hidden=true;
+  var z=null,res=null;
+  try{
+    for(var vez=0;vez<2;vez++){
+      z={tipo:"atividade",tel:t.tel,texto:msg,cliente:c,clienteId:a.clienteId||"",clienteNome:(c&&c.nome)||a.cliente||"",
+        refId:a.id,refNumero:"",atendId:a.id};
+      res=await enviarZap(z);
+      if(res||!z.__manual||vez)break;
+      /* não conectado: conectar é obrigatório aqui (decisão dele) */
+      if(!(await conectarParaEnviarZap()))break;
+    }
+  }catch(e){console.warn("envio da caixa do cliente não estava",e);res=null;}
+  ctEnviando=false;
+  if(res&&res.ok){
+    if(!ctReg)ctReg=a;
+    fmContatos.push({tipo:"whatsapp",confirmado:true,tel:res.telUsado||t.tel,envioId:res.envioId||"",
+      em:agoraCarimbo(),por:usuarioAtual,mensagem:msg});
+    toast("Mensagem enviada pelo seu WhatsApp.");
+  }else if(z&&z.__fora){ctZapFora=true;toast("O WhatsApp do sistema está fora do ar — agora dá para ligar.");}
+  else if(z&&z.__manual)toast("Conecte o seu WhatsApp ao sistema para enviar a mensagem.");
+  abrirContatoAntes();
+}
 function contatosComRelato(){var t=String(ctRes||"").trim();return fmContatos.map(function(c){var x=Object.assign({},c);x.resultado=t;return x;});}
 function motivoClienteNaoEstava(lista){
   var idN=MOTIVO_ID[MOTIVO_NAO_ESTAVA]||"";
@@ -66397,7 +66440,8 @@ function precisaTentarContato(a,sempre){
   return "";
 }
 function textoTentativa(t){
-  return (t.tipo==="whatsapp"?"chamou no WhatsApp ":"ligou para ")+t.tel+" às "+String(t.em||"").slice(11,16)+(t.resultado?" — "+t.resultado:"");
+  return (t.tipo==="whatsapp"?(t.confirmado?"enviou mensagem pelo WhatsApp (envio confirmado) para ":"chamou no WhatsApp "):"ligou para ")+
+    t.tel+" às "+String(t.em||"").slice(11,16)+(t.resultado?" — "+t.resultado:"");
 }
 function pintarContatoAntes(){
   var a=ctReg||fmReg;if(!a)return;
@@ -66406,21 +66450,26 @@ function pintarContatoAntes(){
   $("fmct_resBox").hidden=!fmContatos.length;
   $("fmct_res").oninput=function(){ctRes=$("fmct_res").value;pintarStatusContato(L);};
   $("fmct_sub").textContent=(a.cliente||"—")+" · "+dataCurta(String(a.data||"").slice(0,10))+(a.inicio?" às "+a.inicio:"");
+  var algumZap=!ctZapFora&&L.some(function(t){return telTemZapCt(t.tel);});
+  $("fmct_msgBox").hidden=!algumZap;
+  if(!$("fmct_msg").value)$("fmct_msg").value=msgClienteNaoEstava(a);
   $("fmct_tels").innerHTML=L.length?L.map(function(t,i){
-    return '<div style="display:flex;gap:8px;flex-wrap:wrap;margin:6px 0">'+
-      '<a class="btn" style="flex:1 1 200px;text-align:center;text-decoration:none" href="tel:+55'+t.dig+'" data-fmct="'+i+'" data-fmctt="ligacao">&#128222; Ligar · '+esc(t.tel)+
-        (t.rot?" <small>("+esc(t.rot)+")</small>":"")+"</a>"+
-      '<button class="btn ghost" style="flex:1 1 140px" type="button" data-fmct="'+i+'" data-fmctt="whatsapp">&#128172; WhatsApp</button></div>';}).join("")
+    var zap=!ctZapFora&&telTemZapCt(t.tel);
+    var rot=esc(t.tel)+(t.rot?" <small>("+esc(t.rot)+")</small>":"");
+    return '<div style="margin:6px 0">'+(zap
+      ?'<button class="btn" style="width:100%" type="button" data-fmct="'+i+'" data-fmctt="whatsapp">&#128172; Enviar mensagem pelo meu WhatsApp · '+rot+"</button>"
+      :'<a class="btn" style="display:block;text-align:center;text-decoration:none" href="tel:+55'+t.dig+'" data-fmct="'+i+'" data-fmctt="ligacao">&#128222; Ligar · '+rot+
+        ' <small>('+(ctZapFora?"WhatsApp do sistema fora do ar":"número sem WhatsApp")+")</small></a>")+"</div>";}).join("")
     :'<div class="note warn"><b>Este cliente não tem telefone no cadastro.</b> Não dá para tentar o contato; a finalização segue. Complete o cadastro depois.</div>';
   pintarStatusContato(L);
   Array.prototype.forEach.call($("fmct_tels").querySelectorAll("[data-fmct]"),function(b){
     b.onclick=function(ev){
       var t=L[+b.getAttribute("data-fmct")],tipo=b.getAttribute("data-fmctt");if(!t)return;
       if(!ctReg)ctReg=fmReg;
+      /* WhatsApp: só conta quando o servidor confirmar o envio */
+      if(tipo==="whatsapp"){ev.preventDefault();enviarZapContatoAntes(t,b);return;}
+      /* a ligação segue o próprio link (tel:) e abre o discador; conta o toque (ainda sem comprovante) */
       fmContatos.push({tipo:tipo,tel:t.tel,em:agoraCarimbo(),por:usuarioAtual});
-      if(tipo==="whatsapp"){ev.preventDefault();
-        if(!abrirJanelaWhatsApp(t.dig,""))toast("Não consegui abrir o WhatsApp. Tente ligar.");}
-      /* a ligação segue o próprio link (tel:) e abre o discador */
       setTimeout(pintarContatoAntes,50);
     };});
 }
