@@ -1,0 +1,59 @@
+# SO REESCREVE O AVISO DE VERSAO DO APLICATIVO (22/12, versao 2.3).
+#
+# Para que serve: a 2.3 sai primeiro como atualizacao OPCIONAL, um celular roda
+# meio dia e o Oraculo confere os pontos no banco. Dando certo, a atualizacao
+# passa a ser OBRIGATORIA — e isso NAO precisa compilar nada de novo: o arquivo
+# de instalacao no Releases continua o mesmo, muda so o aviso que o site le.
+#
+# Como usar:
+#   1. trocar "obrigatoria" para true em app/novidades-app.json e subir o arquivo;
+#   2. Actions > "Aviso de versao do aplicativo" > Run workflow.
+# Em dois minutos o app/versao-app.json esta reescrito e a faixa muda para todo
+# mundo no proximo F5. Para voltar atras: "obrigatoria": false e rodar de novo.
+#
+# ELE NAO COMPILA, NAO ASSINA, NAO PUBLICA ARQUIVO NENHUM e nao toca no Releases.
+# E so le o Releases para ter certeza de que o arquivo de instalacao da versao
+# anunciada EXISTE — anunciar uma versao sem APK deixaria todo celular pedindo
+# uma atualizacao que nao da para baixar.
+name: Aviso de versao do aplicativo
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  avisar:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Conferir que o arquivo de instalacao ja esta no Releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          COD=$(grep -oP 'versionCode\s+\K[0-9]+' android/app/build.gradle | head -1)
+          NOME=$(grep -oP 'versionName\s+"\K[^"]+' android/app/build.gradle | head -1)
+          TAG="app-v$COD"
+          if ! gh release view "$TAG" --json assets -q '.assets[].name' | grep -q 'minas-filtros.apk'; then
+            echo "::error::O Releases ainda nao tem o arquivo de instalacao da versao $NOME (etiqueta $TAG). Rode antes o fluxo Aplicativo Android, que compila e publica o APK."
+            exit 1
+          fi
+          echo "COD=$COD" >> $GITHUB_ENV
+          echo "NOME=$NOME" >> $GITHUB_ENV
+
+      - name: Reescrever o aviso do site
+        run: |
+          mkdir -p app
+          node app/monta-versao-app.js "$COD" "$NOME" "${{ github.repository }}"
+          cat app/versao-app.json
+          if [ -n "$(git status --porcelain app/versao-app.json)" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add app/versao-app.json
+            git commit -m "Aviso de versao do aplicativo: $NOME (codigo $COD)"
+            git push
+          else
+            echo "O arquivo de versao ja estava igual: nada a fazer."
+          fi
