@@ -30416,13 +30416,15 @@ function escolherTrocaInstalador(destino){
   var agora=new Date().toISOString(),eu=euNoEstoque();
   /* v564: a origem passa a ser a caixinha do NOVO instalador, e só ela.
      v689: tendo ele um FAVORITO, a origem vai para o favorito dele, do mesmo jeito que ia para a
-     caixinha. Seminovo e sucata ficam fora: esses continuam na caixinha dele. */
+     caixinha. A sucata fica fora: ela continua na caixinha dele.
+     v716: o seminovo passou a seguir o favorito na venda, então aqui ele vai junto com os outros —
+     senão a peça voltaria para uma caixinha que não tem seminovo. */
   var locBase=locColab(c.inst),locFav=locBase;
   try{var fvT=favoritoDe(c.inst);if(fvT)locFav=fvT;}catch(eFt){}
   var tiUsados={},tiFalta=[],tiComQuem=[];
   c.fora.forEach(function(i){
     var q=+(i.qtd||1),rec=reqRecebidaDoItem(i),t0=i.trocaEst||null;
-    /* v689: seminovo e sucata nunca vão para o favorito — vão para a caixinha de quem instala */
+    /* v689 + v716: a sucata nunca vai para o favorito — vai para a caixinha de quem instala */
     var loc=itemForaDoFavorito(i)?locBase:locFav;
     i.trocaEst={de:t0?t0.de:i.estoque,para:loc,por:usuarioAtual,em:agora,instalador:c.inst,
       autAntiga:t0?t0.autAntiga:((i.autEstoque&&i.autEstoque.status)||""),
@@ -30558,14 +30560,26 @@ function favoritoNaVenda(nome,permitidos){
   if(permitidos&&permitidos.length&&permitidos.indexOf(f)<0)return "";
   return f;
 }
-/* EXCEÇÃO (regra dele): o purificador da sucata e os seminovos/usados NUNCA usam o favorito — eles
-   entram e saem da caixinha da própria pessoa, que fica responsável por eles, como sempre */
+/* EXCEÇÃO (regra dele, v689) — SÓ A SUCATA (mudou na v716, decisão dele): o purificador velho que
+   entra na troca vai para a CAIXINHA DE QUEM PEGA, que responde por ele, e nunca usa o favorito.
+   O SEMINOVO saiu desta exceção na SAÍDA POR VENDA: ele é produto à venda e, no pedido e no pedido
+   de OS, segue o estoque favorito igual aos outros produtos — antes caía no "Automático" da
+   caixinha de quem vendia, que não tem seminovo, e a pessoa tinha de trocar o "Sai de" à mão.
+   Na requisição e na devolução o seminovo CONTINUA fora do favorito: aquele caminho tem função
+   própria, a `itemForaDoFavoritoNaRequisicao`. */
 function itemForaDoFavorito(i){
   var pid=i&&(i.pid||i.produtoId);
   if(!pid)return false;
-  try{if(ehSeminovoPid(pid))return true;}catch(e1){}
   try{if(ehProdutoSucata(prodPorId(pid)))return true;}catch(e2){}
   return false;
+}
+/* a janela de REQUISIÇÃO e DEVOLUÇÃO não mudou: ali o seminovo e a sucata continuam saindo e
+   entrando na caixinha da própria pessoa (v689), porque quem pega responde por eles */
+function itemForaDoFavoritoNaRequisicao(i){
+  var pid=i&&(i.pid||i.produtoId);
+  if(!pid)return false;
+  try{if(ehSeminovoPid(pid))return true;}catch(e1){}
+  return itemForaDoFavorito(i);
 }
 /* MARCAR E DESMARCAR. É UM SÓ por empresa: marcando outro, o anterior sai sozinho, porque o campo
    é um só. Clique duplo não grava duas vezes (a trava `favGravando`). A gravação é a da v687: relê
@@ -30605,6 +30619,7 @@ async function marcarFavoritoEstoque(nome,loc){
 }
 window.__favEstoqueMF={de:favoritoDe,gravado:favoritoGravado,perdido:favoritoPerdido,
   lista:estoquesDoFavorito,pode:podeSerFavorito,foraItem:itemForaDoFavorito,
+  foraReq:itemForaDoFavoritoNaRequisicao,
   marcar:function(n,l){return marcarFavoritoEstoque(n,l);}};
 function estoquesMarcadosVenda(vend){
   var v=vend||quemVendeForm();if(!v)return [];
@@ -30700,9 +30715,11 @@ function estoquePadraoVenda(semFav){
   if(!comInst&&marcadoNaLoja(vend))return locLoja(lojaAtual);
   return locColab(vend);
 }
-/* o padrão DESTE item. O favorito não vale para seminovo nem para a sucata: quando quem pega a peça
-   TEM favorito, esses dois ficam na CAIXINHA DELA, que responde por eles (regra dele); quem não tem
-   favorito continua exatamente como antes, sem nenhuma mudança. */
+/* o padrão DESTE item. O favorito não vale para a SUCATA: quando quem pega a peça TEM favorito, ela
+   fica na CAIXINHA DELA, que responde por ela (regra dele); quem não tem favorito continua
+   exatamente como antes, sem nenhuma mudança.
+   v716 (decisão dele): o SEMINOVO saiu desta exceção — é produto à venda e segue o favorito como os
+   outros, e por tabela a série escolhida passa a vir do mesmo estoque de onde ele sai. */
 function estoquePadraoItem(i){
   if(!itemForaDoFavorito(i))return estoquePadraoVenda();
   var t=temInstalacaoVenda(),comInst=(t==="sim"||t==="agora"),ins=instaladorForm();
@@ -30835,7 +30852,24 @@ window.__estItemMF={escolher:function(ix,v){return escolherEstoqueDoItem(ix,v);}
   conferir:function(){return conferirItensAMao();},fora:function(){return itensAMaoFora().map(function(o){return o.ix;});},
   mudar:function(ix){return mudarItemAMao(ix);},visto:function(){return amaoVisto;},
   permitidos:function(v){return estoquesPermitidosVenda(v);},base:function(v){return estoquesPermitidosVendaBase(v);}};
-function locItemCarrinho(i){return i.estoque?i.estoque:(i.estNovo&&regraNovaEstoque()?estoquePadraoItem(i):localVendaForm());}
+/* O LUGAR DESTE ITEM quando a regra nova NÃO vale (é o caso do pedido de OS, onde a
+   `regraNovaEstoque` é falsa e o lugar vem da `localVendaForm` → `localDaManutencao`, v672).
+   v718 (regra dele, 21/12): a SUCATA nunca vai para o favorito, em lugar nenhum — no pedido de OS
+   ela fica na CAIXINHA de quem fez a manutenção. Só a sucata muda aqui: os outros itens continuam
+   vindo da `localDaManutencao` como antes, e o seminovo vendido na OS segue a mesma regra da venda.
+   Bancada, ou quem não tem caixinha, continuam no almoxarifado. Item já gravado com estoque (o
+   escolhido à mão, e o pedido de OS já salvo) manda, e nada muda sozinho. */
+function localVendaItem(i){
+  var loc=localVendaForm();
+  if(!itemForaDoFavorito(i))return loc;
+  if(!(pedidoEhDeOS()&&divisaoOSnaTela()))return loc;
+  if(manutBancadaTela())return loc;
+  var nm=manutSelTela();
+  if(!nm)return loc;
+  try{if(colabsComEstoque().indexOf(nm)<0)return loc;}catch(e){}
+  return locColab(nm);
+}
+function locItemCarrinho(i){return i.estoque?i.estoque:(i.estNovo&&regraNovaEstoque()?estoquePadraoItem(i):localVendaItem(i));}
 function novaAutEstoque(loc,quem){
   var rs=responsaveisDoEstoque(loc);
   return {id:uid(),status:"pendente",local:loc,resp:rs[0]||donoDoEstoque(loc),resps:rs,
@@ -30970,7 +31004,7 @@ function planoEstoqueVenda(){
     if(!i||!i.estNovo||!i.pid||ehPlano(i)||ehServico(i))return;
     if(ehEncomenda(i))return;   /* v605: item sob encomenda não sai de estoque nenhum */
     if(i.usoEstoque||i.autEstoque)return;
-    /* v689: seminovo e sucata não usam o favorito — ficam na caixinha de quem pega a peça */
+    /* v689 + v716: só a sucata não usa o favorito — ela fica na caixinha de quem pega a peça */
     var padraoI=itemForaDoFavorito(i)?estoquePadraoItem(i):padrao;
     var loc=i.estoque||padraoI;
     /* v564: item NOVO com origem que a regra nova não permite volta para a origem automática.
@@ -31088,7 +31122,7 @@ function aplicarEstoqueVenda(){
     /* v595: a conferência da origem vale aqui também, não só na tela — origem que quem vende
        não tem permissão volta para o padrão, com aviso */
     if(o.i.estoque&&o.i.estoque!==o.loc&&!origemPermitidaVenda(o.i.estoque))voltaram.push(o.i.nome||"");
-    /* v689: o padrão do seminovo e da sucata não é o favorito.
+    /* v689 + v716: o padrão da sucata não é o favorito (o do seminovo passou a ser).
        v700: o item escolhido à mão continua marcado como escolhido, mesmo sendo igual ao padrão */
     if(!o.i.estEscolhido&&o.loc===(itemForaDoFavorito(o.i)?estoquePadraoItem(o.i):padraoAg))delete o.i.estEscolhido;
     /* v700: a origem escolhida não era permitida e voltou para o padrão — deixa de ser escolha à mão */
@@ -31545,7 +31579,7 @@ function pillNegItem(i){
   if(ehEncomenda(i))return "";
   /* item da regra de 03/11: nada fica negativo, de onde sai aparece na revisão */
   if(i.estNovo)return i.usoEstoque&&+i.usoEstoque.req>0?' · <span class="pill p-acc">requisição de '+i.usoEstoque.req+"</span>":"";
-  var loc=i.estoque||localVendaForm();
+  var loc=i.estoque||localVendaItem(i);   /* v718: a sucata do pedido de OS fica na caixinha */
   var exc=(typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"";
   var fica=saldoEm(i.pid,loc)-((reservasDe(loc,exc)[i.pid])||0)-noCarrinhoDe(i.pid,loc);
   if(fica>=0)return "";
@@ -79971,7 +80005,8 @@ async function trocarInstAprov__corpo(p,novo,motivo){
     pc.instComissao=String((pI&&pI.quem)||"");
   }
   pc.instalador=novo;pc.respInstalacao=novo;
-  /* a peça no "Automático" que saía da caixinha do antigo passa para a do novo (ou o favorito dele) */
+  /* a peça no "Automático" que saía da caixinha do antigo passa para a do novo (ou o favorito dele);
+     v716: o seminovo vai junto com as outras peças, só a sucata é que fica na caixinha */
   var locBase=locColab(novo),locFav=locBase;
   try{var fv=favoritoDe(novo);if(fv)locFav=fv;}catch(eF){}
   var mudaram=[];
@@ -97623,8 +97658,9 @@ function ligar(){
     var p=prodPorId($("es_prod").value);if(!p){toast("Escolha o produto.");return;}
     var q=qtdInformada("es_qtd");if(!q)return;
     var ja=esItens.filter(function(i){return i.pid===p.id;})[0];
-    /* v689: seminovo e sucata não usam o favorito — a janela volta para a caixinha da pessoa */
-    if((esModo==="req"||esModo==="dev")&&esFavAtivo&&itemForaDoFavorito({pid:p.id})){
+    /* v689: seminovo e sucata não usam o favorito — a janela volta para a caixinha da pessoa.
+       v716: aqui NÃO mudou (a mudança do seminovo é só na saída por venda), por isso a função própria. */
+    if((esModo==="req"||esModo==="dev")&&esFavAtivo&&itemForaDoFavoritoNaRequisicao({pid:p.id})){
       var cxF=locColab(esColab||euNoEstoque()),cmp=(esModo==="req")?"es_destino":"es_origem";
       if($(cmp)&&$(cmp).value!==cxF){
         $(cmp).value=cxF;esFavAtivo="";
