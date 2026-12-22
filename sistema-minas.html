@@ -20061,6 +20061,9 @@ window.__carregarAgoraMF=function(){return carregarAgora();};
 window.__pontosLinhaMF=function(l){return pontosDaLinha(l);};
 window.__pontosEncaixeMF=function(l){return pontosParaEncaixe(l);};
 window.__descontoItemMF=function(i){return descontoItemRS(i);};
+/* v722: ganchos de TESTE do desconto sobre o preço de partida (só leitura e a conta de gravar a troca) */
+window.__trocaItensMF={fixar:function(){fixarValorTrocaItens(itens);return itens;},
+  noPedido:function(){return trocaNoPedido({itens:itens,formas:formas});},qtd:function(){return qtdTrocaDosItens(itens);}};
 window.__valorBaseItemMF=function(i){return valorBaseItem(i);};
 window.__abrirRevisaoMF=function(){return abrirRevisaoPedido();};
 window.__revEnderecosMF=function(){return revEnderecos;};
@@ -25208,6 +25211,9 @@ function descontoItemRS(i){
 }
 /* o desconto do item em reais sobre o valor FINAL (o que o cliente enxerga na proposta) */
 function descontoItemFinal(i,T){
+  /* v722: item com preço de partida — o desconto é o digitado sobre a partida (valor final digitado = 0) */
+  var dP=descontoSobrePartida(i);
+  if(dP!=null)return dP;
   var d=descontoItemRS(i);
   if(!d)return 0;
   /* v637: item com valor FIXO (o digitado): o desconto é a tabela da forma atual menos ele, exato */
@@ -25283,26 +25289,123 @@ function marcarDescontoDigitado(it){
 }
 /* DESCONTO EM REAIS NO VALOR QUE O CLIENTE PAGA (10/11, v533, regra dele): o campo mostra e recebe o
    desconto na mesma moeda da linha de baixo ("− R$ 12,24/un"), não no valor comercial. O digitado fica
-   em `descontoFinalDig` (por unidade) e, a cada conta, vira o valor final = tabela da forma − desconto,
-   pela mesma conta do campo "Valor final" (`aplicarFinalDigitado`). */
-function aplicarDescontoFinalDigitado(it,d,semFixar){
-  d=Math.max(0,centavos(+d||0));
-  it.digitou="desconto";it.descontoTipo="rs";it.descontoFinalDig=d;it.finalDigitado=0;it.digForma=null;
-  if(assinFormasItem)assinFormasItem.delete(it);
-  var tabU=tabelaNaFormaItem(it);
-  if(!(d>0)||!(tabU>0)){
-    /* sem desconto: o item volta a seguir a tabela */
-    if(+it.valorFinal>0&&tabU>0)it.valorBase=baseDoFinal(tabU,it.qtd||1,tabelaTotalVenda(false));
-    it.desconto=0;it.valorFinal=0;it.valorFixo=null;return;
+   em `descontoFinalDig` (por unidade) e, a cada conta, vira o valor final pela mesma conta do campo
+   "Valor final" (`aplicarFinalDigitado`).
+   O DESCONTO ABATE DO VALOR FINAL QUE ESTÁ NA TELA (22/12, v722, decisão do Wagner). Defeito: valor
+   final digitado acima da tabela e desconto (de troca) em cima dele — o sistema fazia TABELA − desconto
+   e a venda perdia a diferença sem ninguém ver. Agora o item guarda o PREÇO DE PARTIDA (`precoPartida`,
+   por unidade, na forma atual): o valor final ANTES do desconto.
+     - digitou o Valor final: ele É a partida e o desconto volta a 0;
+     - não digitou: a partida é o valor automático (tabela na forma de pagamento, como sempre);
+     - desconto em R$: final = partida − desconto; em %: final = partida × (1 − %) (`descontoPctDig`);
+     - trocar o desconto refaz sempre da partida (não acumula); apagar volta à partida;
+     - trocar a forma: a partida digitada é convertida como o valor digitado (`partidaDig`, a mesma
+       estrutura e a mesma conta do `digForma`, v652) e o MESMO desconto (R$ ou %) vai por cima;
+     - desconto maior que a partida: recusado com aviso.
+   O valor final que sai daqui passa por `aplicarFinalDigitado` como qualquer valor digitado: faixa,
+   comissão, abaixo do mínimo, aprovação, depreciado, pontos e meta continuam comparando o VALOR FINAL
+   com a TABELA, sem conta nova. Item gravado antes (sem `precoPartida`) não muda ao abrir. */
+function partidaConvertida(it){
+  var d=it.partidaDig;
+  if(!d||!(+d.v>0))return 0;
+  if(digFormaDesligada())return (+it.precoPartida>0)?centavos(+it.precoPartida):centavos(+d.v);
+  var T=tabelaTotalVenda(false),q=it.qtd||1,sig=assinaturaFormasVenda();
+  if(!d.sig){d.sig=sig;d.base=baseDoFinal(+d.v,q,T);d.fd=textoFormasDig();}
+  return (d.sig===sig)?centavos(+d.v):precoPelaForma(+d.base,q,T);
+}
+/* o valor final por unidade ANTES do desconto, na forma atual */
+function precoPartidaAtual(it){
+  if(!it)return 0;
+  if(it.digitou==="final"&&+it.finalDigitado>0)return centavos(+it.finalDigitado);
+  if(itemDigSemMarca(it))return centavos(+it.valorFinal);
+  if(it.digitou==="desconto"&&it.partidaDig&&+it.partidaDig.v>0)return partidaConvertida(it);
+  return tabelaNaFormaItem(it);
+}
+/* de onde vem a partida na hora de digitar o desconto: o valor digitado (com a forma em que foi
+   digitado, para a conversão) ou null = o automático */
+function fontePartidaDoItem(it){
+  if(it.digitou==="final"&&+it.finalDigitado>0){
+    var g=it.digForma;
+    if(g&&+g.v>0&&g.sig&&!digFormaDesligada())return {v:+g.v,base:+g.base,sig:g.sig,fd:g.fd||""};
+    return {v:centavos(+it.finalDigitado)};
   }
-  aplicarFinalDigitado(it,Math.max(0,centavos(tabU-d)),semFixar);
+  if(itemDigSemMarca(it))return {v:centavos(+it.valorFinal)};
+  if(it.digitou==="desconto"&&it.partidaDig&&+it.partidaDig.v>0)return it.partidaDig;
+  return null;
+}
+/* desconto por unidade sobre a partida (null = item sem partida, regra de antes) */
+function descontoSobrePartida(i){
+  if(!i||!(+i.precoPartida>0))return null;
+  if(i.digitou==="final")return 0;
+  if(i.digitou==="desconto"&&i.descontoFinalDig!=null)return centavos(+i.descontoFinalDig||0);
+  return null;
+}
+/* o tipo que o campo mostra: o % digitado sobre a partida, ou o % antigo */
+function tipoDescontoTela(i){
+  if(!i)return "rs";
+  if(i.digitou==="desconto"&&i.descontoPctDig!=null)return "pct";
+  if(i.digitou==="desconto"&&+i.precoPartida>0&&+i.descontoFinalDig>0)return "rs";
+  if(i.descontoTipo==="pct")return "pct";
+  /* escolheu R$ ou % com o campo ainda vazio: a escolha fica para o próximo número */
+  return (i.tipoDescTela==="pct")?"pct":"rs";
+}
+function aplicarDescontoFinalDigitado(it,d,semFixar){
+  it.digitou="desconto";it.descontoTipo="rs";it.finalDigitado=0;it.digForma=null;
+  if(assinFormasItem)assinFormasItem.delete(it);
+  var partida=(it.partidaDig&&+it.partidaDig.v>0)?partidaConvertida(it):tabelaNaFormaItem(it);
+  /* em %: o valor final = partida × (1 − %), no centavo como todo preço; o desconto é a diferença */
+  if(it.descontoPctDig!=null)d=Math.round((partida-centavos(partida*(100-Math.min(100,Math.max(0,+it.descontoPctDig||0)))/100))*100)/100;
+  d=Math.max(0,Math.min(centavos(+d||0),partida>0?partida:0));
+  it.descontoFinalDig=d;
+  if(!(d>0)||!(partida>0)){
+    /* sem desconto: o item volta a seguir a tabela */
+    if(+it.valorFinal>0&&partida>0)it.valorBase=baseDoFinal(partida,it.qtd||1,tabelaTotalVenda(false));
+    it.desconto=0;it.valorFinal=0;it.valorFixo=null;it.precoPartida=null;it.partidaDig=null;it.descontoPctDig=null;return;
+  }
+  it.precoPartida=partida;
+  aplicarFinalDigitado(it,Math.max(0,centavos(partida-d)),semFixar);
   it.digitou="desconto";it.descontoTipo="rs";
+}
+/* o campo Desconto foi preenchido: valor em R$ (por unidade) ou %. Devolve false se recusou. */
+function definirDescontoDoItem(it,v,pct){
+  v=Math.max(0,+v||0);
+  var partida=precoPartidaAtual(it),fonte=fontePartidaDoItem(it);
+  if(pct&&v>100){toast("Desconto de "+brMF(v)+"% não aceito: o máximo é 100%.");return false;}
+  if(!pct&&v>0&&centavos(v)>partida+0.004){
+    toast("Desconto de "+BRL(v)+" não aceito: é maior que o valor final de "+BRL(partida)+" deste item.");return false;}
+  if(!(v>0)){
+    if(fonte){
+      /* apagou o desconto: volta ao valor final digitado (a partida), com a mesma forma de origem */
+      it.digitou="final";it.finalDigitado=partida;
+      it.digForma=fonte.sig?{v:+fonte.v,base:+fonte.base,sig:fonte.sig,fd:fonte.fd||""}:{v:centavos(+fonte.v)};
+      if(digLegado)digLegado.delete(it);
+      if(assinFormasItem)assinFormasItem.delete(it);
+      it.descontoFinalDig=null;it.descontoPctDig=null;it.partidaDig=null;it.descontoTipo="rs";
+      aplicarFinalDigitado(it,partida);
+      it.precoAuto=false;it.precoPartida=partida;
+      return true;
+    }
+    it.partidaDig=null;it.descontoPctDig=null;
+    aplicarDescontoFinalDigitado(it,0);
+    return true;
+  }
+  it.partidaDig=fonte;
+  it.descontoPctDig=pct?v:null;
+  aplicarDescontoFinalDigitado(it,pct?0:v);
+  return true;
 }
 /* o número que o campo mostra: R$ no valor final (o digitado, se houver) ou o percentual */
 function descontoNoCampo(i){
+  if(i.digitou==="desconto"&&i.descontoPctDig!=null)return +i.descontoPctDig||0;
   if(i.descontoTipo==="pct")return +i.desconto||0;
   if(i.digitou==="desconto"&&i.descontoFinalDig!=null)return +i.descontoFinalDig||0;
   return descontoItemFinal(i,somaTabelaCarrinho());
+}
+/* "− R$ 300,00 sobre R$ 2.830,96" — o desconto por unidade e sobre qual valor */
+function textoDescontoSobre(i,dU){
+  if(!(dU>0))return "";
+  var sobre=(+i.precoPartida>0&&i.digitou==="desconto")?+i.precoPartida:centavos((+i.valor||0)+dU);
+  return "− "+BRL(dU)+" sobre "+BRL(sobre)+((i.qtd||1)>1?" (por unidade)":"");
 }
 /* forma, parcelas ou divisão: o "jeito" do pagamento, para saber quando ele mudou */
 function assinaturaFormasVenda(){
@@ -25409,7 +25512,11 @@ function refazerDigitadosPelaForma(lista){
       if(antF==null){assinFormasItem.set(i,sig);semFixar=true;}
       else if(antF===sig)semFixar=true;
     }
-    if(i.digitou==="final"&&+i.finalDigitado>0)aplicarFinalDigitado(i,+i.finalDigitado,semFixar);
+    if(i.digitou==="final"&&+i.finalDigitado>0){
+      aplicarFinalDigitado(i,+i.finalDigitado,semFixar);
+      /* v722: o valor digitado é a partida (só no item que já tem o campo — o antigo não muda ao abrir) */
+      if(i.precoPartida!=null)i.precoPartida=centavos(+i.finalDigitado);
+    }
     else if(i.digitou==="desconto"&&i.descontoTipo!=="pct"&&+i.descontoFinalDig>0)aplicarDescontoFinalDigitado(i,+i.descontoFinalDig,semFixar);
   });
 }
@@ -25781,10 +25888,10 @@ function calcular(){
         : '<div class="dsc-cel"><input class="v-dsc" type="text" inputmode="decimal" data-vd="'+idx+
           '" value="'+(descontoNoCampo(i)>0?brMF(descontoNoCampo(i)):"")+'" placeholder="0" aria-label="Desconto de '+esc(i.nome)+'">'+
           '<select class="v-dtp" data-vdt="'+idx+'" aria-label="Tipo do desconto de '+esc(i.nome)+'">'+
-          '<option value="rs"'+((i.descontoTipo!=="pct")?" selected":"")+">R$</option>"+
-          '<option value="pct"'+((i.descontoTipo==="pct")?" selected":"")+">%</option>"+
+          '<option value="rs"'+((tipoDescontoTela(i)!=="pct")?" selected":"")+">R$</option>"+
+          '<option value="pct"'+((tipoDescontoTela(i)==="pct")?" selected":"")+">%</option>"+
           "</select></div>"+
-          (dscU?('<div class="t-sub it-dsc-v">− '+BRL(dscU)+"/un</div>"):""))+"</td>"+
+          (dscU?('<div class="t-sub it-dsc-v">'+esc(textoDescontoSobre(i,dscU))+"</div>"):""))+"</td>"+
       /* v224: o campo mostra o VALOR FINAL por unidade, o que o cliente paga na forma escolhida */
       '<td class="num" data-r="Valor final">'+(cobPl
         ? BRL(0)
@@ -25805,6 +25912,8 @@ function calcular(){
          v532: guarda que foi o VALOR FINAL o digitado por último (ele fica ao trocar a forma) */
       it.digitou="final";it.finalDigitado=v;marcarDigForma(it,v);
       if(assinFormasItem)assinFormasItem.delete(it);
+      /* v722: o valor digitado é o PREÇO DE PARTIDA e o desconto volta a 0 */
+      it.precoPartida=centavos(v);it.partidaDig=null;it.descontoFinalDig=null;it.descontoPctDig=null;
       /* O VALOR DIGITADO É O VALOR (relato dele, 03/10): "toda vez que coloco um valor no produto
          ele não aceita e aumenta um pouco — coloquei 3.400,00 e o sistema pôs 3.404,28".
          O recálculo refazia o preço a partir da base (`precoPelaForma`), e o arredondamento para
@@ -25831,9 +25940,11 @@ function calcular(){
       var it=itens[+inp.getAttribute("data-vd")];if(!it)return;
       var dg=Math.max(0,numMF(inp.value)||0);
       /* v532: o DESCONTO foi o digitado por último — ele fica ao trocar a forma.
-         v533: em R$, o número é o que o cliente deixa de pagar (o mesmo da linha de baixo) */
-      if(it.descontoTipo==="pct"){it.desconto=Math.min(100,dg);marcarDescontoDigitado(it);}
-      else aplicarDescontoFinalDigitado(it,dg);
+         v533: em R$, o número é o que o cliente deixa de pagar (o mesmo da linha de baixo)
+         v722: em R$ ou %, sempre sobre o PREÇO DE PARTIDA (o valor final que estava na tela) */
+      var sel=tb.querySelector('[data-vdt="'+inp.getAttribute("data-vd")+'"]');
+      var pct=sel?(sel.value==="pct"):(tipoDescontoTela(it)==="pct");
+      definirDescontoDoItem(it,dg,pct);
       calcular();
     };
   });
@@ -25841,8 +25952,14 @@ function calcular(){
     sel.onchange=function(){
       var it=itens[+sel.getAttribute("data-vdt")];if(!it)return;
       var noCampo=numMF((tb.querySelector('[data-vd="'+sel.getAttribute("data-vdt")+'"]')||{}).value||0)||0;
-      if(sel.value==="pct"){it.descontoTipo="pct";it.descontoFinalDig=null;it.desconto=Math.min(100,noCampo);marcarDescontoDigitado(it);}
-      else aplicarDescontoFinalDigitado(it,noCampo);
+      /* v722: o número do campo passa a valer no tipo novo, sobre o preço de partida */
+      it.tipoDescTela=sel.value==="pct"?"pct":"rs";
+      var pctN=sel.value==="pct";
+      if(pctN&&noCampo>100){
+        /* R$ 300 virando "300%": o desconto sai (volta à partida) e o tipo escolhido fica */
+        definirDescontoDoItem(it,0,true);it.tipoDescTela="pct";
+        toast("Desconto em %: digite o percentual (até 100%). O desconto anterior foi retirado.");
+      }else definirDescontoDoItem(it,noCampo,pctN);
       calcular();
     };
   });
@@ -26202,7 +26319,7 @@ function abrirRevisaoPedido(){
         '</span><span class="tf-min'+(fx.abaixo?" tf-ruim":"")+'">70% '+BRL(precoPelaForma(pisoMinimo(p),1,T))+
         '</span></div>')+
       '</td><td class="num" data-r="Desconto">'+(dRS&&itemTrocaSim(i)?'<div class="t-sub">Desconto de troca</div>':"")+(dRS?("− "+BRL(dRS)+
-        (i.descontoTipo==="pct"?('<div class="t-sub">'+brMF(+i.desconto||0)+"%</div>"):"")):"—")+
+        (tipoDescontoTela(i)==="pct"?('<div class="t-sub">'+brMF(descontoNoCampo(i))+"%</div>"):"")):"—")+
       '</td><td class="num" data-r="Preço final"><b>'+BRL(+i.valor||0)+"</b>"+
       ((i.qtd||1)>1?('<div class="t-sub">total '+BRL(centavos((+i.valor||0)*(i.qtd||1)))+"</div>"):"")+
       (ajR?'<div class="t-sub rv-digaj">'+esc(textoAjusteDig(ajR))+"</div>":"")+
@@ -79160,6 +79277,7 @@ function ligarPedDet(){
       /* v637: o campo é o valor FINAL (o que o cliente paga) e ele fica fixo; o desconto se ajusta */
       else if(i.valorBase!=null){var vF=Math.max(0,numMF(el.value)||0);
         noPedidoAberto(pedRasc,function(){i.digitou="final";i.finalDigitado=vF;marcarDigForma(i,vF);if(assinFormasItem)assinFormasItem.delete(i);
+          i.precoPartida=centavos(vF);i.partidaDig=null;i.descontoFinalDig=null;i.descontoPctDig=null;   /* v722 */
           aplicarFinalDigitado(i,vF);i.precoAuto=false;});}
       else i.valor=numMF(el.value);
       recomporFormasPedido(pedRasc,p);
