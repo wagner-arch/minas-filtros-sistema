@@ -32,9 +32,24 @@ class ServicoLocalizacao : Service() {
     /* EM DESLOCAMENTO O RITMO MUDOU (20/10, pedido dele depois de ver o trajeto do Thiago
        cortando quarteirao): era 1 ponto por minuto, e de carro isso pula esquina inteira.
        Agora e 1 a cada 15 segundos OU a cada 30 metros andados, o que vier primeiro.
-       PARADO continua como estava: 1 a cada 5 minutos, para nao gastar bateria a toa. */
+       PARADO era 1 a cada 5 minutos; na 2.3 passou a 1 a cada 2 minutos (logo abaixo). */
     const val PASSO_ANDANDO = 15_000L  /* 1 ponto a cada 15 segundos em deslocamento */
-    const val PASSO_PARADO = 300_000L  /* 1 a cada 5 minutos parado: economiza banco e bateria */
+    /* PARADO FICOU MAIS FINO (22/12, versão 2.3, pedido dele): era 1 ponto a cada 5
+       minutos, e com isso a hora de chegada e a de saída da casa do cliente só davam
+       para dizer "no máximo 5 minutos de erro" — num atendimento de 20 minutos isso é
+       metade da visita. Agora é 1 a cada 2 minutos. Medido no banco dele em 22/12: o
+       ritmo parado era de ~100 pontos por pessoa por dia e passa a ~250 (+150), e o
+       envio continua muito abaixo do teto de 30 por minuto da `rastro_chaves`. */
+    const val PASSO_PARADO = 120_000L  /* 1 a cada 2 minutos parado */
+    /* ...E MAIS PRECISO NO COMEÇO DA PARADA (22/12, versão 2.3, pedido dele): o modo
+       econômico (antena e Wi-Fi) erra muito. Medido nos pontos reais dos últimos 14
+       dias: parado, a precisão MEDIANA era de 100 metros (90% em 100 m); andando, com
+       o GPS de verdade, a mediana é de 14,5 metros. Então os primeiros 20 minutos de
+       cada parada — que são os que dizem ONDE a pessoa parou — vão com o GPS ligado.
+       Passados os 20 minutos no mesmo raio, volta ao econômico, mantendo 1 ponto a
+       cada 2 minutos: almoço, loja e o celular esquecido na mesa não gastam bateria à
+       toa. Andou e saiu do raio, a parada termina e a próxima recomeça os 20 minutos. */
+    const val MIN_PRECISO = 20         /* minutos de GPS no começo de cada parada */
     const val METROS_ANDANDO = 30.0    /* ...ou a cada 30 metros, o que vier primeiro */
     /* O ENVIO VAI EM LOTE (20/10): gravar 4x mais pontos NAO pode custar 4x mais internet.
        Cada POST sozinho carrega ~1,2 KB de cabecalho (credencial, chave, tipo) para 230
@@ -48,7 +63,8 @@ class ServicoLocalizacao : Service() {
   private var pedido: LocationCallback? = null
   private var ultimoGravado = 0L
   private var paradaId: Long? = null
-  /* o modo de pedido que esta valendo agora: "andando" (GPS) ou "parado" (economico) */
+  /* o modo de pedido que esta valendo agora: "andando" (GPS), "paradoPreciso" (GPS nos
+     primeiros minutos da parada, 2.3) ou "parado" (economico) */
   private var modoAtual = ""
   /* o ultimo ponto GRAVADO, para medir os 30 metros */
   private var ultLat = 0.0
@@ -151,7 +167,7 @@ class ServicoLocalizacao : Service() {
        nenhum nos registros do Supabase. E era uma contradicao com a propria regra da casa:
        o que interessa achar e justamente a PARADA de 10 minutos.
        Quem controla o ritmo e o `ultimoGravado` la embaixo (1 ponto por minuto andando,
-       1 a cada 5 minutos parado) — a trava por distancia nao tem o que fazer aqui. */
+       1 a cada 2 minutos parado, desde a 2.3) — a trava por distancia nao tem o que fazer aqui. */
     pedido = object : LocationCallback() {
       override fun onLocationResult(r: LocationResult) {
         r.lastLocation?.let { tratar(it) }
@@ -187,7 +203,10 @@ class ServicoLocalizacao : Service() {
      ANDANDO: `PRIORITY_HIGH_ACCURACY`, o GPS de verdade. E ele que da precisao de 5 a 15
      metros e preenche a VELOCIDADE — com a antena, medido no banco dele em 20/10, a
      precisao media era de 96 metros no Renan e a velocidade vinha 0,0 em quase todo ponto.
-     PARADO: volta ao modo economico, porque parado nao ha caminho para desenhar.
+     PARADO (mudou na 2.3): os primeiros 20 minutos de cada parada tambem vao com o GPS,
+     porque e a chegada e a saida da casa do cliente que precisam de metro, nao de
+     quarteirao; passados os 20 minutos no mesmo raio volta ao modo economico, porque dali
+     em diante nao ha mais nada a descobrir sobre o lugar.
      NAO existe `setMinUpdateDistanceMeters` em lugar nenhum: foi ele que, ate a versao
      1.1, impediu QUALQUER localizacao de chegar com o aparelho parado (v363). Os 30 metros
      do pedido dele sao conferidos aqui embaixo, no nosso proprio codigo, onde a regra da
@@ -214,8 +233,15 @@ class ServicoLocalizacao : Service() {
     val cl = cliente ?: return
     val lin = linha ?: return
     val andando = modo == "andando"
+    /* TRÊS MODOS DESDE A 2.3 (22/12):
+       "andando"        — GPS, 1 a cada 15 s (não mudou);
+       "paradoPreciso"  — GPS, 1 a cada 2 min: os primeiros 20 minutos de cada parada;
+       "parado"         — econômico, 1 a cada 2 min: a parada que passou dos 20 minutos.
+       Continua SEM `setMinUpdateDistanceMeters` em lugar nenhum: foi ele que, até a
+       versão 1.1, impediu qualquer localização de chegar com o aparelho parado (v363). */
+    val comGps = andando || modo == "paradoPreciso"
     val req = LocationRequest.Builder(
-        if (andando) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY,
+        if (comGps) Priority.PRIORITY_HIGH_ACCURACY else Priority.PRIORITY_BALANCED_POWER_ACCURACY,
         if (andando) PASSO_ANDANDO else PASSO_PARADO)
       .setMinUpdateIntervalMillis(if (andando) 5_000L else 60_000L)
       .setWaitForAccurateLocation(false)
@@ -260,6 +286,8 @@ class ServicoLocalizacao : Service() {
     val agora = System.currentTimeMillis()
     val p = Guardado.paradaSalva(ctx)
     var parado = false
+    /* ha quantos minutos esta parada comecou: e ela que decide se o GPS fica ligado (2.3) */
+    var minParado = 0
     /* PARADA QUE ATRAVESSA O DIA (20/10): o celular que fica na mesa a noite inteira
        mantinha a MESMA parada aberta — a do Renan comecou 19/10 as 16:00 e nunca
        fechou, porque so fecha quando o aparelho SAI do raio. Parada de mais de 12
@@ -290,6 +318,7 @@ class ServicoLocalizacao : Service() {
       if (d <= RAIO_PARADA) {
         parado = true
         val min = ((agora - p.getLong("desde")) / 60000L).toInt()
+        minParado = min
         /* passou dos 10 minutos: abre a parada no banco (uma vez) */
         if (min >= MIN_PARADA && p.isNull("id")) {
           val id = Banco.abrirParada(ctx, JSONObject()
@@ -318,8 +347,11 @@ class ServicoLocalizacao : Service() {
       }
     }
 
-    /* o modo do GPS acompanha a situacao: andando pede alta precisao, parado economiza */
-    pedirLocalizacao(if (parado) "parado" else "andando")
+    /* o modo do GPS acompanha a situacao: andando pede alta precisao; parado, o GPS
+       fica ligado nos primeiros MIN_PRECISO minutos da parada e depois economiza (2.3) */
+    pedirLocalizacao(if (!parado) "andando"
+                     else if (minParado < MIN_PRECISO) "paradoPreciso"
+                     else "parado")
 
     /* LEMBRETE DE BATER O PONTO (21/10, regra dele): UMA vez por dia, quando a pessoa
        COMECA A SE MOVIMENTAR num dia util sem ter batido a entrada. E mudo (canal
@@ -327,7 +359,7 @@ class ServicoLocalizacao : Service() {
        volta naquele dia — nao pode atrapalhar quem esta trabalhando. */
     /* o lembrete mudo de 21/10 saiu (05/11): o lembrete de ponto agora vem do servidor, com som */
 
-    /* RITMO: parado, 1 a cada 5 minutos. Andando, 1 a cada 15 segundos OU a cada 30
+    /* RITMO: parado, 1 a cada 2 minutos (2.3). Andando, 1 a cada 15 segundos OU a cada 30
        metros andados, o que vier primeiro — e a regra que ele pediu, conferida aqui e
        nao por `setMinUpdateDistanceMeters`, que desligaria o caso parado (v363). */
     val passo = if (parado) PASSO_PARADO else PASSO_ANDANDO
@@ -349,8 +381,21 @@ class ServicoLocalizacao : Service() {
       .put("bateria", bateria())
       .put("parado", parado)
 
+    /* A VERSAO DO APLICATIVO VIAJA COM O PONTO (2.3, pedido dele): e assim que a tela
+       "Quem ja atualizou o aplicativo" sabe quem esta na versao nova, sem nenhuma mudanca
+       de seguranca — a funcao `rastro_gravar` recebe o ponto inteiro e IGNORA o que nao
+       conhece, entao o campo pode vir antes mesmo de o banco saber guarda-lo; aplicado o
+       SQL novo, ela passa a gravar a versao na chave do aparelho.
+       SO COM CHAVE, e isto importa: sem chave o ponto vai pelo caminho antigo, um POST
+       direto na tabela `rastro_pontos`, e ali uma coluna que nao existe faz o banco
+       RECUSAR o ponto inteiro. Entao, sem chave, o campo nem sai. */
+    try {
+      if (Guardado.chaveRastro(ctx).isNotEmpty())
+        ponto.put("app", Atualizador.nomeInstalado(ctx))
+    } catch (e: Exception) { }
+
     /* O LOTE (20/10): andando, o ponto espera ate 1 minuto (ou ate juntar 6) antes de ir
-       ao banco. PARADO, vai na hora — ali o ritmo ja e de 5 em 5 minutos e segurar o ponto
+       ao banco. PARADO, vai na hora — ali o ritmo ja e de 2 em 2 minutos e segurar o ponto
        so atrasaria o aviso de parada. E o lote tem HORA MARCADA para partir (22/10, ver
        `marcarDespejo`): passado o minuto ele vai sozinho, mesmo que nao chegue ponto novo;
        e no `onDestroy` o que sobrar e despejado na fila do celular. */
@@ -397,7 +442,7 @@ class ServicoLocalizacao : Service() {
      20 e 22/10: 58 dos 489 pontos do Guilherme chegaram atrasados, um deles 20 MINUTOS
      depois de ter sido medido — ele viaja para Pitangui e o sinal cai na estrada. O
      motivo e que a fila so era mandada junto do PROXIMO envio que der certo, e parado
-     o proximo ponto leva 5 minutos. Uma tentativa a mais, um minuto depois, fecha quase
+     o proximo ponto leva minutos. Uma tentativa a mais, um minuto depois, fecha quase
      todos esses casos; falhando tambem ela, o proximo ponto ou o vigia resolvem — nao
      ha laco de tentativas aqui de proposito. */
   private fun tentarFilaDepois() {
@@ -449,8 +494,14 @@ class ServicoLocalizacao : Service() {
          no celular, sem abrir nada e sem olhar o banco. */
       Guardado.contarEnvio(ctx, agora)
       val rec = Guardado.recusados(ctx)
+      /* O AVISO FIXO DIZ SE O GPS ESTA LIGADO NA PARADA (2.3): "parado (GPS)" nos
+         primeiros 20 minutos, "parado" depois. E assim que se confere no proprio
+         celular, sem abrir nada, que a parada esta sendo medida com precisao. */
+      val comoEsta = if (!parado) " · em deslocamento"
+                     else if (modoAtual == "paradoPreciso") " · parado (GPS)"
+                     else " · parado"
       atualizarAviso("Último registro às " + hora(agora) + " · " +
-        Guardado.enviadosHoje(ctx) + " hoje" + (if (parado) " · parado" else " · em deslocamento") +
+        Guardado.enviadosHoje(ctx) + " hoje" + comoEsta +
         (if (rec > 0) " · " + rec + " recusado(s)" else ""))
     }
   }
