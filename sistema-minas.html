@@ -9649,7 +9649,7 @@ img{max-width:100%}
 <div class="modal" id="aparModal" hidden>
   <div class="box" style="width:min(900px,100%)">
     <h3>Aparelhos que gravam a localização</h3>
-    <div class="sub">Cada celular tem uma chave própria, ligada ao colaborador. Celular perdido ou roubado: revogue aqui — ele para de gravar na hora.</div>
+    <div class="sub">Cada celular tem uma chave própria, ligada ao colaborador, e a lista mostra <b>quem já atualizou o aplicativo</b>. Celular perdido ou roubado: revogue aqui — ele para de gravar na hora. Só os aparelhos da empresa aberta.</div>
     <div id="ap_corpo" style="max-height:44vh;overflow:auto;margin:12px 0"></div>
     <p class="sect-t" style="margin:16px 0 6px">Pontos recusados</p>
     <div class="help" style="margin:0 0 8px">O que o banco não aceitou, com o motivo. Nada some calado.</div>
@@ -11522,7 +11522,7 @@ img{max-width:100%}
 <script src="https://cdnjs.cloudflare.com/ajax/libs/qrcodejs/1.0.0/qrcode.min.js"></script>
 <!-- banco de dados do teste real (v133, 17/09): Supabase + adaptador que imita o banco antigo -->
 <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.116.0/dist/umd/supabase.js"></script>
-<script src="supabase/adapter.js?v=706"></script>
+<script src="supabase/adapter.js?v=723"></script>
 <script>
 (function(){
 "use strict";
@@ -93876,7 +93876,29 @@ function diaUtil(iso){
    Celular perdido ou roubado: o Administrador revoga a chave aqui e aquele aparelho
    para de gravar na hora. A lista mostra o colaborador, o aparelho, quando a chave
    nasceu e qual foi o último ponto recebido. Só o Administrador revoga. */
-var apChaves=[],apRecusados=[],apLendo=false;
+var apChaves=[],apRecusados=[],apLendo=false,apVersaoNoAr="";
+/* QUEM JÁ ATUALIZOU O APLICATIVO (22/12, pedido dele) — a versão que ESTÁ NO AR, lida do
+   mesmo arquivo que o celular lê ao abrir. É contra ela que cada aparelho é comparado.
+   Lida uma vez por abertura da janela; não deu para ler, a coluna fica sem comparação. */
+async function versaoAppNoAr(){
+  try{
+    var r=await fetch(APP_VERSAO_ARQ+"?t="+Date.now(),{cache:"no-store"});
+    if(!r.ok)return "";
+    var j=await r.json();
+    return String(j.versionName||"");
+  }catch(e){return "";}
+}
+/* a situação de cada aparelho, na ordem que ele pediu: quem não manda ponto há mais de um
+   dia é o caso mais grave e aparece primeiro, mesmo estando na versão nova. */
+function situacaoAparelho(k,noAr){
+  var ult=k.ultimo_ponto_em?Date.parse(k.ultimo_ponto_em):0;
+  if(!ult)return {t:"sem ponto nenhum ainda",c:"p-crit"};
+  if(Date.now()-ult>86400000)return {t:"sem ponto há mais de 1 dia",c:"p-crit"};
+  var v=String(k.app_versao||"");
+  if(!noAr)return {t:v?("versão "+v):"versão não informada",c:"p-mut"};
+  if(!v)return {t:"versão antiga",c:"p-warn"};
+  return v===noAr?{t:"atualizado",c:"p-ok"}:{t:"versão antiga",c:"p-warn"};
+}
 function abrirAparelhosRastro(){
   if(!recebeAvisoRastreio()){toast("Esta lista é de quem vê o rastreio.");return;}
   $("aparModal").hidden=false;
@@ -93889,7 +93911,12 @@ async function renderAparelhosRastro(){
   apLendo=true;
   c.innerHTML='<div class="note">Lendo…</div>';r.innerHTML="";
   try{
-    apChaves=await db.rastro.chavesAtivas();
+    apVersaoNoAr=await versaoAppNoAr();
+    /* SE O ADAPTADOR FOR ANTIGO (22/12): navegador com o adapter.js velho em memória
+       não tem o aparelhos(); aí a lista sai como sempre saiu, sem a coluna da versão,
+       em vez de a janela inteira parar de abrir. */
+    if(typeof db.rastro.aparelhos==="function")apChaves=await db.rastro.aparelhos();
+    else{apChaves=await db.rastro.chavesAtivas();try{apChaves.semVersao=true;}catch(e2){}}
     apRecusados=await db.rastro.recusados(200);
   }catch(e){
     apLendo=false;
@@ -93897,20 +93924,37 @@ async function renderAparelhosRastro(){
     return;
   }
   apLendo=false;
-  c.innerHTML=apChaves.length
-    ? '<table class="tb"><thead><tr><th>Colaborador</th><th>Aparelho</th><th>Chave criada</th><th>Último ponto</th><th>Pontos</th><th></th></tr></thead><tbody>'+
-      apChaves.map(function(k){
+  desenharAparelhosRastro();
+}
+/* O DESENHO, SEPARADO DA LEITURA (22/12): e assim que o roteiro confere a lista
+   "quem ja atualizou o aplicativo" sem precisar do banco. */
+function desenharAparelhosRastro(){
+  var c=$("ap_corpo"),r=$("ap_recusados");
+  if(!c||!r)return;
+  /* SÓ A EMPRESA ABERTA (22/12, regra dele): a empresa é a do CADASTRO do colaborador.
+     Quem não tem empresa marcada aparece nas duas — é o caso de quem responde pelas duas. */
+  var daEmpresa=apChaves.filter(function(k){return !k.loja||k.loja===lojaAtual;});
+  var semVersao=!!apChaves.semVersao;
+  c.innerHTML=daEmpresa.length
+    ? (apVersaoNoAr?'<div class="help" style="margin:0 0 8px">Versão no ar: <b>'+esc(apVersaoNoAr)+
+        "</b>. Quem está nela aparece como atualizado.</div>":"")+
+      (semVersao?'<div class="note" style="margin:0 0 8px">A coluna <b>Versão</b> ainda não aparece: falta aplicar no banco o <b>supabase/rastro-app-versao.sql</b>.</div>':"")+
+      /* no celular a tabela ROLA DE LADO em vez de amassar as sete colunas (22/12) */
+      '<table class="tb" style="min-width:680px"><thead><tr><th>Colaborador</th><th>Aparelho</th><th>Versão</th><th>Último ponto</th><th>Situação</th><th>Pontos</th><th></th></tr></thead><tbody>'+
+      daEmpresa.map(function(k){
         var ult=k.ultimo_ponto_em?(dataBR(String(k.ultimo_ponto_em).slice(0,10))+" "+horaDoISO(k.ultimo_ponto_em)):"nenhum ainda";
+        var sit=situacaoAparelho(k,apVersaoNoAr);
         return "<tr><td><b>"+esc(k.colaborador||"—")+"</b>"+(k.loja?'<div class="t-sub">'+esc(nomeLojaId(k.loja))+"</div>":"")+"</td>"+
           "<td>"+esc(k.modelo||"—")+'<div class="t-sub">'+esc(k.aparelho||"")+"</div></td>"+
-          "<td>"+esc(dataBR(String(k.criada_em).slice(0,10)))+"</td>"+
-          "<td>"+esc(ult)+"</td>"+
+          "<td>"+esc(k.app_versao||"—")+(k.app_versao_em?'<div class="t-sub">desde '+esc(dataBR(String(k.app_versao_em).slice(0,10)))+"</div>":"")+"</td>"+
+          "<td>"+esc(ult)+'<div class="t-sub">chave de '+esc(dataBR(String(k.criada_em).slice(0,10)))+"</div></td>"+
+          '<td><span class="pill '+esc(sit.c)+'">'+esc(sit.t)+"</span></td>"+
           '<td style="text-align:right">'+(k.pontos_gravados||0)+"</td>"+
           '<td style="text-align:right">'+(ehAdministrador()
             ? '<button class="btn sm ghost" type="button" data-rev="'+esc(k.id)+'" data-quem="'+esc(k.colaborador||"")+'">Revogar</button>'
             : "")+"</td></tr>";
       }).join("")+"</tbody></table>"
-    : '<div class="note">Nenhum aparelho com chave ativa. A chave nasce quando a pessoa entra no sistema pelo aplicativo.</div>';
+    : '<div class="note">Nenhum aparelho com chave ativa nesta empresa. A chave nasce quando a pessoa entra no sistema pelo aplicativo.</div>';
   Array.prototype.forEach.call(c.querySelectorAll("[data-rev]"),function(b){
     b.onclick=function(){revogarAparelhoRastro(b.getAttribute("data-rev"),b.getAttribute("data-quem"));};
   });
@@ -93937,7 +93981,13 @@ async function revogarAparelhoRastro(id,quem){
 window.__conferirRastreioDesligadoMF=function(){return conferirRastreioDesligado();};
 window.__aparelhosRastroMF={abrir:function(){return abrirAparelhosRastro();},
   render:function(){return renderAparelhosRastro();},
-  chaves:function(){return apChaves;},recusados:function(){return apRecusados;}};
+  chaves:function(){return apChaves;},recusados:function(){return apRecusados;},
+  /* 22/12: a conferência da lista "quem já atualizou o aplicativo" */
+  situacao:function(k,noAr){return situacaoAparelho(k,noAr);},
+  versaoNoAr:function(){return apVersaoNoAr;},
+  porVersaoNoAr:function(v){apVersaoNoAr=v||"";return apVersaoNoAr;},
+  /* desenha uma lista de ensaio, sem ir ao banco */
+  desenhar:function(lista,noAr){apChaves=lista||[];apVersaoNoAr=noAr||"";apRecusados=[];desenharAparelhosRastro();return ($("ap_corpo")||{}).innerHTML||"";}};
 
 /* ---------- resumo do fim do dia (18h30) ---------- */
 function horaAgoraHM(){

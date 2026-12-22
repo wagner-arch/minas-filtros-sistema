@@ -2153,6 +2153,21 @@
         var r = await naFila(function () { return rpc("rastro_chaves_ativas"); });
         return conferir(r, "ler os aparelhos com chave").data || [];
       },
+      /* A MESMA LISTA, COM A VERSÃO DO APLICATIVO (22/12, v722): a função nova
+         `rastro_aparelhos` traz `app_versao` e `app_versao_em` além do que a de antes já
+         trazia. ENQUANTO O SQL NÃO FOR APLICADO ela não existe no banco, e aí isto volta
+         sozinho para a lista de sempre — a tela abre igual, só sem a coluna da versão. */
+      aparelhos: async function () {
+        try {
+          var r = await naFila(function () { return rpc("rastro_aparelhos"); });
+          return conferir(r, "ler os aparelhos").data || [];
+        } catch (e) {
+          var v = await naFila(function () { return rpc("rastro_chaves_ativas"); });
+          var lista = conferir(v, "ler os aparelhos com chave").data || [];
+          try { lista.semVersao = true; } catch (e2) { }
+          return lista;
+        }
+      },
       /* os pontos que a função recusou, com o motivo: nada some calado */
       recusados: async function (quantos) {
         var r = await naFila(function () {
