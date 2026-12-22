@@ -32527,7 +32527,7 @@ async function ajustarVencSaldoEnc(p){
 /* ---------- comissão do restante, quando o saldo é pago ---------- */
 function ajustesSaldoEnc(c,quem){
   return (ajustes||[]).filter(function(a){
-    return a&&a.encSaldo&&a.loja===lojaAtual&&a.comp===c&&(!quem||a.colaborador===quem);});
+    return a&&a.encSaldo&&a.loja===lojaAtual&&compDoAjuste(a)===c&&(!quem||a.colaborador===quem);});
 }
 /* o quanto da comissão já entrou depois da aprovação (0 a 1) */
 function fracaoSaldoLancada(p){
@@ -36057,12 +36057,16 @@ async function cancelarPedido__corpo(p,motivo){
     /* venda de mês já fechado: o mês fechado não muda — a venda continua lá e o desconto entra
        como acerto no mês aberto (09/11). v671: a cobrança da contagem nunca contou comissão,
        então não gera acerto nenhum. */
-    var cFech=(p.aprovado&&!ehTeste(p)&&!pedidoDescontoFolha(p))?compComissao(p):"";
-    if(cFech&&cFech!==compAtual()&&mesFechado(p.loja,cFech)&&!p.cancelAjustado){
+    /* v720 (regra dele, 21/12): a venda da FOTO de um mês fechado — também a reaberta, que não está
+       mais aprovada — fica no mês fechado e leva um acerto negativo de TUDO o que ainda conta dela
+       (a foto mais os acertos que já teve), pela mesma conta da folha */
+    var antFechC=retratoAntesFech(p);
+    if(!p.cancelAjustado&&(fotoDaVenda(p)||(antFechC.c&&antFechC.c!==compAtual()&&mesFechado(p.loja,antFechC.c)))){
       try{
-        await gerarAjustes(p,{base:valorComissaoPedido(p),pontos:+p.pontos||0},{base:0,pontos:0},"Pedido "+p.numero+" cancelado");
+        await acertarMesFechado(p,"Pedido "+p.numero+" cancelado",antFechC,true);
         p.cancelAjustado=true;
-      }catch(eAj){console.warn("acerto do cancelamento",eAj);}
+      }catch(eAj){console.warn("acerto do cancelamento",eAj);
+        toast("Atenção: o acerto do mês fechado do pedido "+p.numero+" não foi gravado ("+motivoBanco(eAj)+").");}
     }
     p.status="Cancelada";p.encerrada=false;p.reabertura=null;
     /* v584: pedido cancelado devolve as indicações ao saldo do cliente */
@@ -47172,21 +47176,9 @@ function contaComExc100(p,itens,formas){
 function itens70Ped(p,itens,formas){return contaSemExc100(p,itens,formas).linhas.filter(function(l){return itemSobePorExc(l.fx);});}
 /* mês da comissão já fechado: nem liberar nem retirar. Sem fechamento no sistema, libera. */
 /* MÊS FECHADO NUNCA MUDA (regra dele, 21/12). A exceção liberada com o mês aberto vale para aquele
-   mês. Se a venda for reaberta e alterada depois que o mês fechou, o acerto no mês corrente
-   (gerarAjustes) compara os DOIS LADOS SEM a exceção: só a mudança de verdade dos itens vira acerto —
-   a exceção não entra nem sai por ali. Fora do mês fechado, nada muda (o próprio mês se recalcula). */
-function exc100NoMesFechado(p){
-  if(!p||!exc100Vale(p))return null;
-  var c=compComissao(p)||comp(p.data);
-  if(!c||!mesFechado(p.loja,c))return null;
-  var s=contaSemExc100(p);   /* os itens de ANTES da alteração, sem a exceção */
-  return {base:s.base,pontos:s.pontos};
-}
-function acertoSemExc100(p,ant100,antes,depois){
-  if(!ant100)return {antes:antes,depois:depois};
-  var s=contaSemExc100(p);   /* os itens de DEPOIS da alteração, sem a exceção */
-  return {antes:Object.assign({},antes,{base:ant100.base,pontos:ant100.pontos}),depois:{base:s.base,pontos:s.pontos}};
-}
+   mês e entra na FOTO do fechamento. O acerto de uma venda alterada depois que o mês fechou usa a
+   conta da folha (acertarMesFechado: o depreciado inteiro), que a exceção não muda — a exceção não
+   entra nem sai por ali. (v720: as funções exc100NoMesFechado/acertoSemExc100 da v716 saíram.) */
 function bloqueioMesExc100(p){
   var d=dataContaVenda(p);
   if(d&&mesFechado(p.loja,comp(d)))return "A comissão deste mês já foi fechada";
@@ -58637,13 +58629,16 @@ async function gerarDemo(){
 
   /* --- mês anterior fechado + ajuste retroativo --- */
   var mAnt=iso(new Date(d.getFullYear(),d.getMonth()-1,1)).slice(0,7);
+  /* v720: o fechamento da demonstração fica SEM a foto (como os de antes): os roteiros contam com o
+     mês passado refeito na hora; a foto é testada no roteiro próprio (rot-fin-mesfechado) */
   var fe={id:lojaAtual+"-"+mAnt,demo:true,loja:L,comp:mAnt,quando:ini,por:"Erico"};
   if(!mesFechado(L,mAnt)){fechamentos.push(fe);await grava("fechamentos",fe);}
   var ajs=[
     {quem:"Carol",papel:"Vendedor",valor:-384.20,pontos:-4},
     {quem:"Guilherme Guimarães",papel:"Instalador",valor:-128.07,pontos:-1.3},
-    {quem:"Jaqueline Nunes",papel:"Prospector",valor:96.40,pontos:0.8}
-  ];
+    {quem:"Jaqueline Nunes",papel:"Prospector",valor:-128.07,pontos:-1.3}
+  ];   /* v720: o mesmo item corrigido para baixo vale para os três (60/20/20 de −640,33 e −6,7 pontos); antes a
+          prospectora saía positiva sem ninguém trocar de papel (o Wagner estranhou, 22/12) */
   for(var aj=0;aj<ajs.length;aj++){
     var a2={id:uid(),demo:true,loja:L,comp:compAtual(),colaborador:ajs[aj].quem,papel:ajs[aj].papel,
       valor:ajs[aj].valor,pontos:ajs[aj].pontos,pedido:v1.numero,pedidoId:v1.id,
@@ -60949,7 +60944,8 @@ function papeisDaPessoaNaVenda(p,nome){
 }
 window.__divisaoVendaMF=function(p){return divisaoDaVenda(p);};
 function posicoesNaVenda(p,quem,comissao){
-  var dep=comissao?valorComissaoPedido(p):valorDepreciadoPedido(p),out=[];
+  if(comissao)return posicoesDaConta(contaDaVendaViva(p),quem);   /* v720: a mesma conta da folha */
+  var dep=valorDepreciadoPedido(p),out=[];
   divisaoDaVenda(p).partes.forEach(function(x){
     if(x.quem!==quem)return;
     out.push({n:x.n,pct:x.pct,v:dep*x.f});
@@ -60957,11 +60953,13 @@ function posicoesNaVenda(p,quem,comissao){
   return out;
 }
 function extratoRemuneracao(quem,c){
-  var vendas=pedidos.filter(function(p){return p.loja===lojaAtual&&compComissao(p)===c&&vendaContaNoMes(p);})
-    .map(function(p){return {p:p,pos:posicoesNaVenda(p,quem,true)};})
+  /* v720: as vendas do mês pela FOTO (mês fechado) ou pelos pedidos (mês aberto) — a mesma conta
+     do fechamento, do acerto e do cancelamento (contaDaVendaViva) */
+  var vendas=vendasDoMes(lojaAtual,c)
+    .map(function(v){return {p:v.p,pos:posicoesDaConta(v.ct,quem),dp:v.ct.dp,exc:v.exc,fora:v.fora,mudou:!!v.mudou,foto:!!v.e};})
     .filter(function(x){return x.pos.length;})
     .sort(function(a,b){return String(a.p.data).localeCompare(String(b.p.data));});
-  var aj=ajustes.filter(function(a){return a.loja===lojaAtual&&a.comp===c&&a.colaborador===quem;});
+  var aj=ajustesDoMes(lojaAtual,c).filter(function(a){return a.colaborador===quem;});
   var fat=vendas.reduce(function(s,x){return s+x.pos.reduce(function(t,q){return t+q.v;},0);},0)+
     aj.reduce(function(s,a){return s+(+a.valor||0);},0);
   fat=Math.round(fat*100)/100;
@@ -61033,7 +61031,9 @@ function renderExtratoRem(){
       "<td>"+esc(produtoMaisCaro(v.p))+"</td>"+
       "<td>"+v.pos.map(function(q){return '<div style="margin:2px 0"><span class="pill p-acc">'+q.n+" "+q.pct+"%</span> "+BRL(q.v)+"</div>";}).join("")+
         (ehInstPrestador(v.p)?'<div class="t-sub">Instalação por '+esc(v.p.instalador)+": os 20% não vão para ninguém.</div>":"")+
-        (exc100Vale(v.p)?'<div class="t-sub"><b>'+esc(textoExc100(v.p))+"</b></div>":"")+"</td>"+
+        (v.exc?'<div class="t-sub"><b>'+esc(v.exc)+"</b></div>":"")+
+        (v.fora?'<div class="t-sub"><b>'+esc(textoForaDaFoto(v.fora))+"</b></div>":"")+
+        (v.mudou?'<div class="t-sub">'+esc(TXT_MUDOU_FOTO)+"</div>":"")+"</td>"+
       '<td class="num"><b>'+BRL(v.pos.reduce(function(t,q){return t+q.v;},0))+"</b></td></tr>";
   }).join("")+x.ajustes.map(function(a){
     return "<tr><td>"+esc(dataCurta(a.quando))+"</td><td>Ajuste · pedido "+esc(String(a.pedido))+
@@ -61113,7 +61113,7 @@ function htmlFolhaColab(quem,c){
     var parte=v.pos.reduce(function(t,q){return t+q.v;},0);
     return "<tr><td>"+esc(dataCurta(v.p.data))+"</td><td>"+esc(v.p.numero)+"</td><td>"+esc(v.p.cliente||"—")+"</td>"+
       "<td>"+esc(produtoMaisCaro(v.p))+'</td><td class="fp-pos">'+v.pos.map(function(q){return esc(q.n)+" "+q.pct+"%";}).join(" · ")+"</td>"+
-      '<td class="n">'+BRL(valorDepreciadoPedido(v.p))+'</td><td class="n"><b>'+BRL(parte)+"</b></td></tr>";
+      '<td class="n">'+BRL(v.dp)+'</td><td class="n"><b>'+BRL(parte)+"</b></td></tr>";
   }).join("")+x.ajustes.map(function(a){
     return "<tr><td>"+esc(dataCurta(String(a.quando||"").slice(0,10)))+"</td><td>"+esc(String(a.pedido||"—"))+"</td>"+
       '<td colspan="2">Ajuste — '+esc(a.motivo||"venda alterada depois do mês fechado")+"</td><td>"+esc(a.papel||"")+"</td>"+
@@ -62806,12 +62806,17 @@ function diasUteis(de,ate){
    produtos desses quadros, o campeão (das duas empresas) e o PDF. Como a data é uma só, a venda nunca
    conta em dois períodos. Mês fechado em Remunerações fica com a conta antiga (v682): só quem está no
    pedido, depreciado com o frete da loja. "fechado" = função (comp) -> true; sem ela, a empresa aberta. */
-function fechadoNaLoja(loja){return function(c){return mesFechado(loja,c);};}
+function fechadoNaLoja(loja){var fn=function(c){return mesFechado(loja,c);};fn.lista=fechamentos;return fn;}
 function vendaNaMetaFat(p,quem,de,ate,loja,fechado){
   if(!p)return false;
   loja=loja||lojaAtual;fechado=fechado||fechadoNaLoja(loja);
-  var dc=dataContaVenda(p);
-  if(ehTeste(p)||pedidoNaoEhVenda(p)||p.loja!==loja||!vendaContaNoMes(p)||!dc||dc<de||dc>ate)return false;
+  if(ehTeste(p)||pedidoNaoEhVenda(p)||p.loja!==loja)return false;
+  /* v720: venda da FOTO de um mês fechado: a data e quem está nela são os do fechamento */
+  var lista=fechado.lista||fechamentos,fv=fotoDaVenda(p,lista);
+  if(fv){var dcF=dataDaFoto(fv);if(dcF<de||dcF>ate)return false;
+    return !quem||posicoesDaConta(contaDaEntrada(fv.e),quem).length>0;}
+  var dc=dataQueConta(p,lista);
+  if(!vendaContaNoMes(p)||!dc||dc<de||dc>ate)return false;
   if(!quem)return true;
   if(fechado(comp(dc)))return p.vendedor===quem||p.prospector===quem||instaladorDaComissao(p)===quem;
   return entraNaVenda(p,quem);
@@ -62819,7 +62824,11 @@ function vendaNaMetaFat(p,quem,de,ate,loja,fechado){
 /* o valor da venda na meta: com uma pessoa, a parte dela (a conta da comissão); a equipe, a venda
    inteira, uma vez. Venda ainda sem aprovação (sem dataContaVenda) sai pela conta de hoje. */
 function valorVendaNaMeta(p,quem,fechado){
-  var dc=dataContaVenda(p),velha=!!dc&&(fechado||fechadoNaLoja(p.loja))(comp(dc));
+  /* v720: venda da FOTO de um mês fechado: o valor do fechamento */
+  var lista=(fechado&&fechado.lista)||fechamentos,fv=fotoDaVenda(p,lista);
+  if(fv){var ctF=contaDaEntrada(fv.e);
+    return quem?posicoesDaConta(ctF,quem).reduce(function(t,x){return t+x.v;},0):ctF.dep;}
+  var dc=dataQueConta(p,lista),velha=!!dc&&(fechado||fechadoNaLoja(p.loja))(comp(dc));
   if(!quem)return velha?valorDepreciadoPedido(p):valorComissaoPedido(p);
   return posicoesNaVenda(p,quem,!velha).reduce(function(t,x){return t+x.v;},0);
 }
@@ -62837,9 +62846,9 @@ function realizadoMetas(quem,de,ate){
     return !ehTeste(a)&&a.loja===lojaAtual&&(a.natureza==="atividade"||a.eraAtividade)&&
       (a.criadoEm||a.data)>=de&&(a.criadoEm||a.data)<=ate&&meu(criadorDaAtividade(a));});
   /* 09/11 (regra dele): a meta conta a venda APROVADA, pela data em que o cliente pagou — a mesma da comissão */
+  /* v720: as mesmas vendas da meta de faturamento (a foto no mês fechado) */
   var vds=pedidos.filter(function(p){
-    var dc=dataContaVenda(p);
-    return !ehTeste(p)&&!pedidoNaoEhVenda(p)&&p.loja===lojaAtual&&vendaContaNoMes(p)&&!!dc&&dc>=de&&dc<=ate&&
+    return vendaNaMetaFat(p,"",de,ate,lojaAtual)&&
       (!quem||p.vendedor===quem||p.prospector===quem||instaladorDaComissao(p)===quem);});
   var lAniv=listaMetaAniv(),lPos=metaTipos.posvenda||[];
   /* ===== FATURAMENTO DA META = A CONTA DA COMISSÃO (14/12, v682, decisão dele) =====
@@ -65124,13 +65133,14 @@ function campeaoJanela(tipo){
 function campeaoDaLista(lista,loja,quem,j,outra){
   var fat=0,n=0;
   function fechado(c){return outra?outra.fechamentos.some(function(f){return f&&f.loja===loja&&f.comp===c;}):mesFechado(loja,c);}
+  fechado.lista=outra?outra.fechamentos:fechamentos;   /* v720: a foto do fechamento da empresa certa */
   /* v705: a mesma conta da meta e do quadro "Aprovadas" (vendaNaMetaFat/valorVendaNaMeta) */
   lista.forEach(function(p){
     if(!vendaNaMetaFat(p,quem,j.de,j.ate,loja,fechado))return;
     var v=valorVendaNaMeta(p,quem,fechado);if(!(v>0))return;
     fat+=v;n++;});
   if(n>0&&!outra)fat=realizadoMetas(quem,j.de,j.ate).faturamento;
-  else if(n>0)fat+=outra.ajustes.filter(function(a){return a&&a.encSaldo&&a.loja===loja&&a.comp===comp(j.de)&&a.colaborador===quem;})
+  else if(n>0)fat+=outra.ajustes.filter(function(a){return a&&a.encSaldo&&a.loja===loja&&compDoAjuste(a,outra.fechamentos)===comp(j.de)&&a.colaborador===quem;})
     .reduce(function(t,x){return t+(+x.valor||0);},0);   /* o saldo de encomenda, como no ajustesSaldoEnc */
   return {fat:Math.round(fat*100)/100,n:n};
 }
@@ -65145,7 +65155,7 @@ async function campeaoPedidosOutra(loja,j){
   function docs(s){return ((s&&s.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;});}
   var r=await Promise.all([
     col("pedidos").get({loja:loja,lojaEstrita:true,de:diasAntesISO(j.de,120),ate:j.ate,campoData:"data"}),
-    col("fechamentos").get({loja:loja,lojaEstrita:true,de:j.de,ate:j.ate}),
+    col("fechamentos").get({loja:loja,lojaEstrita:true}),   /* v720: todos (a foto de cada mês fechado) */
     col("ajustes").get({loja:loja,lojaEstrita:true,de:j.de,ate:j.de})]);
   if(r[0]&&r[0].parouPorFalha)throw new Error("a leitura dos pedidos parou no meio");
   return {pedidos:docs(r[0]),fechamentos:docs(r[1]),ajustes:docs(r[2])};
@@ -67398,7 +67408,7 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
   }
   var descAut0=descontoDaAutorizacao(p);   /* antes de trocar os itens (v532) */
   var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
-  var ant100=exc100NoMesFechado(p);   /* exceção 100%: mês fechado, o acerto não leva a exceção */
+  var antFech=retratoAntesFech(p);   /* v720: o que a venda contava ANTES (só para mês fechado sem foto) */
   var assNova=assinaturaSoRedesenhada?"":assinaturaParaDoc();
   p.historico=(p.historico||[]);
   p.historico.push({quando:agoraCarimbo(),por:usuarioAtual,
@@ -67490,8 +67500,8 @@ async function aplicarEdicaoPedido(cli,r,solDesc){
     toast("A alteração não foi gravada — veja o aviso em vermelho.");
     return null;
   }
-  try{var ac100=acertoSemExc100(p,ant100,antes,{base:r.base,pontos:r.pontos});
-    await gerarAjustes(p,ac100.antes,ac100.depois,"Pedido "+p.numero+" editado");}catch(e){console.warn(e);}
+  try{await acertarMesFechado(p,"Pedido "+p.numero+" editado",antFech);}
+  catch(e){console.warn(e);toast("Atenção: o acerto do mês fechado do pedido "+p.numero+" não foi gravado ("+motivoBanco(e)+").");}
   try{await criarReqsDaVenda(p);}catch(eRv){console.warn("requisição da venda",eRv);}
   /* v515: renegociado sem a troca → a sucata volta ao cliente; com troca nova → a sucata entra */
   try{await ajustarSucataDoPedido(p,"pedido renegociado sem a troca");}catch(eSc){console.warn("sucata",eSc);}
@@ -68924,48 +68934,285 @@ async function gravarFechamento(f){if(db){try{await col("fechamentos").doc(f.id)
 async function gravarAjuste(a){if(db){try{await col("ajustes").doc(a.id).set(a);}catch(e){console.warn(e);}}}
 async function gravarFaixas(){if(!db)return;try{await db.doc("config/faixas_comissao").set({lista:FAIXAS_COM});}catch(e){console.warn(e);}}
 
-/* o coração da regra: venda alterada depois do mês fechado gera acerto no mês corrente */
-async function gerarAjustes(p,antes,depois,motivo){
-  var cOrigem=compComissao(p)||comp(p.data),cDestino=compAtual();
-  if(!mesFechado(p.loja,cOrigem))return [];   /* mês ainda aberto: o próprio mês se recalcula */
-  if(cOrigem===cDestino)return [];
-  var ra=rateio(p,antes.base,antes.pontos),rd=rateio(p,depois.base,depois.pontos);
+/* ===== MÊS FECHADO NUNCA MUDA: A FOTO DO FECHAMENTO (21/12/2026, v720, regra dele) =====
+   Antes o fechamento guardava só empresa, mês, quando e quem, e cada tela refazia o mês fechado na
+   hora pelos pedidos: a venda reaberta saía do mês (deixa de estar aprovada), voltava com o valor
+   NOVO na reaprovação (e a diferença ainda entrava como acerto: contava duas vezes) e, cancelada,
+   sumia sem acerto. Agora o clique "Fechar mês" grava no próprio registro do fechamento a FOTO de
+   cada venda que conta no mês (vendas) e a lista dos acertos do mês (ajustes). Faturamento,
+   Remuneração e folha, meta, quadro "Aprovadas", Modo apresentação e campeão (das duas empresas)
+   leem a foto quando o mês está fechado. Nada mais é gravado: só o próprio fechamento, no clique.
+   - Venda da foto conta SÓ pela foto (no mês dela) e pelos acertos lançados por ela.
+   - Alterada, aprovada de novo ou cancelada: a diferença entra como acerto no primeiro mês aberto
+     = o que ela conta hoje (cancelada: nada) − o que já conta (a foto + os acertos dela). Como é a
+     diferença do que já conta, aprovar de novo nunca conta duas vezes.
+   - Venda de mês fechado que NÃO está na foto (paga num mês já fechado e aprovada depois do
+     fechamento) e acerto com mês já fechado: entram no primeiro mês aberto, com o aviso.
+   - Mês fechado ANTES desta versão (sem foto): em 21/12/2026 não havia nenhum no banco. Se houver
+     (demonstração antiga, testes), segue a conta de antes, na hora, e o acerto compara antes e depois.
+   QUANTO A VENDA CONTA PARA CADA PESSOA É UMA FUNÇÃO SÓ (contaDaVendaViva → porPessoaDaConta): a
+   folha, a foto, o acerto e o cancelamento usam a mesma. Hoje é o depreciado inteiro sem o frete da
+   loja (valorComissaoPedido), sem a faixa de 70% — a pendência nº 1. Mudando aqui, muda em todos. */
+function contaDaVendaViva(p){
+  return {dep:valorComissaoPedido(p),dp:valorDepreciadoPedido(p),pt:+(p&&p.pontos)||0,
+    ps:divisaoDaVenda(p).partes.map(function(x){return [x.n,x.pct,String(x.quem||"")];})};
+}
+function contaDaEntrada(e){return {dep:+e.dep||0,dp:+(e.dp!=null?e.dp:e.dep)||0,pt:+e.pt||0,ps:e.ps||[]};}
+/* {nome: {valor, pontos, papeis}} — prestador não recebe: a parte dele não vai para ninguém (30/10) */
+function porPessoaDaConta(ct){
+  var m={};
+  (ct.ps||[]).forEach(function(x){
+    var nm=x[2],f=FATOR_DIV[x[1]]||0;
+    if(!nm||ehNomeDePrestador(nm))return;
+    if(!m[nm])m[nm]={valor:0,pontos:0,papeis:[]};
+    m[nm].valor+=ct.dep*f;m[nm].pontos+=ct.pt*f;m[nm].papeis.push(x[0]);
+  });
+  return m;
+}
+/* as posições de uma pessoa (papel, %, valor) — o que a Remuneração e o recibo da folha mostram */
+function posicoesDaConta(ct,quem){
+  var out=[];
+  (ct.ps||[]).forEach(function(x){if(x[2]===quem)out.push({n:x[0],pct:x[1],v:ct.dep*(FATOR_DIV[x[1]]||0)});});
+  return out;
+}
+function temFoto(f){return !!(f&&Array.isArray(f.vendas));}
+function fechamentoDe(loja,c,lista){
+  var l=lista||fechamentos;
+  for(var i=0;i<l.length;i++){var f=l[i];if(f&&f.loja===loja&&f.comp===c)return f;}
+  return null;
+}
+/* o índice pedido → foto, refeito só quando a lista de fechamentos muda */
+function indiceFotos(lista){
+  lista=lista||fechamentos;
+  var sig=String(lista.length);
+  for(var i=0;i<lista.length;i++){var f=lista[i];sig+="|"+(f&&f.id)+":"+(temFoto(f)?f.vendas.length:"-");}
+  if(lista.__fotoSig===sig&&lista.__fotoIdx)return lista.__fotoIdx;
+  var idx={};
+  lista.forEach(function(f){if(!temFoto(f))return;
+    f.vendas.forEach(function(e){if(e&&e.id)idx[f.loja+"|"+e.id]={comp:f.comp,e:e};});});
+  try{
+    Object.defineProperty(lista,"__fotoIdx",{value:idx,writable:true,configurable:true,enumerable:false});
+    Object.defineProperty(lista,"__fotoSig",{value:sig,writable:true,configurable:true,enumerable:false});
+  }catch(eI){}
+  return idx;
+}
+/* a venda está na foto de um mês fechado? {comp, e} */
+function fotoDaVenda(p,lista){
+  if(!p||!p.id)return null;
+  return indiceFotos(lista)[p.loja+"|"+p.id]||null;
+}
+function dataDaFoto(fv){return String((fv&&fv.e&&fv.e.dc)||(fv?fv.comp+"-01":""));}
+/* o primeiro mês aberto a partir de c */
+function mesAbertoDepois(loja,c,lista){
+  var x=c;
+  for(var i=0;i<60&&fechamentoDe(loja,x,lista);i++){
+    var pp=x.split("-"),d=new Date(+pp[0],+pp[1],1);
+    x=d.getFullYear()+"-"+String(d.getMonth()+1).padStart(2,"0");
+  }
+  return x;
+}
+/* o mês em que a venda conta: o da foto; paga num mês com foto sem ela, o primeiro aberto depois */
+function compQueConta(p,lista){
+  var fv=fotoDaVenda(p,lista);if(fv)return fv.comp;
+  var c=compComissao(p);if(!c)return "";
+  return temFoto(fechamentoDe(p.loja,c,lista))?mesAbertoDepois(p.loja,c,lista):c;
+}
+/* a data em que conta na meta (a da foto; a de fora da foto vai para o dia 1º do mês aberto) */
+function dataQueConta(p,lista){
+  var fv=fotoDaVenda(p,lista);if(fv)return dataDaFoto(fv);
+  var dc=dataContaVenda(p);if(!dc)return "";
+  var c=comp(dc);
+  return temFoto(fechamentoDe(p.loja,c,lista))?mesAbertoDepois(p.loja,c,lista)+"-01":dc;
+}
+/* paga num mês já fechado (com foto) e fora da foto: devolve esse mês; senão "" */
+function foraDaFoto(p,lista){
+  if(!p||fotoDaVenda(p,lista))return "";
+  var c=compComissao(p)||(p.pagoEm?(p.compConta||comp(String(p.pagoEm).slice(0,10))):"");
+  return (c&&temFoto(fechamentoDe(p.loja,c,lista)))?c:"";
+}
+function textoForaDaFoto(c){return "paga em "+rotuloComp(c)+", aprovada depois do fechamento";}
+var TXT_MUDOU_FOTO="Alterada depois do fechamento: aqui vale o valor do fechamento; a diferença entra como acerto no mês aberto.";
+/* a venda da foto mudou depois do fechamento? (só para o aviso da tela) */
+function vendaMudouDesdeFoto(p,e){
+  if(!p)return false;
+  if(p.status==="Cancelada"||p.cancelada||!pedidoAprovado(p))return true;
+  return Math.abs(contaDaVendaViva(p).dep-(+e.dep||0))>0.005;
+}
+/* as vendas que contam no mês: a foto (mês fechado) ou os pedidos (mês aberto) */
+function vendasDoMes(loja,c,lista,peds){
+  lista=lista||fechamentos;peds=peds||pedidos;
+  var f=fechamentoDe(loja,c,lista);
+  if(temFoto(f)){
+    var porId={};peds.forEach(function(p){if(p&&p.loja===loja)porId[p.id]=p;});
+    return f.vendas.map(function(e){
+      var p=porId[e.id]||null;
+      return {p:p||{id:e.id,numero:e.num,data:e.dc,loja:loja,cliente:"",itens:[],formas:[]},e:e,
+        ct:contaDaEntrada(e),fora:"",exc:e.x||"",mudou:vendaMudouDesdeFoto(p,e)};
+    });
+  }
+  return peds.filter(function(p){return p&&p.loja===loja&&vendaContaNoMes(p)&&compQueConta(p,lista)===c;})
+    .map(function(p){return {p:p,e:null,ct:contaDaVendaViva(p),fora:foraDaFoto(p,lista),
+      exc:exc100Vale(p)?textoExc100(p):"",mudou:false};});
+}
+/* o mês em que o acerto conta: o dele; lançado num mês com foto depois do fechamento, o aberto */
+function compDoAjuste(a,lista){
+  var f=fechamentoDe(a.loja,a.comp,lista);
+  if(temFoto(f)&&(f.ajustes||[]).indexOf(a.id)<0)return mesAbertoDepois(a.loja,a.comp,lista);
+  return a.comp;
+}
+function ajustesDoMes(loja,c,lista,ajs){
+  return (ajs||ajustes).filter(function(a){return a&&a.loja===loja&&compDoAjuste(a,lista)===c;});
+}
+/* ---------- o acerto (a mesma conta da folha) ---------- */
+/* o que a venda contava ANTES de uma alteração — tirado antes de mexer; só serve ao mês sem foto */
+function retratoAntesFech(p){
+  var c=(p&&pedidoAprovado(p)&&!pedidoDescontoFolha(p))?compComissao(p):"";
+  return {c:c,ct:contaDaVendaViva(p)};
+}
+/* lança, no primeiro mês aberto, a diferença por pessoa entre "alvo" e "ja" ({nome:{valor,pontos}}).
+   O destino (regra dele, 22/12): o PRIMEIRO MÊS ABERTO depois do mês da venda, pulando TODOS os fechados
+   seguidos (setembro e outubro fechados → novembro) — o mesmo lugar da venda paga num mês fechado e
+   aprovada depois. Valor E pontos: hoje − o que já conta, pela mesma conta da folha (porPessoaDaConta). */
+async function lancarAcertosFech(p,ja,alvo,cOrigem,motivo,daFoto){
+  var cDestino=mesAbertoDepois(p.loja,cOrigem);
+  if(cDestino===cOrigem)return [];
   var nomes={},saida=[];
-  Object.keys(ra).forEach(function(n){nomes[n]=1;});Object.keys(rd).forEach(function(n){nomes[n]=1;});
-  for(var n in nomes){
-    var v=((rd[n]&&rd[n].valor)||0)-((ra[n]&&ra[n].valor)||0);
-    var pt=((rd[n]&&rd[n].pontos)||0)-((ra[n]&&ra[n].pontos)||0);
+  Object.keys(ja).forEach(function(x){nomes[x]=1;});Object.keys(alvo).forEach(function(x){nomes[x]=1;});
+  for(var nm in nomes){
+    var v=centavos(((alvo[nm]&&alvo[nm].valor)||0)-((ja[nm]&&ja[nm].valor)||0));
+    var pt=Math.round((((alvo[nm]&&alvo[nm].pontos)||0)-((ja[nm]&&ja[nm].pontos)||0))*10)/10;
     if(Math.abs(v)<0.005&&Math.abs(pt)<0.05)continue;
-    /* v672: os papeis saem da divisaoDaVenda, a mesma da comissao */
-    var papeis=papeisDaPessoaNaVenda(p,n);
-    var a={id:uid(),loja:p.loja,comp:cDestino,colaborador:n,papel:papeis||"—",
-      valor:Math.round(v*100)/100,pontos:Math.round(pt*10)/10,
-      pedido:p.numero,pedidoId:p.id,origemComp:cOrigem,motivo:motivo||"",
+    /* v672: os papéis saem da divisaoDaVenda, a mesma da comissão */
+    var papeis=papeisDaPessoaNaVenda(p,nm)||((alvo[nm]||ja[nm]||{}).papeis||[]).join(" + ");
+    var a={id:uid(),loja:p.loja,comp:cDestino,colaborador:nm,papel:papeis||"—",
+      valor:v,pontos:pt,pedido:p.numero,pedidoId:p.id,origemComp:cOrigem,motivo:motivo||"",
       quando:iso(new Date()),por:usuarioAtual};
+    if(daFoto)a.acertoFoto=cOrigem;
     ajustes.push(a);saida.push(a);
-    await gravarAjuste(a);
+    try{await gravaConf("ajustes",a);}
+    catch(eG){ajustes=ajustes.filter(function(x){return x.id!==a.id;});saida.pop();throw eG;}
   }
   return saida;
 }
+/* o acerto da venda de um mês fechado: o que ela conta hoje (cancelada ou "zerar": nada) menos o que
+   já conta (a foto + os acertos que ela já teve). Sem foto (mês antigo): o de antes da alteração. */
+async function acertarMesFechado(p,motivo,antes,zerar){
+  if(!p||ehTeste(p)||pedidoDescontoFolha(p))return [];
+  var fv=fotoDaVenda(p),cOrigem,ja;
+  if(fv){
+    cOrigem=fv.comp;ja=porPessoaDaConta(contaDaEntrada(fv.e));
+    ajustes.forEach(function(a){
+      if(!a||a.loja!==p.loja||a.pedidoId!==p.id||a.acertoFoto!==cOrigem)return;
+      if(!ja[a.colaborador])ja[a.colaborador]={valor:0,pontos:0,papeis:[]};
+      ja[a.colaborador].valor+=(+a.valor||0);ja[a.colaborador].pontos+=(+a.pontos||0);
+    });
+  }else{
+    if(!antes||!antes.c)return [];
+    var fo=fechamentoDe(p.loja,antes.c);
+    if(!fo||temFoto(fo))return [];   /* mês aberto (ele se refaz) ou com foto sem esta venda (ela conta no aberto) */
+    cOrigem=antes.c;ja=porPessoaDaConta(antes.ct);
+  }
+  var cancelada=zerar||p.status==="Cancelada"||!!p.cancelada;
+  var alvo=cancelada?{}:porPessoaDaConta(contaDaVendaViva(p));
+  return lancarAcertosFech(p,ja,alvo,cOrigem,motivo,!!fv);
+}
+/* a forma antiga de chamar (antes/depois em valor de base): a mesma divisão e o mesmo lançamento.
+   O sistema usa acertarMesFechado; esta fica para quem só quer lançar uma diferença de base. */
+async function gerarAjustes(p,antes,depois,motivo){
+  var cOrigem=compComissao(p)||comp(p.data);
+  if(!mesFechado(p.loja,cOrigem))return [];   /* mês ainda aberto: o próprio mês se recalcula */
+  if(cOrigem===compAtual())return [];
+  var ps=contaDaVendaViva(p).ps;
+  return lancarAcertosFech(p,porPessoaDaConta({dep:+antes.base||0,pt:+antes.pontos||0,ps:ps}),
+    porPessoaDaConta({dep:+depois.base||0,pt:+depois.pontos||0,ps:ps}),cOrigem,motivo,false);
+}
+/* ---------- o mês (Faturamento) ---------- */
 function fatDoMes(loja,c){
   var linhas={};
   function pega(n){if(!linhas[n])linhas[n]={vendas:0,ajustes:0,pontos:0,pontosAj:0};return linhas[n];}
   EQUIPE.forEach(function(n){pega(n);});
-  pedidos.filter(function(p){return p.loja===loja&&compComissao(p)===c&&vendaContaNoMes(p);})
-    .forEach(function(p){
-      /* base = valor depreciado pela forma de pagamento (regra do Wagner, 12/09) */
-      var r=rateio(p,valorComissaoPedido(p),+p.pontos||0);
-      Object.keys(r).forEach(function(n){var l=pega(n);l.vendas+=r[n].valor;l.pontos+=r[n].pontos;});
-    });
-  ajustes.filter(function(a){return a.loja===loja&&a.comp===c;}).forEach(function(a){
+  /* base = valor depreciado pela forma de pagamento (regra do Wagner, 12/09) — a conta da folha */
+  vendasDoMes(loja,c).forEach(function(v){
+    var m=porPessoaDaConta(v.ct);
+    Object.keys(m).forEach(function(n){var l=pega(n);l.vendas+=m[n].valor;l.pontos+=m[n].pontos;});
+  });
+  ajustesDoMes(loja,c).forEach(function(a){
     var l=pega(a.colaborador);l.ajustes+=a.valor;l.pontosAj+=a.pontos;});
   return linhas;
 }
+/* ---------- a foto e o clique "Fechar mês" ---------- */
+function montarFotoFechamento(loja,c){
+  var vendas=vendasDoMes(loja,c).map(function(v){
+    var ct=v.ct;
+    return {id:v.p.id,num:v.p.numero||"",dc:dataQueConta(v.p)||(c+"-01"),dep:centavos(ct.dep),dp:centavos(ct.dp),
+      pt:ct.pt,ps:ct.ps,x:v.exc||""};
+  });
+  var lin=fatDoMes(loja,c),tot={};
+  Object.keys(lin).forEach(function(n){var l=lin[n];
+    if(l.vendas||l.ajustes||l.pontos||l.pontosAj)
+      tot[n]={vendas:centavos(l.vendas),ajustes:centavos(l.ajustes),pontos:Math.round((l.pontos+l.pontosAj)*10)/10};});
+  return {id:loja+"-"+c,loja:loja,comp:c,quando:iso(new Date()),por:usuarioAtual,
+    vendas:vendas,ajustes:ajustesDoMes(loja,c).map(function(a){return a.id;}),totais:tot,versaoFoto:1};
+}
+/* FECHAR DUAS VEZES (regra dele, 21/12): o toque duplo é barrado pela trava; duas pessoas ao mesmo
+   tempo, pelo banco — confere se o registro já existe, grava só INSERINDO (nunca por cima) e relê:
+   se o que ficou no banco não é o desta pessoa, outra fechou antes, vale a foto dela e nada é gravado. */
+function fecharMesComissao(){return travaSalvar("fecharMesComissao",fecharMesComissao__corpo,this,arguments);}
+async function fecharMesComissao__corpo(c){
+  if(!ehGestor()){toast("Só o gestor fecha o mês.");return false;}
+  if(!c)return false;
+  if(mesFechado(lojaAtual,c)){toast("Este mês já está fechado.");return false;}
+  var id=lojaAtual+"-"+c;
+  function jaFechado(fb){
+    if(!mesFechado(lojaAtual,c))fechamentos.push(fb);
+    toast(rotuloComp(c)+" já foi fechado por "+(fb.por||"outra pessoa")+" em "+dataCurta(String(fb.quando||"").slice(0,10))+
+      ". Vale o fechamento dele; nada foi gravado.");
+    renderFatur();return false;
+  }
+  var noBanco=null;
+  try{noBanco=await lerDoBancoOuMem("fechamentos",id,null);}
+  catch(eL){toast(RECUSA_BANCO+" ("+motivoBanco(eL)+")");return false;}
+  if(noBanco)return jaFechado(noBanco);
+  var f=montarFotoFechamento(lojaAtual,c);
+  f.marca=uid();
+  try{
+    if(window.__falhaBancoMF)throw new Error("o banco recusou (teste)");
+    if(sistemaEmAtualizacao())throw new Error(MSG_TRAVA_SISTEMA);
+    if(db)await col("fechamentos").doc(id).set(f,{upsert:false});
+  }catch(eG){toast(RECUSA_BANCO+" ("+motivoBanco(eG)+")");return false;}
+  if(db){
+    var conf=null;
+    try{conf=await lerDoBancoOuMem("fechamentos",id,null);}catch(eC){}
+    if(conf&&conf.marca!==f.marca)return jaFechado(conf);
+  }
+  if(mesFechado(lojaAtual,c)){toast(rotuloComp(c)+" já está fechado.");renderFatur();return false;}
+  fechamentos.push(f);
+  toast(rotuloComp(c)+" fechado: "+f.vendas.length+" venda(s) na foto. Alterações em vendas deste mês passam a gerar acerto no mês aberto.");
+  renderFatur();
+  return true;
+}
+/* a aprovação com a data do pagamento já fixa (venda reaberta): em que mês ela conta */
+function mesFixo(p,d){
+  var fv=fotoDaVenda(p);if(fv)return fv.comp;
+  var fo=foraDaFoto(p);if(fo)return mesAbertoDepois(p.loja,fo);
+  return compComissao(p)||comp(d);
+}
+function textoMesFixo(p,d){
+  var fv=fotoDaVenda(p);
+  if(fv)return "Conta em "+rotuloComp(fv.comp)+" (mês fechado: vale o valor do fechamento; a diferença entra como acerto em "+
+    rotuloComp(mesAbertoDepois(p.loja,fv.comp))+")";
+  var fo=foraDaFoto(p);
+  if(fo)return "Paga em "+rotuloComp(fo)+", aprovada depois do fechamento: conta em "+rotuloComp(mesAbertoDepois(p.loja,fo));
+  return "Conta em: "+rotuloComp(compComissao(p)||comp(d));
+}
+window.__fotoFechMF={montar:montarFotoFechamento,fechar:function(c){return fecharMesComissao(c);},foto:fotoDaVenda,
+  compQueConta:compQueConta,acertar:acertarMesFechado,vendasDoMes:vendasDoMes,conta:contaDaVendaViva,porPessoa:porPessoaDaConta};
 function opcoesComp(){
   var s=$("fat_comp"),atual=s.value;s.innerHTML="";
   var set={};set[compAtual()]=1;
-  pedidos.forEach(function(p){if(p.loja===lojaAtual){var cc=compComissao(p);if(cc)set[cc]=1;}});
-  ajustes.forEach(function(a){if(a.loja===lojaAtual)set[a.comp]=1;});
+  pedidos.forEach(function(p){if(p.loja===lojaAtual){var cc=compQueConta(p);if(cc)set[cc]=1;}});
+  ajustes.forEach(function(a){if(a.loja===lojaAtual)set[compDoAjuste(a)]=1;});
+  fechamentos.forEach(function(f){if(f&&f.loja===lojaAtual&&f.comp)set[f.comp]=1;});
   Object.keys(set).sort().reverse().forEach(function(c){
     var o=document.createElement("option");o.value=c;o.textContent=rotuloComp(c);s.appendChild(o);});
   s.value=(atual&&set[atual])?atual:compAtual();
@@ -79009,7 +79256,7 @@ function ligarPedDet(){
       novaSol={motivo:mt.trim(),por:usuarioAtual,quando:hojeISO()+" "+agoraHM(),reenvio:!!p.descontoRecusado};
     }
     var antes={base:+p.base||0,pontos:+p.pontos||0,total:+p.total||0};
-    var ant100=exc100NoMesFechado(p);   /* exceção 100%: mês fechado, o acerto não leva a exceção */
+    var antFech=retratoAntesFech(p);   /* v720: o que a venda contava ANTES (só para mês fechado sem foto) */
     var motivo=(p.reabertura?p.reabertura.motivo:"edição antes do encerramento");
     p.historico=(p.historico||[]);
     p.historico.push({quando:iso(new Date()),por:usuarioAtual,
@@ -79088,20 +79335,20 @@ function ligarPedDet(){
     /* v515: reaberto e renegociado sem a troca → a sucata volta ao cliente */
     try{await ajustarSucataDoPedido(p,eraReaberta?"pedido reaberto e renegociado sem a troca":"pedido alterado sem a troca");}catch(eSc){console.warn("sucata",eSc);}
     /* mês de origem já fechado? então a diferença vira crédito ou débito no mês corrente */
-    var ac100=acertoSemExc100(p,ant100,antes,{base:r.base,pontos:r.pontos});
-    var gerados=await gerarAjustes(p,ac100.antes,ac100.depois,
-      "Pedido "+p.numero+" alterado — "+motivo);
+    var gerados=[];
+    try{gerados=await acertarMesFechado(p,"Pedido "+p.numero+" alterado — "+motivo,antFech);}
+    catch(eAc){console.warn(eAc);toast("Atenção: o acerto do mês fechado do pedido "+p.numero+" não foi gravado ("+motivoBanco(eAc)+").");}
     if(gerados.length){
       p.historico[p.historico.length-1].ajustes=gerados.map(function(a){
         return a.colaborador+": "+(a.valor>=0?"+":"")+BRL(a.valor);});
       await gravarPedido(p);
-      avisoAjuste='<div class="note ok"><b>'+rotuloComp(compComissao(p)||comp(p.data))+
-        ' já estava fechado.</b> A diferença foi lançada como ajuste em '+rotuloComp(compAtual())+":<br>"+
+      avisoAjuste='<div class="note ok"><b>'+rotuloComp(gerados[0].origemComp)+
+        ' já estava fechado.</b> A diferença foi lançada como ajuste em '+rotuloComp(gerados[0].comp)+":<br>"+
         gerados.map(function(a){
           return esc(a.colaborador)+" ("+esc(a.papel)+"): <b>"+(a.valor>=0?"+":"")+BRL(a.valor)+"</b>"+
             (a.pontos?" · "+(a.pontos>=0?"+":"")+a.pontos.toFixed(1).replace(".",",")+" pts":"");
         }).join("<br>")+"</div>";
-      toast("Pedido atualizado. "+gerados.length+" ajuste(s) lançado(s) em "+rotuloComp(compAtual())+".");
+      toast("Pedido atualizado. "+gerados.length+" ajuste(s) lançado(s) em "+rotuloComp(gerados[0].comp)+".");
     } else {
       toast(eraReaberta
         ? ("Pedido "+p.numero+" alterado: "+BRL(antes.total)+" → "+BRL(r.total)+". Voltou para "+p.status.toLowerCase()+
@@ -79321,6 +79568,18 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     /* v608: o crédito do cliente é baixado na aprovação */
     try{await usarCreditoCliente(p);}
     catch(eCc){aviso("o crédito do cliente do pedido "+p.numero+" não foi baixado ("+motivoBanco(eCc)+")");}
+    /* v720 (regra dele, 21/12): mês fechado nunca muda. Venda da FOTO aprovada de novo: só a
+       diferença, como acerto no mês aberto (nunca conta duas vezes). Paga num mês já fechado e
+       aprovada depois do fechamento: conta no primeiro mês aberto, com o aviso. */
+    try{
+      if(fotoDaVenda(p)){
+        var gRe=await acertarMesFechado(p,"Pedido "+p.numero+" aprovado de novo");
+        if(gRe.length)registrarEvento(p,"Mês fechado: a diferença entrou como acerto em "+rotuloComp(gRe[0].comp));
+      }else{
+        var foA=foraDaFoto(p);
+        if(foA)registrarEvento(p,"Paga em "+rotuloComp(foA)+", aprovada depois do fechamento: conta em "+rotuloComp(compQueConta(p)));
+      }
+    }catch(eAf){aviso("o acerto do mês fechado do pedido "+p.numero+" não foi lançado ("+motivoBanco(eAf)+")");}
     /* 05/11: o texto diz de onde a baixa saiu DE VERDADE, e não o estoque do instalador */
     var locsB={};baixou.forEach(function(b){locsB[b.local]=1;});
     registrarEvento(p,"Recebimento aprovado · "+BRL(p.total)+" · "+(antesInst?"o estoque baixa na instalação":
@@ -85665,9 +85924,9 @@ function pedirDataPagamento(p){
     /* v686: o resumo "Pago em DD/MM/AAAA · a venda conta em MM/AAAA" e o mês fechado bloqueia */
     function erroData(d){return fixa?"":(erroPagoEm(p,d)||erroMesPagoAprov(p,d));}
     function mostra(){var d=$("pg_data").value,e=erroData(d);
-      $("pg_conta").textContent=e?"":(fixa?"Conta em: "+rotuloComp(compComissao(p)||comp(d)):textoMesQueConta(p.loja,d));
+      $("pg_conta").textContent=e?"":(fixa?textoMesFixo(p,d):textoMesQueConta(p.loja,d));
       var rs=$("pg_resumo");
-      rs.hidden=!!e;rs.innerHTML=e?"":"<b>"+esc(fixa?"Pago em "+dataBR(String(p.pagoEm).slice(0,10))+" · a venda conta em "+compBR(compComissao(p)||comp(d)):resumoPagoAprov(d))+"</b>";
+      rs.hidden=!!e;rs.innerHTML=e?"":"<b>"+esc(fixa?"Pago em "+dataBR(String(p.pagoEm).slice(0,10))+" · a venda conta em "+compBR(mesFixo(p,d)):resumoPagoAprov(d))+"</b>";
       $("pg_ok").disabled=!!e;
       /* v688: pago antes do pedido — avisa, não impede */
       var av=(!fixa&&!e)?avisoPagoAntes(p,d):null,ab=$("pg_antes");
@@ -99408,13 +99667,7 @@ function ligar(){
   ["bf_va","bf_assidValor","bf_porFalta","bf_porMinuto","bf_desemp"].forEach(function(id){
     $(id).oninput=function(){bfSujo=true;regrasBeneficiosTela();};});
   $("bf_salvar").onclick=salvarBeneficios;
-  $("fat_fechar").onclick=async function(){
-    var c=$("fat_comp").value;
-    if(mesFechado(lojaAtual,c)){toast("Este mês já está fechado.");return;}
-    var f={id:lojaAtual+"-"+c,loja:lojaAtual,comp:c,quando:iso(new Date()),por:usuarioAtual};
-    fechamentos.push(f);await gravarFechamento(f);
-    toast(rotuloComp(c)+" fechado. Alterações em vendas deste mês passam a gerar ajuste.");
-    renderFatur();};
+  $("fat_fechar").onclick=function(){fecharMesComissao($("fat_comp").value);};
   $("mt_add").onclick=function(){
     var ult=mtLinhas.length?mtLinhas[mtLinhas.length-1]:{ate:0,pct:0};
     mtLinhas.push({de:(ult.ate==null?0:+ult.ate+0.01),ate:null,pct:+ult.pct||0});
