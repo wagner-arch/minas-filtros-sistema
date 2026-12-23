@@ -2975,6 +2975,7 @@ img{max-width:100%}
     <button data-s="estAguardando">Peças aguardando aprovação</button>
     <button data-s="estContagem">Contagem do estoque</button>
     <button data-s="estSerie">Pendências de Série <span class="rail-badge" id="spBadge" hidden></span></button>
+    <button data-s="estSerieConf">Conferência de séries</button>
     <button data-s="estEncomendas">Encomendas</button>
     <button data-s="estEmprestimos">Empréstimos entre empresas</button>
     <button data-s="estInstalado">Peça instalada sem venda aprovada</button>
@@ -6101,6 +6102,21 @@ img{max-width:100%}
       </div>
       <div id="spAcertar"></div>
       <div id="spLista"></div>
+    </section>
+
+    <!-- v729 (regra dele, 23/12): peças x séries por estoque. SÓ MOSTRA: nada se grava aqui. -->
+    <section class="screen" id="s-estSerieConf" hidden>
+      <div class="page-head"><h1>Conferência de séries</h1>
+        <p>Peças no saldo x séries cadastradas, estoque por estoque, desta empresa. Esta tela só mostra — quem acerta é o almoxarifado, pelas Pendências de Série, pelo Inventário ou pelo Administrador.</p></div>
+      <div class="kpis" id="scKpis"></div>
+      <div class="afx-ctrl">
+        <label class="est-quem">Estoque <select id="scEst"></select></label>
+        <label class="afx-busca"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="scBusca" type="search" placeholder="Produto" aria-label="Buscar produto"></label>
+        <label style="display:inline-flex;gap:6px;align-items:center;white-space:nowrap"><input type="checkbox" id="scSo" checked> Só onde não bate</label>
+        <button class="btn mut sm" type="button" id="scBaixar" hidden>Baixar a lista (planilha)</button>
+      </div>
+      <div id="scAviso"></div>
+      <div id="scLista"></div>
     </section>
 
     <section class="screen" id="s-estAfazer" hidden>
@@ -40691,7 +40707,11 @@ function pendSerieParada(){
    UMA passada só nos movimentos, como no faltasDeSerie — são 30 mil —, e nos DOIS sentidos:
    faltam séries (saldo maior) e séries a mais (saldo menor). As séries a mais NUNCA são
    apagadas: a tela mostra, sugere passar para o estoque certo ou pôr no cliente, e nada mais. */
+/* v729: a conta inteira (também onde bate) — a Conferência de séries e as Pendências leem daqui */
 function contaSerieQtd(){
+  return contaSerieTodas().filter(function(x){return x.saldo!==x.com;});
+}
+function contaSerieTodas(){
   var quero={},nomes={};
   (produtos||[]).forEach(function(p){
     if(!controlaSerie(p))return;
@@ -40720,7 +40740,6 @@ function contaSerieQtd(){
   var out=[];
   Object.keys(chaves).forEach(function(k){
     var saldo=Math.max(0,saldos[k]||0),com=porLocal[k]||0;
-    if(saldo===com)return;
     if(!saldo&&!com)return;
     var corte=k.lastIndexOf("|"),pid=k.slice(0,corte),l=k.slice(corte+1);
     out.push({pid:pid,nome:nomes[pid]||"",local:l,saldo:saldo,com:com,dif:saldo-com});
@@ -40782,6 +40801,186 @@ function pendenciasDeSerie(){
     return true;
   }).sort(function(a,b){return (b.dias||0)-(a.dias||0)||ordAZ(a.produto||"",b.produto||"");});
 }
+/* ====================================================================
+   v729 (regra dele, 23/12) — CONFERÊNCIA DE SÉRIES: peças x séries por estoque
+   SÓ MOSTRA. Nenhum botão grava, nada vai ao banco. A conta é a MESMA das Pendências de Série
+   (contaSerieTodas): o que aqui está "não bate" e aberto é exatamente o "Quantidade não bate" de lá;
+   o conferido lá (com a mesma diferença) e o coberto por ajuste aguardando aparecem aqui com a marca.
+   Só a empresa aberta (a conta já lê só a lojaAtual).
+   ==================================================================== */
+var CONFSER={est:"",busca:"",so:true,abertos:{},lido:false};
+/* a situação de cada linha, na mesma ordem de decisão das Pendências (ajuste antes de conferido) */
+function situacaoConfSerie(x){
+  if(x.saldo===x.com)return "bate";
+  var p=somaAjustePendente(x.pid,x.local);
+  if(p&&x.saldo+p===x.com)return "ajuste";
+  if(pendSerieEscondida("qtd:"+x.pid+"|"+x.local,x.saldo-x.com))return "conferida";
+  return "aberta";
+}
+var NOME_SIT_CONF={bate:"Bate",aberta:"Não bate",conferida:"Não bate · conferida nas Pendências de Série",
+  ajuste:"Não bate · ajuste de quantidade aguardando o Administrador"};
+function linhasConfSerie(){
+  var ordL={};locaisComSerie().forEach(function(l,i){ordL[l]=i;});
+  return contaSerieTodas().map(function(x){
+    var sit=situacaoConfSerie(x);
+    return {pid:x.pid,produto:x.nome,local:x.local,estoque:nomeEstoqueInv(x.local),saldo:x.saldo,com:x.com,
+      dif:x.saldo-x.com,situacao:sit,chave:"qtd:"+x.pid+"|"+x.local,
+      texto:x.saldo===x.com?"bate":(x.saldo>x.com?("faltam "+(x.saldo-x.com)+(x.saldo-x.com===1?" série":" séries"))
+        :((x.com-x.saldo)+(x.com-x.saldo===1?" série a mais":" séries a mais")))};
+  }).sort(function(a,b){
+    var oa=ordL[a.local]==null?9999:ordL[a.local],ob=ordL[b.local]==null?9999:ordL[b.local];
+    return oa-ob||ordAZ(a.estoque,b.estoque)||ordAZ(a.produto||"",b.produto||"");
+  });
+}
+/* o que a tela mostra com o filtro de agora — a planilha usa EXATAMENTE esta lista */
+function linhasConfSerieFiltradas(){
+  var L=linhasConfSerie();
+  if(CONFSER.so)L=L.filter(function(x){return x.situacao!=="bate";});
+  if(CONFSER.est)L=L.filter(function(x){return x.local===CONFSER.est;});
+  var q=semAcento(String(CONFSER.busca||"")).toLowerCase().trim();
+  if(q)L=L.filter(function(x){return semAcento(String(x.produto||"")).toLowerCase().indexOf(q)>=0;});
+  return L;
+}
+function resumoConfSerie(L){
+  var r={linhas:L.length,naoBate:0,abertas:0,conferidas:0,ajuste:0,aMais:0,faltam:0,pecas:0,series:0};
+  L.forEach(function(x){
+    r.pecas+=x.saldo;r.series+=x.com;
+    if(x.situacao==="bate")return;
+    r.naoBate++;
+    if(x.situacao==="aberta")r.abertas++;else if(x.situacao==="conferida")r.conferidas++;else r.ajuste++;
+    if(x.dif>0)r.faltam+=x.dif;else r.aMais+=-x.dif;
+  });
+  return r;
+}
+/* as séries que contam naquele estoque, cada uma com a pista de onde ela devia estar (só leitura) */
+function seriesComPistaConf(pid,loc){
+  return (seriesCad||[]).filter(function(d){
+    return serieDaLoja(d)&&d.produtoId===pid&&d.local===loc&&(d.situacao==="estoque"||serieRetiradaVendaValida(d));
+  }).map(function(d){
+    var p={k:"",texto:""};
+    if(d.situacao!=="estoque"){var pa=null;try{pa=pedidoDaSerieAguard(d);}catch(e){pa=null;}
+      p={k:"aguardando",texto:"saiu na venda aguardando aprovação"+(pa&&pa.numero?", pedido "+pa.numero:"")+" — conta no saldo até a aprovação"};}
+    else{try{p=destinoSerieSobra(d)||p;}catch(e2){}}
+    var dica=p.k==="vendida"?"provável sobra — "+p.texto:(p.k==="aguardando"?(p.texto||""):(p.k==="parecida"?"confira a etiqueta — "+p.texto:"nenhuma pista: está só neste estoque"));
+    if(d.naoAchada)dica+=" · não achada no inventário nº "+(d.naoAchada.inventarioNumero||"");
+    return {serie:d.serie||"",k:p.k||"semid",dica:dica};
+  }).sort(function(a,b){var o={vendida:0,parecida:1,aguardando:2,semid:3};
+    return (o[a.k]==null?4:o[a.k])-(o[b.k]==null?4:o[b.k])||ordAZ(a.serie,b.serie);});
+}
+/* onde podem estar as que faltam: o mesmo produto com séries a mais em outro estoque desta empresa
+   e as séries "a acertar no estoque" (v728) daquele estoque */
+function pistasFaltaConf(pid,loc,todas){
+  var out=[];
+  (todas||linhasConfSerie()).forEach(function(y){
+    if(y.pid===pid&&y.local!==loc&&y.dif<0)out.push("talvez esteja no "+y.estoque+": lá há "+(-y.dif)+(y.dif===-1?" série a mais":" séries a mais"));
+  });
+  try{seriesAAcertar().forEach(function(a){
+    if(a.pid===pid&&a.local===loc&&!a.acertada)out.push("série "+a.serie+" a acertar no estoque (pedido "+a.pedido+")");
+  });}catch(e){}
+  return out;
+}
+function htmlDetalheConf(x,todas){
+  var h="";
+  var ss=seriesComPistaConf(x.pid,x.local);
+  if(x.dif<0)h+='<div class="t-sub" style="margin-top:6px"><b>Séries sobrando:</b> há '+(-x.dif)+" a mais do que as peças. O sistema não sabe qual delas é a que sobra — a pista ao lado de cada uma ajuda a achar.</div>";
+  if(x.dif>0){
+    var pf=pistasFaltaConf(x.pid,x.local,todas);
+    h+='<div class="t-sub" style="margin-top:6px"><b>Séries faltando:</b> '+x.dif+(x.dif===1?" peça está":" peças estão")+" sem série cadastrada neste estoque."+
+      (pf.length?"<br>"+pf.map(esc).join("<br>"):"<br>Nenhuma pista em outro estoque desta empresa.")+"</div>";
+  }
+  h+='<div style="margin-top:6px">'+(ss.length?ss.map(function(z){
+    return '<div class="t-sub" data-scser="'+esc(z.serie)+'"><code>'+esc(z.serie)+"</code> · "+esc(z.dica)+"</div>";}).join("")
+    :'<div class="t-sub">Nenhuma série cadastrada neste estoque.</div>')+"</div>";
+  return h;
+}
+function cartaoConfSerie(x,todas){
+  var cor=x.situacao==="bate"?"var(--ok)":(x.situacao==="aberta"?"var(--crit)":"var(--warn)");
+  var aberto=!!CONFSER.abertos[x.chave];
+  return '<div class="card" data-scl="'+esc(x.chave)+'" data-scsit="'+x.situacao+'" style="border-left:5px solid '+cor+';margin-bottom:10px;cursor:pointer" role="button" tabindex="0" aria-expanded="'+aberto+'">'+
+    '<div class="t-main" style="font-weight:600">'+esc(x.produto||"")+"</div>"+
+    '<div><b data-scnum="1">'+x.saldo+(x.saldo===1?" peça":" peças")+" · "+x.com+(x.com===1?" série":" séries")+"</b>"+
+      (x.situacao==="bate"?' · <span style="color:var(--ok)">bate</span>':' · <b style="color:'+cor+'">'+esc(x.texto)+"</b>")+"</div>"+
+    (x.situacao==="conferida"||x.situacao==="ajuste"?'<div class="t-sub">'+esc(NOME_SIT_CONF[x.situacao])+"</div>":"")+
+    (aberto?htmlDetalheConf(x,todas):'<div class="t-sub">Toque para ver as séries'+(x.situacao!=="bate"?" e as pistas":"")+".</div>")+
+    "</div>";
+}
+function ligarConfSerieTela(){
+  var e=$("scEst");
+  if(e&&!e.__ligado){e.__ligado=true;e.onchange=function(){CONFSER.est=e.value;renderConfSerieTela();};}
+  var b=$("scBusca");
+  if(b&&!b.__ligado){b.__ligado=true;b.addEventListener("input",function(){CONFSER.busca=b.value;renderConfSerieTela();});}
+  var so=$("scSo");
+  if(so&&!so.__ligado){so.__ligado=true;so.onchange=function(){CONFSER.so=!!so.checked;renderConfSerieTela();};}
+  var bx=$("scBaixar");
+  if(bx&&!bx.__ligado){bx.__ligado=true;bx.onclick=function(){baixarConfSerie();};}
+}
+function renderConfSerieTela(){
+  var w=$("scLista");if(!w)return;
+  if(!podeVerPendSerie()){
+    w.innerHTML='<div class="note">Esta tela é de quem cuida do estoque e do Administrador.</div>';
+    if($("scKpis"))$("scKpis").innerHTML="";if($("scBaixar"))$("scBaixar").hidden=true;return;
+  }
+  var sel=$("scEst");
+  if(sel){
+    var ls=locaisComSerie(),sig=ls.join("|");
+    if(sel.__sig!==sig){sel.__sig=sig;
+      sel.innerHTML='<option value="">Todos os estoques</option>'+ls.map(function(l){
+        return '<option value="'+esc(l)+'">'+esc(nomeEstoqueInv(l))+"</option>";}).join("");}
+    sel.value=CONFSER.est||"";if(sel.value!==(CONFSER.est||""))CONFSER.est=sel.value;
+  }
+  if($("scSo"))$("scSo").checked=!!CONFSER.so;
+  if($("scBaixar"))$("scBaixar").hidden=!podeExportar();
+  var lendo=!seriesLidas||!CONFSER.lido;
+  if($("scAviso"))$("scAviso").innerHTML=lendo?'<div class="note">Lendo as séries do banco…</div>':"";
+  var todas=linhasConfSerie(),L=linhasConfSerieFiltradas(),r=resumoConfSerie(L);
+  $("scKpis").innerHTML=
+    '<div class="kpi"><div class="l">Linhas na tela</div><div class="v" id="scK_linhas">'+r.linhas+"</div></div>"+
+    '<div class="kpi"><div class="l">Não batem</div><div class="v" id="scK_nao" style="color:'+(r.naoBate?"var(--crit)":"inherit")+'">'+r.naoBate+"</div>"+
+      (r.conferidas||r.ajuste?'<div class="t-sub">'+r.abertas+" para resolver"+(r.conferidas?" · "+r.conferidas+" conferida(s)":"")+(r.ajuste?" · "+r.ajuste+" com ajuste aguardando":"")+"</div>":"")+"</div>"+
+    '<div class="kpi"><div class="l">Séries a mais</div><div class="v" id="scK_mais">'+r.aMais+"</div></div>"+
+    '<div class="kpi"><div class="l">Séries faltando</div><div class="v" id="scK_faltam">'+r.faltam+"</div></div>";
+  if(!L.length){
+    w.innerHTML='<div class="empty"><div class="big">'+(lendo?"Lendo…":(CONFSER.so?"Tudo bate: peças e séries iguais em todos os estoques":"Nada com este filtro"))+
+      "</div>"+(CONFSER.so&&!lendo?"Desmarque \"Só onde não bate\" para ver todas as linhas.":"")+"</div>";
+    return;
+  }
+  var grupos=[],porL={};
+  L.forEach(function(x){if(!porL[x.local]){porL[x.local]=[];grupos.push(x.local);}porL[x.local].push(x);});
+  w.innerHTML=grupos.map(function(l){
+    var G=porL[l],nb=G.filter(function(x){return x.situacao!=="bate";}).length;
+    return '<div class="sect" data-scgrupo="'+esc(l)+'"><p class="sect-t">'+esc(nomeEstoqueInv(l))+
+      ' <span class="t-sub">· '+G.length+(G.length===1?" produto":" produtos")+(nb?" · "+nb+" não bate":"")+"</span></p>"+
+      G.map(function(x){return cartaoConfSerie(x,todas);}).join("")+"</div>";
+  }).join("");
+  Array.prototype.forEach.call(w.querySelectorAll("[data-scl]"),function(c){
+    function vira(){var k=c.getAttribute("data-scl");CONFSER.abertos[k]=!CONFSER.abertos[k];renderConfSerieTela();}
+    c.onclick=vira;c.onkeydown=function(ev){if(ev.key==="Enter"||ev.key===" "){ev.preventDefault();vira();}};
+  });
+}
+/* a planilha: as MESMAS linhas e números da tela, com o filtro de agora, só da empresa aberta */
+function csvConfSerie(){
+  var emp="";try{emp=nomeLojaId(lojaAtual);}catch(e){emp=lojaAtual;}
+  var linhas=[["Empresa","Estoque","Produto","Peças no saldo","Séries cadastradas","Diferença (peças - séries)","Situação"]];
+  linhasConfSerieFiltradas().forEach(function(x){
+    linhas.push([emp,x.estoque,x.produto,x.saldo,x.com,x.dif,NOME_SIT_CONF[x.situacao]+(x.situacao==="bate"?"":" ("+x.texto+")")]);
+  });
+  return linhas;
+}
+function baixarConfSerie(){
+  if(!podeExportar())return recusaExport();
+  var L=csvConfSerie();
+  if(L.length<2){toast("Nada para baixar com este filtro.");return false;}
+  var txt="\ufeff"+L.map(function(l){return l.map(function(c){c=String(c==null?"":c);
+    return /[;"\r\n]/.test(c)?'"'+c.replace(/"/g,'""')+'"':c;}).join(";");}).join("\r\n");
+  var nome="conferencia-series-"+lojaAtual+"-"+hojeISO()+".csv";
+  baixarArquivo(new File([txt],nome,{type:"text/csv;charset=utf-8"}));
+  toast("Planilha "+nome+" gerada ("+(L.length-1)+" linhas).");
+  return true;
+}
+window.__serieContaMF={linhas:function(){return linhasConfSerie();},filtradas:function(){return linhasConfSerieFiltradas();},
+  resumo:function(){return resumoConfSerie(linhasConfSerieFiltradas());},csv:function(){return csvConfSerie();},
+  baixar:function(){return baixarConfSerie();},filtro:CONFSER,render:function(){return renderConfSerieTela();},
+  series:function(pid,loc){return seriesComPistaConf(pid,loc);},faltam:function(pid,loc){return pistasFaltaConf(pid,loc);}};
 window.__pendSerieMF={lista:function(){return pendenciasDeSerie();},
   contas:function(){return contaSerieQtd();},
   conferidas:function(){return seriePend;},
@@ -90759,6 +90958,8 @@ function veTela(s,quem){
      fora da marcação, como Conferir caixa e Empréstimos: aparece em Permissões para quem olha,
      mas marcar ou desmarcar não muda quem entra. */
   if(s==="estSerie")return podeVerPendSerie(n);
+  /* v729: a Conferência de séries é de quem vê as Pendências de Série (regra fixa, como a Contagem) */
+  if(s==="estSerieConf")return podeVerPendSerie(n);
   /* o link antigo de "Minhas ferramentas" cai no Estoque Colaborador; quem tem a visão completa usa Ferramentas */
   if(s==="minhasferr")return veTela("estColab",n)&&!veTela("estEmpresa",n);
   /* enquanto as funções não carregaram, as duas telas sensíveis seguem a regra antiga */
@@ -97933,7 +98134,7 @@ function render(){
     desenhaTela("concil",function(){var b=$("cl_baixar");if(b)b.hidden=!podeBaixarTitulos();});
     desenhaTela("rastreio",renderRastreio);
     desenhaTela("estEmpresa",renderEstEmpresa);desenhaTela("estColab",renderEstColab);
-    desenhaTela("estSerie",renderPendSerie);desenhaTela("estAfazer",function(){renderEstAfazer();try{renderEstoquePendente();}catch(eEp){}});desenhaTela("estSaldo",renderEstSaldo);desenhaTela("estHist",renderEstHist);
+    desenhaTela("estSerie",renderPendSerie);desenhaTela("estSerieConf",renderConfSerieTela);desenhaTela("estAfazer",function(){renderEstAfazer();try{renderEstoquePendente();}catch(eEp){}});desenhaTela("estSaldo",renderEstSaldo);desenhaTela("estHist",renderEstHist);
   desenhaTela("estTransicao",renderTransicao);
   desenhaTela("estInstalado",renderPecaInstalada);
   desenhaTela("estAguardando",renderPecasAguardando);
@@ -99441,6 +99642,11 @@ function ir(s,doMenu){
   if(s==="estContagem")try{ligarAbasContagem();renderContagemEstoque();}catch(eCt){console.warn("contagem do estoque",eCt);}
   /* v644: a tela das pendências precisa das séries e das conferências; as duas leituras são
      sob demanda (como a das séries desde a v548), nunca na abertura do sistema */
+  if(s==="estSerieConf"){
+    try{ligarConfSerieTela();renderConfSerieTela();}catch(eSc){console.warn("conferência de séries",eSc);}
+    Promise.all([carregarSeries().catch(function(){}),carregarSeriePend().catch(function(){}),carregarAjustesQtd().catch(function(){})])
+      .then(function(){CONFSER.lido=true;try{renderConfSerieTela();}catch(e){}});
+  }
   if(s==="estSerie"){
     try{ligarPendSerie();renderPendSerie();}catch(eSp){console.warn("pendências de série",eSp);}
     Promise.all([carregarSeries().catch(function(){}),carregarSeriePend().catch(function(){})])
