@@ -6099,6 +6099,7 @@ img{max-width:100%}
         <button class="btn mut sm" type="button" id="spRetiradas">Séries retiradas na conferência</button>
         <label class="afx-busca"><svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg><input id="spBusca" type="search" placeholder="Produto, série, pedido ou pessoa" aria-label="Buscar"></label>
       </div>
+      <div id="spAcertar"></div>
       <div id="spLista"></div>
     </section>
 
@@ -11544,11 +11545,37 @@ img{max-width:100%}
 <!-- v700: item com o estoque escolhido à mão, quando muda quem instala ou quem vende — nada muda sozinho -->
 <div class="modal" id="amaoModal" hidden>
   <div class="box">
-    <h3>Estoque escolhido à mão</h3>
+    <h3 id="am_tit">De onde sai o estoque?</h3>
     <div id="am_txt"></div>
     <div class="actions">
-      <button class="btn" type="button" id="am_pronto">Pronto</button>
+      <button class="btn" type="button" id="am_pronto">Continuar</button>
+      <button class="btn mut" type="button" id="am_voltar">Voltar</button>
     </div>
+  </div>
+</div>
+<!-- v728: pendência de número de série — o Administrador resolve vendo a foto da etiqueta -->
+<div class="modal" id="spdModal" hidden>
+  <div class="box">
+    <h3>Pendência de número de série</h3>
+    <div class="sub" id="spd_sub"></div>
+    <div id="spd_foto" style="margin:8px 0"></div>
+    <div class="sect"><p class="sect-t">(a) Trocar para um número que está na caixinha</p>
+      <div style="display:flex;gap:6px;flex-wrap:wrap"><input id="spd_serie" autocomplete="off" placeholder="Número da etiqueta" style="flex:1;min-width:150px" aria-label="Número de série que está na caixinha"><button class="btn ghost sm" type="button" id="spd_ler">Ler a etiqueta</button><button class="btn sm" type="button" id="spd_trocar">Trocar para este número</button></div></div>
+    <div class="sect"><p class="sect-t">(b) Confirmar o número digitado</p><div class="help" id="spd_confHelp"></div>
+      <button class="btn ghost" type="button" id="spd_confirmar" style="margin-top:6px">Confirmar o número digitado</button></div>
+    <div id="spd_alerta"></div>
+    <div class="actions"><button class="btn mut" type="button" id="spd_fechar">Fechar</button></div>
+  </div>
+</div>
+<!-- v728: trocar a caixinha de saída na aprovação (permissão trocarCaixinhaAprov) -->
+<div class="modal" id="tcxModal" hidden>
+  <div class="box">
+    <h3>Trocar a caixinha de saída</h3>
+    <div class="sub" id="tcx_sub"></div>
+    <div class="fld"><label for="tcx_loc">Sai da caixinha de</label><select id="tcx_loc"></select></div>
+    <div class="help" id="tcx_nota"></div>
+    <div id="tcx_alerta"></div>
+    <div class="actions"><button class="btn" type="button" id="tcx_ok">Trocar a caixinha</button><button class="btn mut" type="button" id="tcx_fechar">Fechar</button></div>
   </div>
 </div>
 <!-- v700: o cliente já tem uma venda guardada pela metade -->
@@ -21256,6 +21283,19 @@ function ajustarSelecaoSerieVenda(){
   }
   function livre(){sel.hidden=true;inp.hidden=false;inp.readOnly=false;escOff();}
   if(!p||!controlaSerie(p)){livre();nota.hidden=true;return;}
+  /* v728 (regra dele): a série de purificador e bebedouro NÃO se escolhe mais numa lista — ela é
+     CONFERIDA onde a peça está na mão: no Finalizar (lendo a etiqueta ou digitando), ou na janela
+     da instalação quando outra pessoa instala */
+  if(serieObrigatoriaProd(p)){
+    var ro2=inp.readOnly;inp.readOnly=false;inp.value="";inp.readOnly=ro2;
+    sel.hidden=true;inp.hidden=true;escOff();
+    try{serBoxZerar();}catch(eZ2){}
+    nota.innerHTML=serieCobradaAgoraNaVenda()
+      ?"<b>O número de série é conferido no Finalizar:</b> leia a etiqueta pela câmera ou digite o número."
+      :"<b>A série é informada por quem instalar.</b> Ela é conferida na janela da instalação, na caixinha de onde a peça sai.";
+    nota.hidden=false;
+    return;
+  }
   /* ===== v691 (regra dele, 15/12): QUEM VENDE NÃO É QUEM INSTALA — A SÉRIE NÃO É PEDIDA AQUI =====
      A série é do aparelho que SAI DA MÃO de quem instala, e ele escolhe na caixinha DELE, na
      janela da instalação. Pedir a quem vendeu fazia o vendedor escolher o aparelho de outra
@@ -26769,13 +26809,17 @@ function conferirSeriesPedido(lista,pedidoId){
   if(!seriesLidas)return "";
   var ruins=[];
   (lista||[]).forEach(function(i){
-    var n=normSerie(i&&i.serie);
-    if(!n||!controlaSeriePid(i.pid))return;
-    var r=serieOcupada(n,pedidoId||"");
-    if(r)ruins.push(i.serie+" (pedido "+(r.pedido.numero||"sem número")+")");
-    else{var eq=ivsAparelhoDaSerie(n);if(eq)ruins.push(i.serie+" (aparelho de "+(eq.cliente||"um cliente")+")");}
+    if(!i||!controlaSeriePid(i.pid))return;
+    /* v728: todas as séries do item (quantidade maior que 1), e a reserva inclui os rascunhos */
+    seriesDoItem(i).forEach(function(sx){
+      var n=normSerie(sx);if(!n)return;
+      var r=serieOcupada(n,pedidoId||"");
+      if(r)ruins.push(textoSerieReservada(sx,r));
+      else{var eq=ivsAparelhoDaSerie(n);if(eq)ruins.push(sx+" (aparelho de "+(eq.cliente||"um cliente")+")");}
+    });
   });
   if(!ruins.length)return "";
+  if(ruins.every(function(x){return /^Essa série já está/.test(x);}))return ruins.join(" ");
   return "Este número de série já está em outro lugar: "+ruins.join(", ")+
     ". Escolha outro aparelho no item antes de fechar o pedido.";
 }
@@ -26797,7 +26841,9 @@ function recusaSeriesDaVenda(lista,pedAntes,pedidoId){
     if(!i||!i.pid||i.planoCobre)return;
     try{if(ehEncomenda(i))return;}catch(eE){}
     if(!serieObrigatoriaPid(i.pid))return;
-    if(!itemNovoOuTrocadoNaVenda(i,pedAntes))return;
+    if(!itemMexidoNaEdicao(i,pedAntes))return;
+    /* v728: a pendência só existe com a foto da etiqueta (trava de dentro) */
+    if(pendSerieAbertas(i).some(function(x){return !(x.foto&&x.foto.dados);}))ruins.push("A pendência de número de série de "+(i.nome||"")+" precisa da foto da etiqueta.");
     var loc=localDaSerieItemVenda(i);
     if(!loc)return;                      /* sem estoque de origem não há lista para conferir */
     seriesDoItem(i).forEach(function(s){
@@ -26858,12 +26904,12 @@ function itemPedeSerieNaVenda(i){
      informar depois — a pendencia fica na tela do almoxarifado, e o salvamento nao trava */
   if(i.serieDepois&&i.serieSemEstoque)return false;
   if(!serieObrigatoriaPid(i.pid))return false;
-  return seriesDoItem(i).length<Math.max(1,+i.qtd||1);
+  return seriesInformadasDoItem(i)<Math.max(1,+i.qtd||1);
 }
 function faltaSerieNaVenda(lista,pedAntes){
   if(!serieCobradaAgoraNaVenda())return null;
   var f=(lista||[]).filter(function(i){
-    return itemPedeSerieNaVenda(i)&&itemNovoOuTrocadoNaVenda(i,pedAntes);});
+    return itemPedeSerieNaVenda(i)&&itemMexidoNaEdicao(i,pedAntes);});
   return f.length?f:null;
 }
 window.__faltaSerieVendaMF=function(l,p){return faltaSerieNaVenda(l,p);};
@@ -26873,7 +26919,7 @@ function marcarSerieAInformar(lista){
     if(!i||!i.pid||i.planoCobre)return;
     try{if(ehEncomenda(i))return;}catch(eE){}
     if(!serieObrigatoriaPid(i.pid))return;
-    if(seriesDoItem(i).length>=Math.max(1,+i.qtd||1)){
+    if(seriesInformadasDoItem(i)>=Math.max(1,+i.qtd||1)){
       if(i.serieDepois)i.serieDepois=false;
       return;
     }
@@ -26893,7 +26939,7 @@ function linhasFaltaSerie(lista){
   var m={},ord=[];
   (lista||[]).forEach(function(i){
     if(!itemPedeSerieNaVenda(i))return;
-    var k=i.pid,n=Math.max(1,+i.qtd||1)-seriesDoItem(i).length;
+    var k=i.pid,n=Math.max(1,+i.qtd||1)-seriesInformadasDoItem(i);
     if(n<=0)return;
     if(!m[k]){m[k]={pid:k,nome:i.nome||((prodPorId(k)||{}).nome)||"",qtd:0};ord.push(k);}
     m[k].qtd+=n;
@@ -26929,64 +26975,755 @@ function colherSeriesFalta(lista,loc,pedId){
   return fora;
 }
 /* ===== A CAIXA DAS SÉRIES QUE FALTAM (a mesma da requisição), no salvamento e na instalação ===== */
-var sfCtx=null;
-function abrirSerieFalta(lista,pedId,loc,sub,aoGuardar){
-  var cx=$("sf_corpo");if(!cx)return false;
-  sfCtx={lista:lista,pedId:pedId||"",loc:loc||"",ao:aoGuardar||null};
-  try{serBoxZerar();}catch(eZ){}
-  var linhas=linhasFaltaSerie(lista);
-  if(!linhas.length)return false;
-  $("sf_sub").innerHTML="Purificador e bebedouro não ficam sem número de série. Falta a série de <b>"+
-    linhas.map(function(x){return esc(x.nome)+(x.qtd>1?" ("+x.qtd+" unidades)":"");}).join("</b>, <b>")+
-    /* v668: a série não se digita mais — toca-se na lista do estoque ou lê-se a etiqueta */
-    "</b>. Toque na série do estoque ou leia a etiqueta pela câmera.";
-  $("sf_alerta").innerHTML="";
-  /* v668: não havendo NENHUMA série daquele produto naquele estoque para escolher, a venda não
-     fecha com série — e o caminho é deixar para informar depois, que já existia. O botão só
-     aparece nesse caso: havendo série para escolher, escolhe-se. */
-  var semNada=linhas.filter(function(x){
-    return !seriesEscolhiveisVenda(x.pid,loc||"",pedId||"","").length;});
-  sfCtx.semNada=semNada.map(function(x){return x.pid;});
-  if($("sf_depois")){
-    $("sf_depois").hidden=!semNada.length;
-    if(semNada.length)
-      $("sf_alerta").innerHTML='<div class="note crit"><b>'+esc(MSG_SEM_SERIE_NO_ESTOQUE)+"</b><br>"+
-        "Sem série para escolher, a venda segue com <b>série a informar depois</b> — e, quando for informar, vale esta mesma lista.</div>";
+/* ===== v728 (regra dele, 23/12): CAIXINHA DE SAÍDA + NÚMERO DE SÉRIE CONFERIDO =====
+   A) DE ONDE SAI O ESTOQUE: acabou a troca automática da v619 (e a janela "Manter / Mudar" da
+      v700). No Finalizar, item com instalação marcado na caixinha de uma pessoa que NÃO é quem
+      instala pergunta: caixinha de quem marcou ou caixinha do instalador. As duas ficam sempre
+      liberadas; o saldo é só informação (quem trava é a aprovação, como sempre). A escolha fica no
+      item (saidaEst) e vale até a aprovação. Editar sem mudar o instalador nem o item não pergunta.
+      Estoque da Loja, almoxarifado e favorito do instalador não perguntam.
+   B) A SÉRIE É CONFERIDA, NÃO ESCOLHIDA: onde a peça está na mão (no Finalizar quando quem vende
+      instala ou não há instalação; na janela da instalação quando outra pessoa instala), lê-se a
+      etiqueta pela câmera ou digita-se o número, e o sistema confere NA HORA se ele está na caixinha
+      de onde a peça sai. Na segunda vez com o MESMO número, segue com PENDÊNCIA DE NÚMERO DE SÉRIE
+      (foto da etiqueta obrigatória); o financeiro não aprova até o Administrador resolver.
+   C) Na aprovação: o cartão mostra de onde sai, quem escolheu e a série; quem tem a permissão
+      "trocarCaixinhaAprov" troca a caixinha ali mesmo, conferindo a série da nova.
+   Nada aqui cruza empresa: séries, reserva, companheiro, aviso e lista "a acertar" são da empresa
+   aberta. O código não cria série nem mexe em cadastro: a série que não existe fica "a acertar no
+   estoque", e o acerto é do Oráculo, no banco. */
+function ehCaixinhaPessoa(loc){return String(loc||"").indexOf("colab:")===0;}
+function nomeCaixinha(loc){
+  if(ehCaixinhaPessoa(loc))return "caixinha de "+String(loc).slice(6);
+  return nomeLocal(loc);
+}
+/* o lugar de quem instala para este item: o favorito dele (a sucata, a caixinha) */
+function locDoInstaladorItem(i,inst){
+  var base=locColab(inst),fav=base;
+  try{var f=favoritoDe(inst);if(f)fav=f;}catch(e){}
+  try{if(itemForaDoFavorito(i))return base;}catch(e2){}
+  return fav;
+}
+/* o item mudou nesta edição: incluído, trocado, outra quantidade ou outra caixinha */
+function itemMexidoNaEdicao(i,pE){
+  if(!pE)return true;
+  if(itemNovoOuTrocadoNaVenda(i,pE))return true;
+  var ja=(pE.itens||[]).filter(function(x){return x&&i.vinculo&&x.vinculo===i.vinculo;})[0];
+  return !ja||String(ja.estoque||"")!==String(i.estoque||"");
+}
+/* os itens que pedem a pergunta agora */
+function itensPerguntaCaixinha(){
+  var t="";try{t=temInstalacaoVenda();}catch(e){t="";}
+  if(t!=="sim"&&t!=="agora")return [];
+  var inst="";try{inst=instaladorForm();}catch(e1){inst="";}
+  if(!inst)return [];
+  try{if(semInstaladorAinda())return [];}catch(e2){}
+  try{if(ehValorPrest(valorIresp()))return [];}catch(e3){}
+  var pE=null;try{pE=(typeof pedEditando!=="undefined")?pedEditando:null;}catch(e4){pE=null;}
+  if(pE&&(pE.aprovado||pE.encerrada||pE.status==="Cancelada"))return [];
+  var instAntes="";try{instAntes=pE?quemInstalaPedido(pE):"";}catch(e5){instAntes="";}
+  var L=[];
+  (itens||[]).forEach(function(i,ix){
+    if(!i||!i.pid||ehPlano(i)||ehServico(i))return;
+    try{if(ehEncomenda(i))return;}catch(e6){}
+    var loc="";try{loc=locItemCarrinho(i)||"";}catch(e7){loc="";}
+    if(!ehCaixinhaPessoa(loc))return;                       /* Loja e almoxarifado: sem pergunta */
+    var alvo=locDoInstaladorItem(i,inst);
+    if(loc===alvo||loc===locColab(inst))return;             /* já é de quem instala (ou o favorito dele) */
+    var s=i.saidaEst;
+    if(s&&s.instalador===inst&&s.loc===loc)return;          /* já respondida, nada mudou */
+    /* pedido gravado: item que ninguém mexeu, com o mesmo instalador, fica como está (pedido antigo
+       e o que a v619 já trocou não mudam sozinhos) */
+    if(pE&&instAntes===inst&&!itemMexidoNaEdicao(i,pE))return;
+    L.push({i:i,ix:ix,loc:loc,alvo:alvo,inst:inst});
+  });
+  return L;
+}
+function dispCaixinha(pid,loc){
+  var exc="";try{exc=(typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"";}catch(e){exc="";}
+  var r=0;try{r=(reservasDe(loc,exc)[pid])||0;}catch(e2){r=0;}
+  return Math.max(0,(+saldoEm(pid,loc)||0)-r);
+}
+function textoSaldoCaixinha(pid,loc,q){
+  var d=dispCaixinha(pid,loc);
+  return "tem "+d+(d<q?" — vai precisar requisitar antes da aprovação":"");
+}
+var pcxCtx=null;
+function abrirPerguntaCaixinha(L,depois){
+  var m=$("amaoModal");if(!m||!L||!L.length)return false;
+  pcxCtx={L:L,esc:{},depois:depois||null};
+  if($("am_tit"))$("am_tit").textContent="De onde sai o estoque?";
+  $("am_txt").innerHTML=L.map(function(o,n){
+    var q=+(o.i.qtd||1),y=String(o.loc).slice(6),x=o.inst;
+    var nmAlvo=o.alvo===locColab(x)?"Caixinha de "+x+" (o instalador)":nomeLocal(o.alvo)+" (o favorito de "+x+", que instala)";
+    return '<div class="note warn" style="margin-bottom:8px" data-pcx="'+n+'"><b>'+q+"× "+esc(codNomeItem(o.i))+"</b><br>"+
+      "O instalador é <b>"+esc(x)+"</b> e a peça foi marcada na caixinha de <b>"+esc(y)+"</b>."+
+      '<div style="margin-top:6px;display:grid;gap:4px">'+
+      '<label><input type="radio" name="pcx_'+n+'" value="marcada"> Caixinha de '+esc(y)+" (onde a peça foi marcada) · <span class=\"t-sub\">"+esc(textoSaldoCaixinha(o.i.pid,o.loc,q))+"</span></label>"+
+      '<label><input type="radio" name="pcx_'+n+'" value="instalador"> '+esc(nmAlvo)+" · <span class=\"t-sub\">"+esc(textoSaldoCaixinha(o.i.pid,o.alvo,q))+"</span></label>"+
+      "</div></div>";}).join("")+
+    '<div id="pcx_alerta"></div>';
+  Array.prototype.forEach.call($("am_txt").querySelectorAll("input[type=radio]"),function(r){
+    r.onchange=function(){var n=+String(r.name).slice(4);pcxCtx.esc[n]=r.value;$("pcx_alerta").innerHTML="";};});
+  if($("am_pronto")){$("am_pronto").textContent="Continuar";$("am_pronto").onclick=function(){confirmarPerguntaCaixinha();};}
+  if($("am_voltar")){$("am_voltar").hidden=false;$("am_voltar").onclick=function(){m.hidden=true;pcxCtx=null;};}
+  m.hidden=false;
+  return true;
+}
+function escolherPerguntaCaixinha(n,v){if(!pcxCtx)return false;pcxCtx.esc[n]=v;return true;}
+/* a série é por caixinha: mudou de onde sai, a série conferida cai e a pendência aberta é encerrada */
+function soltarSerieDoItem(i,motivo){
+  var tinha=seriesDoItem(i).join(", ");
+  if(i.series)i.series=[];
+  i.serie="";
+  delete i.serieConf;
+  pendSerieAbertas(i).forEach(function(x){x.encerrada={por:usuarioAtual,em:agoraCarimbo(),motivo:motivo||"a caixinha de saída mudou"};});
+  return tinha;
+}
+function aplicarEscolhaCaixinha(o,escolha){
+  var i=o.i,agora=new Date().toISOString(),de=o.loc;
+  var para=escolha==="instalador"?o.alvo:o.loc,eu=euNoEstoque(),autTx="";
+  if(para!==de){
+    var a=i.autEstoque;
+    if(a)autTx="a autorização "+(a.status==="pendente"?"que esperava ":"dada por ")+(a.resp||donoDoEstoque(a.local)||nomeCaixinha(a.local))+" deixou de valer";
+    i.trocaEst={de:(i.trocaEst&&i.trocaEst.de)||de,para:para,por:usuarioAtual,em:agora,instalador:o.inst,escolhaCaixinha:true,
+      autAntiga:(a&&a.status)||"",reqAntiga:(i.usoEstoque&&i.usoEstoque.reqId)||""};
+    if(a)i.autAnteriores=(i.autAnteriores||[]).concat([{aut:a,por:usuarioAtual,em:agora,motivo:"a saída passou para a "+nomeCaixinha(para)}]);
+    /* a requisição antiga já recebida não se cancela: o histórico manda transferir */
+    try{var rq=i.usoEstoque&&i.usoEstoque.reqId?requisicoes.filter(function(x){return x.id===i.usoEstoque.reqId;})[0]:null;
+      if(rq&&(rq.status==="concluida"||(rq.itens||[]).some(function(x){return x.recebido;})))i.trocaEst.recebido=true;}catch(eRq){}
+    var serA=controlaSeriePid(i.pid)?soltarSerieDoItem(i,"a caixinha de saída mudou no Finalizar"):"";
+    if(serA)i.trocaEst.serieAntes=serA;
+    i.estoque=para;delete i.autEstoque;delete i.usoEstoque;
+  }else{
+    i.estoque=de;
+    /* sair da caixinha de outra pessoa continua com a autorização de estoque de hoje */
+    if(precisaAutorizacaoEstoque(de,eu)){if(!(i.autEstoque&&i.autEstoque.local===de))i.autEstoque=novaAutEstoque(de,eu);}
   }
-  /* v668: a mesma lista e a mesma trava da venda */
-  serBoxMontar(cx,linhas,pedId||"",loc||"",{chips:true,exigir:true,semDigitar:true});
+  i.estEscolhido=true;
+  i.saidaEst={loc:para,marcada:de,instalador:o.inst,por:usuarioAtual,em:agora,escolha:escolha,novo:true,autAntiga:autTx};
+}
+function confirmarPerguntaCaixinha(){
+  var c=pcxCtx;if(!c)return false;
+  var falta=c.L.filter(function(o,n){return !c.esc[n];});
+  if(falta.length){if($("pcx_alerta"))$("pcx_alerta").innerHTML='<div class="note crit">Escolha de onde sai '+
+    falta.map(function(o){return "<b>"+esc(o.i.nome||"")+"</b>";}).join(", ")+".</div>";return false;}
+  c.L.forEach(function(o,n){aplicarEscolhaCaixinha(o,c.esc[n]);});
+  $("amaoModal").hidden=true;pcxCtx=null;
+  try{render();}catch(eR){}
+  try{ajustarSelecaoSerieVenda();}catch(eA){}
+  if(c.depois)try{c.depois();}catch(eD){console.warn(eD);}
+  return true;
+}
+window.__caixinhaMF={itens:function(){return itensPerguntaCaixinha().map(function(o){return o.ix;});},
+  abrir:function(){return abrirPerguntaCaixinha(itensPerguntaCaixinha());},escolher:escolherPerguntaCaixinha,
+  confirmar:confirmarPerguntaCaixinha,aberta:function(){return !!pcxCtx;}};
+/* o histórico verdadeiro da escolha, ao gravar o pedido (nunca "Instalador trocado" sem troca) */
+function registrarSaidasEstoque(p){
+  var mudou=false;
+  itensDeEstoque(p).forEach(function(it){
+    var s=it.saidaEst;
+    if(s&&s.novo){
+      registrarEvento(p,"Estoque sai da "+nomeCaixinha(s.loc)+" — escolhido por "+s.por+
+        (s.escolha==="serie"?" na conferência da série":" ao finalizar")+"; instalador: "+(s.instalador||"—")+
+        (s.marcada&&s.marcada!==s.loc?" (a peça estava marcada na "+nomeCaixinha(s.marcada)+")":"")+
+        " · "+(it.qtd||1)+"× "+(it.nome||"")+(s.autAntiga?" · "+s.autAntiga:""));
+      delete s.novo;delete s.autAntiga;mudou=true;
+    }
+    (it.seriePend||[]).forEach(function(x){
+      if(!x||!x.novo)return;
+      registrarEvento(p,"PENDÊNCIA DE NÚMERO DE SÉRIE: "+(it.nome||"")+" · o número "+x.serie+" não está na "+nomeCaixinha(x.loc)+
+        " (conferido "+((x.tentativas||[]).length||2)+" vezes) · foto da etiqueta anexada · "+x.por+
+        ". O financeiro só aprova depois que o Administrador resolver.");
+      delete x.novo;mudou=true;
+    });
+  });
+  return mudou;
+}
+/* ---------- B) a conferência da série ---------- */
+function pendSerieAbertas(i){return ((i&&i.seriePend)||[]).filter(function(x){return x&&!x.resolvida&&!x.encerrada;});}
+/* quantas unidades do item já têm número: as séries + as pendências ainda não resolvidas */
+function seriesInformadasDoItem(i){return seriesDoItem(i).length+pendSerieAbertas(i).length;}
+function mesclarPorId(lista,docs){
+  (docs||[]).forEach(function(o){
+    if(!o||!o.id)return;
+    for(var k=0;k<lista.length;k++)if(lista[k]&&lista[k].id===o.id){lista[k]=o;return;}
+    lista.push(o);
+  });
+}
+/* proteção 6: a conferência olha o banco NA HORA — o que outro aparelho acabou de gravar
+   (pedido, rascunho e série) entra antes de conferir */
+async function atualizarParaConferirSerie(){
+  if(typeof window.__antesConfSerieMF==="function"){try{await window.__antesConfSerieMF();}catch(eT){}}
+  if(!db||window.MODO_DEMO_MF||typeof db.mudancas!=="function"){try{esquecerReservaSerie();}catch(e0){}return;}
+  var desde=new Date(Date.now()-3*86400000).toISOString();
+  try{var sp=await db.mudancas("pedidos",desde,{});
+    mesclarPorId(pedidos,((sp&&sp.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;}));}catch(e1){}
+  try{var sr=await db.mudancas("rascunhos",desde,{});
+    mesclarPorId(rascunhos,((sr&&sr.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;}));}catch(e2){}
+  try{if(seriesLidas){var ss=await db.mudancas("series",desde,{});
+    mesclarPorId(seriesCad,((ss&&ss.docs)||[]).map(function(d){var o=d.data()||{};o.id=d.id;return o;}));}}catch(e3){}
+  try{esquecerReservaSerie();}catch(e4){}
+}
+function textoSerieReservada(v,oc){
+  var p=(oc&&oc.pedido)||{};
+  if(oc&&oc.rasc)return "Essa série já está numa venda guardada (rascunho) de "+(p.vendedor||"outra pessoa")+". Use outro aparelho.";
+  return "Essa série já está no pedido "+(p.numero||"sem número")+" de "+(p.vendedor||"outra pessoa")+". Use outro aparelho.";
+}
+function serieEstaNaCaixinha(s,pid,loc){
+  var n=normSerie(s);
+  return (seriesCad||[]).some(function(d){return serieDaLoja(d)&&d.serieNorm===n&&d.situacao==="estoque"&&d.local===loc&&(!pid||d.produtoId===pid);});
+}
+/* onde está este número AGORA, para este produto e esta caixinha */
+async function serieNaCaixinhaAgora(v,pid,loc,pedId){
+  var nn=normSerie(v);
+  try{if(serieRepetivel(v)&&!ehSeminovoPid(pid))
+    return {texto:"O número "+v+" é o dos aparelhos antigos sem série de fábrica: só vale em seminovo ou usado. Leia a etiqueta deste aparelho."};}catch(eR){}
+  try{await carregarSeries();}catch(eC){}
+  await atualizarParaConferirSerie();
+  var oc=null;try{oc=serieOcupada(nn,pedId||"");}catch(e1){oc=null;}
+  if(oc)return {reservada:true,texto:textoSerieReservada(v,oc)};
+  var eq=null;try{eq=ivsAparelhoDaSerie(nn);}catch(e2){eq=null;}
+  if(eq)return {texto:"O número "+v+" já está no aparelho de "+(eq.cliente||"um cliente")+". Confira a etiqueta e tente de novo."};
+  var docs=(seriesCad||[]).filter(function(d){return serieDaLoja(d)&&d.serieNorm===nn&&(!pid||d.produtoId===pid);});
+  for(var k=0;k<docs.length;k++){
+    var fr=await lerSerieNoBanco(docs[k].id);
+    if(fr)Object.keys(fr).forEach(function(c){if(c!=="id")docs[k][c]=fr[c];});
+  }
+  var d=docs.filter(function(x){return x.situacao==="estoque";})[0]||null;
+  if(d&&d.local===loc){
+    var resR=false;try{resR=serieReservadaReq(d,"");}catch(e3){resR=false;}
+    if(!resR)return {ok:true,d:d};
+    return {texto:"O número "+v+" está na "+nomeCaixinha(loc)+", mas está separado para outra saída. Fale com o almoxarifado."};
+  }
+  if(d&&ehCaixinhaPessoa(d.local))return {outra:d.local,texto:"Esse número está na "+nomeCaixinha(d.local)+". Sair de lá?"};
+  if(d)return {texto:"O número "+v+" não está na "+nomeCaixinha(loc)+": ele está no "+nomeLocal(d.local)+". Confira a etiqueta e tente de novo."};
+  return {texto:"Esse número não está na "+nomeCaixinha(loc)+". Confira a etiqueta e tente de novo."};
+}
+window.__serieAgoraMF=function(v,pid,loc,ped){return serieNaCaixinhaAgora(v,pid,loc,ped);};
+var sfCtx=null;
+function locConfSerie(i){
+  var c=sfCtx;
+  if(c&&c.ped){try{return localDoItemVenda(c.ped,i)||c.loc||"";}catch(e){return (c&&c.loc)||"";}}
+  if(c&&c.todos&&c.loc)return c.loc;
+  /* v728: incluir produto na instalação — a caixinha é a do próprio item (quem instala, ou o colega) */
+  if(c&&c.fixo)return (i&&i.estoque)||c.loc||"";
+  var l="";
+  if(i&&i.estoque){try{l=localDaSerieItemVenda(i)||"";}catch(e2){l="";}}
+  if(!l&&c&&c.loc)l=c.loc;
+  if(!l){try{l=localDaSerieItemVenda(i)||"";}catch(e3){l="";}}
+  return l;
+}
+function montarLinhasConfSerie(c,manter){
+  var antes={};(manter||[]).forEach(function(L){antes[L.ix+"|"+L.un]=L;});
+  c.linhas=[];
+  var pE=null;try{pE=(typeof pedEditando!=="undefined")?pedEditando:null;}catch(e){pE=null;}
+  (c.lista||[]).forEach(function(i,ix){
+    if(!itemPedeSerieNaVenda(i))return;
+    if(!c.ped&&!c.todos&&!c.fixo&&pE&&!itemMexidoNaEdicao(i,pE))return;
+    var q=Math.max(1,+i.qtd||1),ja=seriesInformadasDoItem(i);
+    for(var un=ja+1;un<=q;un++){
+      var L=antes[ix+"|"+un]||{tent:[],ok:"",modo:"",pend:"",foto:null,outra:"",msg:"",digitado:"",ofertaPend:""};
+      L.ix=ix;L.i=i;L.un=un;c.linhas.push(L);
+    }
+  });
+}
+function abrirSerieFalta(lista,pedId,loc,sub,aoGuardar,opc){
+  var cx=$("sf_corpo");if(!cx)return false;
+  var ped=null;
+  if(pedId){ped=(pedidos||[]).filter(function(x){return x.id===pedId;})[0]||null;if(ped&&ped.itens!==lista)ped=null;}
+  sfCtx={lista:lista,pedId:pedId||"",loc:loc||"",ao:aoGuardar||null,ped:ped,linhas:[],todos:!!(opc&&opc.todos),fixo:!!(opc&&opc.fixo),inst:(opc&&opc.inst)||""};
+  try{serBoxZerar();}catch(eZ){}
+  montarLinhasConfSerie(sfCtx);
+  if(!sfCtx.linhas.length){sfCtx=null;return false;}
+  var nomesF=[];sfCtx.linhas.forEach(function(L){var nm=L.i.nome||"";if(nomesF.indexOf(nm)<0)nomesF.push(nm);});
+  $("sf_sub").innerHTML=(sub?sub+"<br>":"")+"Purificador e bebedouro não ficam sem número de série. Falta o número de <b>"+nomesF.map(esc).join("</b>, <b>")+"</b>. <b>Leia a etiqueta pela câmera ou digite o número</b> "+
+    "de cada aparelho e toque em Conferir: o sistema confere se ele está na caixinha de onde a peça sai.";
+  $("sf_alerta").innerHTML="";
+  if($("sf_depois"))$("sf_depois").hidden=true;
+  if($("sf_ok"))$("sf_ok").textContent="Continuar";
+  desenharConfSerie();
   $("sfModal").hidden=false;
   return true;
 }
-window.__abrirSerieFaltaMF=function(l,p,o,s,f){return abrirSerieFalta(l,p,o,s,f);};
+window.__abrirSerieFaltaMF=function(l,p,o,s,f,op){return abrirSerieFalta(l,p,o,s,f,op);};
+function htmlOfertaPend(n,L){
+  var loc=locConfSerie(L.i);
+  return '<div class="note crit" style="margin-top:6px" data-sfoferta="'+n+'"><b>O número '+esc(L.ofertaPend)+" não está na "+esc(nomeCaixinha(loc))+
+    " pela segunda vez.</b> Se a etiqueta diz mesmo esse número, siga com <b>pendência de número de série</b>: tire uma foto da etiqueta. "+
+    "O Administrador confere pela foto e o financeiro só aprova depois."+
+    '<div style="margin-top:6px;display:flex;gap:8px;flex-wrap:wrap;align-items:center">'+
+    '<label class="btn ghost sm" style="cursor:pointer">'+(L.foto?"Trocar a foto":"Tirar a foto da etiqueta")+
+    '<input type="file" accept="image/*" capture="environment" data-sffoto="'+n+'" hidden></label>'+
+    (L.foto?miniaturaAnexo(L.foto,"anx-mini"):"")+
+    '<button class="btn sm" type="button" data-sfpend="'+n+'"'+(L.foto?"":" disabled")+">Seguir com pendência</button></div></div>";
+}
+function desenharConfSerie(){
+  var c=sfCtx;if(!c||!$("sf_corpo"))return;
+  var temLeitor=typeof window["__lerCodigoMF"]==="function";
+  var w=$("sf_corpo");
+  w.innerHTML=c.linhas.map(function(L,n){
+    var i=L.i,q=Math.max(1,+i.qtd||1),loc=locConfSerie(i);
+    var cab="<b>"+esc(i.nome||"")+"</b>"+(q>1?" · unidade "+L.un+" de "+q:"")+" · sai da <b>"+esc(nomeCaixinha(loc))+"</b>";
+    if(L.ok)return '<div class="note ok" data-sfl="'+n+'" data-sfok="1">'+cab+"<br>✓ Número <b>"+esc(L.ok)+"</b> conferido"+
+      (L.modo==="leitor"?" (lido na etiqueta)":" (digitado)")+'. <button class="btn mut sm" type="button" data-sfdesfaz="'+n+'">Trocar</button></div>';
+    if(L.pend)return '<div class="note warn" data-sfl="'+n+'" data-sfpendok="1">'+cab+"<br><b>PENDÊNCIA DE NÚMERO DE SÉRIE</b> · número "+esc(L.pend)+
+      " com a foto da etiqueta. O Administrador confere e o financeiro só aprova depois. "+
+      '<button class="btn mut sm" type="button" data-sfdesfaz="'+n+'">Desfazer</button></div>';
+    return '<div class="note" data-sfl="'+n+'">'+cab+
+      '<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px"><input id="sfl_in_'+n+'" data-sfin="'+n+'" autocomplete="off" '+
+      'placeholder="Número da etiqueta" style="flex:1;min-width:150px" aria-label="Número de série de '+esc(i.nome||"")+'">'+
+      (temLeitor?'<button class="btn ghost sm" type="button" data-sfler="'+n+'">Ler a etiqueta</button>':"")+
+      '<button class="btn sm" type="button" data-sfconf="'+n+'">Conferir</button></div>'+
+      '<div id="sfl_msg_'+n+'">'+(L.msg||"")+"</div>"+(L.ofertaPend?htmlOfertaPend(n,L):"")+"</div>";
+  }).join("");
+  c.linhas.forEach(function(L,n){var el=$("sfl_in_"+n);if(el)el.value=L.digitado||"";});
+  function cada(sel,fn){Array.prototype.forEach.call(w.querySelectorAll(sel),fn);}
+  cada("[data-sfin]",function(el){var n=+el.getAttribute("data-sfin");
+    el.oninput=function(){c.linhas[n].digitado=el.value;};
+    el.onchange=function(){c.linhas[n].digitado=el.value;
+      /* veio do leitor: confere sozinho */
+      if(el.__escolhido&&String(el.__escolhido)===el.value)conferirLinhaSerie(n);};
+    el.onkeydown=function(ev){if(ev.key==="Enter"){ev.preventDefault();conferirLinhaSerie(n);}};});
+  cada("[data-sfler]",function(b){b.onclick=function(){var el=$("sfl_in_"+b.getAttribute("data-sfler"));
+    if(el&&window.__lerCodigoMF)window.__lerCodigoMF(el);};});
+  cada("[data-sfconf]",function(b){b.onclick=function(){conferirLinhaSerie(+b.getAttribute("data-sfconf"));};});
+  cada("[data-sfdesfaz]",function(b){b.onclick=function(){var L=c.linhas[+b.getAttribute("data-sfdesfaz")];
+    L.ok="";L.pend="";L.foto=null;L.ofertaPend="";L.msg="";desenharConfSerie();};});
+  cada("[data-sfsair]",function(b){b.onclick=function(){sairDaOutraCaixinha(+b.getAttribute("data-sfsair"));};});
+  cada("[data-sffoto]",function(inp){inp.onchange=function(){var n=+inp.getAttribute("data-sffoto"),f=inp.files&&inp.files[0];
+    if(!f)return;
+    lerAnexo(f).then(function(x){
+      if(x.tipo!=="imagem"){toast("A foto da etiqueta tem de ser uma imagem.");return;}
+      fotoPendLinha(n,x);
+    }).catch(function(e){toast((e&&e.message)||"Não consegui ler a foto.");});};});
+  cada("[data-sfpend]",function(b){b.onclick=function(){seguirComPendencia(+b.getAttribute("data-sfpend"));};});
+}
+function fotoPendLinha(n,x){
+  var c=sfCtx;if(!c||!c.linhas[n])return false;
+  x.nome=x.nome||"etiqueta.jpg";x.etiquetaSerie=true;
+  c.linhas[n].foto=x;desenharConfSerie();return true;
+}
+/* proteção 7: sem a foto anexada a pendência não nasce */
+function seguirComPendencia(n){
+  var c=sfCtx;if(!c)return false;var L=c.linhas[n];if(!L||!L.ofertaPend)return false;
+  if(!L.foto||L.foto.tipo!=="imagem"||!L.foto.dados){
+    L.msg='<div class="note crit" style="margin-top:6px">Tire a foto da etiqueta: sem a foto a pendência não é criada.</div>';
+    desenharConfSerie();return false;}
+  L.pend=L.ofertaPend;L.ofertaPend="";L.msg="";desenharConfSerie();
+  return true;
+}
+async function conferirLinhaSerie(n){
+  var c=sfCtx;if(!c)return null;var L=c.linhas[n];if(!L)return null;
+  var el=$("sfl_in_"+n);
+  var v=String((el?el.value:L.digitado)||"").trim();
+  var modo=(el&&el.__escolhido&&String(el.__escolhido).trim()===v)?"leitor":"digitado";
+  function msg(t,cls){L.msg='<div class="note '+(cls||"crit")+'" style="margin-top:6px">'+t+"</div>";desenharConfSerie();}
+  L.ofertaPend="";L.outra="";L.digitado=v;
+  if(!v){msg("Leia a etiqueta pela câmera ou digite o número do aparelho.");return null;}
+  var nn=normSerie(v),i=L.i,loc=locConfSerie(i);
+  /* proteção 2: o mesmo número não vale duas vezes na mesma venda */
+  var dup=c.linhas.some(function(o,j){return j!==n&&((o.ok&&normSerie(o.ok)===nn)||(o.pend&&normSerie(o.pend)===nn));})||
+    (c.lista||[]).some(function(x){return seriesDoItem(x).some(function(s){return normSerie(s)===nn;})||
+      pendSerieAbertas(x).some(function(pp){return normSerie(pp.serie)===nn;});});
+  if(dup){msg("O número <b>"+esc(v)+"</b> já foi usado em outro aparelho desta venda. Cada aparelho tem o seu número: confira a etiqueta.");return "repetida";}
+  L.msg='<div class="note" style="margin-top:6px">Conferindo no estoque…</div>';desenharConfSerie();
+  var r=await serieNaCaixinhaAgora(v,i.pid,loc,c.pedId);
+  if(sfCtx!==c)return null;
+  if(r.ok){L.ok=v;L.modo=modo;L.loc=loc;L.msg="";L.tent.push(nn);desenharConfSerie();return "ok";}
+  if(r.reservada){msg(esc(r.texto));return "reservada";}
+  /* na troca da aprovação a caixinha já foi escolhida: o número de outra caixinha não muda nada */
+  if(r.outra&&c.todos){L.tent.push(nn);msg(esc("Esse número está na "+nomeCaixinha(r.outra)+", não na "+nomeCaixinha(loc)+". Confira a etiqueta e tente de novo."));return "nao";}
+  if(r.outra){L.tent.push(nn);L.outra=r.outra;
+    msg(esc(r.texto)+'<div style="margin-top:6px"><button class="btn sm" type="button" data-sfsair="'+n+'">Sair da '+esc(nomeCaixinha(r.outra))+"</button></div>","warn");
+    return "outra";}
+  /* não está: na segunda vez com o MESMO número, oferece a pendência */
+  var jaTentou=L.tent.indexOf(nn)>=0;
+  L.tent.push(nn);
+  if(jaTentou){L.ofertaPend=v;L.msg="";desenharConfSerie();return "pendencia";}
+  msg(esc(r.texto));
+  return "nao";
+}
+/* o número está na caixinha do companheiro (mesma empresa): a peça passa a sair de lá — com a
+   autorização de estoque de hoje — e as séries deste item conferidas na caixinha antiga caem */
+function sairDaOutraCaixinha(n){
+  var c=sfCtx;if(!c)return false;var L=c.linhas[n];if(!L||!L.outra)return false;
+  var i=L.i,de=locConfSerie(i),para=L.outra,agora=new Date().toISOString(),eu=euNoEstoque(),v=L.digitado,modo="digitado";
+  var el=$("sfl_in_"+n);if(el&&el.__escolhido&&String(el.__escolhido).trim()===v)modo="leitor";
+  var inst="";try{inst=c.ped?quemInstalaPedido(c.ped):(c.fixo?(c.inst||""):instaladorForm());}catch(e){inst="";}
+  var a=i.autEstoque,autTx="";
+  if(a&&a.local!==para){autTx="a autorização "+(a.status==="pendente"?"que esperava ":"dada por ")+(a.resp||nomeCaixinha(a.local))+" deixou de valer";
+    i.autAnteriores=(i.autAnteriores||[]).concat([{aut:a,por:usuarioAtual,em:agora,motivo:"a saída passou para a "+nomeCaixinha(para)}]);}
+  soltarSerieDoItem(i,"a caixinha de saída mudou na conferência da série");
+  i.estoque=para;i.estEscolhido=true;delete i.usoEstoque;
+  if(precisaAutorizacaoEstoque(para,eu)){if(!(i.autEstoque&&i.autEstoque.local===para))i.autEstoque=novaAutEstoque(para,eu);}
+  else delete i.autEstoque;
+  i.saidaEst={loc:para,marcada:de,instalador:inst,por:usuarioAtual,em:agora,escolha:"serie",novo:true,autAntiga:autTx};
+  if(c.ped){registrarSaidasEstoque(c.ped);}
+  var velhas=c.linhas;
+  velhas.forEach(function(o){if(o.i===i){o.ok="";o.pend="";o.foto=null;o.ofertaPend="";o.tent=[];o.msg="";}});
+  montarLinhasConfSerie(c,velhas);
+  var primeira=c.linhas.filter(function(o){return o.i===i;})[0];
+  if(primeira){primeira.ok=v;primeira.modo=modo;primeira.loc=para;primeira.tent=[normSerie(v)];}
+  c.linhas.forEach(function(o){if(o.i===i&&o!==primeira)o.msg='<div class="note warn" style="margin-top:6px">A caixinha mudou: confira este aparelho na '+esc(nomeCaixinha(para))+".</div>";});
+  desenharConfSerie();
+  try{render();}catch(eR){}
+  toast("A peça passa a sair da "+nomeCaixinha(para)+"."+(i.autEstoque?" A venda espera a autorização de "+(i.autEstoque.resp||nomeCaixinha(para))+".":""));
+  return true;
+}
 function guardarSerieFalta(){
-  if(!sfCtx)return false;
-  colherSeriesFalta(sfCtx.lista,sfCtx.loc,sfCtx.pedId);
-  var rep="";
-  (sfCtx.lista||[]).forEach(function(i){
-    seriesDoItem(i).forEach(function(s){
-      if(!rep&&itemComAMesmaSerie(sfCtx.lista,s,i))rep=s;
-    });
+  var c=sfCtx;if(!c)return false;
+  var falta=c.linhas.filter(function(L){return !L.ok&&!L.pend;});
+  if(falta.length){
+    $("sf_alerta").innerHTML='<div class="note crit">Falta conferir o número de <b>'+
+      falta.map(function(L){return esc(L.i.nome||"")+(Math.max(1,+L.i.qtd||1)>1?" (unidade "+L.un+")":"");}).join("</b>, <b>")+
+      "</b>: leia a etiqueta ou digite o número e toque em Conferir.</div>";
+    return false;
+  }
+  if(c.linhas.some(function(L){return L.pend&&!(L.foto&&L.foto.dados);})){
+    $("sf_alerta").innerHTML='<div class="note crit">A pendência de número de série precisa da foto da etiqueta.</div>';return false;}
+  c.linhas.forEach(function(L){
+    var i=L.i;
+    if(L.ok){
+      i.series=seriesDoItem(i).concat([L.ok]);
+      if(!String(i.serie||"").trim())i.serie=i.series[0];
+      i.serieConf=(i.serieConf||[]).concat([{serie:L.ok,loc:L.loc||locConfSerie(i),por:usuarioAtual,em:agoraCarimbo(),
+        modo:L.modo||"digitado",tentativas:L.tent.length||1}]);
+    }else if(L.pend){
+      var x={id:uid(),serie:L.pend,loc:locConfSerie(i),produto:i.nome||"",pid:i.pid,por:usuarioAtual,em:agoraCarimbo(),
+        tentativas:L.tent.slice(),foto:L.foto,novo:true};
+      i.seriePend=(i.seriePend||[]).concat([x]);
+    }
+    if(seriesInformadasDoItem(i)>=Math.max(1,+i.qtd||1)&&i.serieDepois)i.serieDepois=false;
   });
-  if(rep){
-    $("sf_alerta").innerHTML='<div class="note crit">A série '+esc(rep)+" está em dois itens desta "+
-      "venda — cada aparelho tem a sua série.</div>";
-    return false;
-  }
-  var ainda=linhasFaltaSerie(sfCtx.lista);
-  if(ainda.length){
-    $("sf_alerta").innerHTML='<div class="note crit">Ainda falta a série de <b>'+
-      ainda.map(function(x){return esc(x.nome)+(x.qtd>1?" ("+x.qtd+")":"");}).join("</b>, <b>")+
-      "</b>.</div>";
-    return false;
-  }
-  var ao=sfCtx.ao;
+  if(c.ped)registrarSaidasEstoque(c.ped);
+  try{esquecerReservaSerie();}catch(eE){}
+  var ao=c.ao;
   $("sfModal").hidden=true;sfCtx=null;
   try{serBoxZerar();}catch(eZ){}
   if(ao)try{ao();}catch(eA){console.warn("depois das séries",eA);}
   return true;
 }
 window.__guardarSerieFaltaMF=function(){return guardarSerieFalta();};
+window.__confSerieMF={conferir:function(n){return conferirLinhaSerie(n);},
+  digitar:function(n,v,lido){var el=$("sfl_in_"+n);if(el){el.value=v;if(lido)el.__escolhido=v;}if(sfCtx&&sfCtx.linhas[n])sfCtx.linhas[n].digitado=v;return !!el;},
+  foto:function(n,x){return fotoPendLinha(n,x);},pendencia:function(n){return seguirComPendencia(n);},
+  sair:function(n){return sairDaOutraCaixinha(n);},guardar:function(){return guardarSerieFalta();},
+  linhas:function(){return sfCtx?sfCtx.linhas.map(function(L){return {nome:L.i.nome,un:L.un,ok:L.ok,pend:L.pend,oferta:L.ofertaPend,
+    outra:L.outra,tent:L.tent.length,pid:L.i.pid,loc:locConfSerie(L.i),msg:String(L.msg||"").replace(/<[^>]+>/g,"")};}):null;},
+  aberta:function(){return !!sfCtx;}};
+/* ---------- a trava da aprovação e a lista "a acertar" ---------- */
+/* a linha do item no cartão da aprovação: quem escolheu, a série conferida, a pendência e a troca */
+function htmlSaidaItemFin(p,i,ix){
+  if(!i||ehPlano(i)||ehServico(i))return "";
+  var h="";
+  if(i.saidaEst)h+=' <span class="t-sub">· escolhido por '+esc(i.saidaEst.por||"—")+"</span>";
+  var conf=(i.serieConf||[]).map(function(x){return x.serie;});
+  if(conf.length)h+=' <span class="pill p-ok">série conferida: '+esc(conf.join(", "))+"</span>";
+  pendSerieAbertas(i).forEach(function(x){h+=' <span class="pill p-crit">pendência de série: '+esc(x.serie)+"</span>";});
+  seriesAcertarDoItem(i).forEach(function(x){var s2=x.resolvida.serie||x.serie;
+    if(!serieEstaNaCaixinha(s2,i.pid,x.resolvida.loc||x.loc))h+=' <span class="pill p-warn">série '+esc(s2)+" a acertar no estoque</span>";});
+  var enc=false;try{enc=ehEncomenda(i);}catch(e){enc=false;}
+  if(i.pid&&!enc&&podeTrocarCaixinhaAprov(p))h+=' <button class="btn ghost sm" type="button" data-fintrocacx="'+esc(p.id)+"|"+ix+'">Trocar a caixinha</button>';
+  return h;
+}
+function seriesAcertarDoItem(i){
+  return ((i&&i.seriePend)||[]).filter(function(x){return x&&x.resolvida&&x.resolvida.acertar&&!x.encerrada;});
+}
+/* "" = pode aprovar; senão o motivo */
+function travaSerieAprov(p){
+  if(!p)return "";
+  var L=[];
+  (p.itens||[]).forEach(function(i){
+    pendSerieAbertas(i).forEach(function(x){L.push("pendência de número de série em "+(i.nome||"")+" (número "+x.serie+")");});
+    seriesAcertarDoItem(i).forEach(function(x){
+      var s=x.resolvida.serie||x.serie,loc=x.resolvida.loc||x.loc;
+      if(serieEstaNaCaixinha(s,i.pid,loc))return;
+      if(seriesCad.some(function(d){return serieDaLoja(d)&&d.serieNorm===normSerie(s)&&d.situacao==="cliente"&&d.pedidoId===p.id;}))return;
+      L.push("série "+s+" de "+(i.nome||"")+" a acertar no estoque ("+nomeCaixinha(loc)+")");});
+  });
+  return L.length?"Falta resolver o número de série: "+L.join(" · ")+".":"";
+}
+/* B9: a série conferida ainda está na caixinha de onde sai (ou já foi para o cliente deste pedido) */
+function seriesConferidasFora(p){
+  if(!seriesLidas)return "";
+  var L=[];
+  itensDeEstoque(p).forEach(function(it){
+    var loc=localDoItemVenda(p,it);
+    (it.serieConf||[]).forEach(function(x){
+      if(seriesDoItem(it).map(normSerie).indexOf(normSerie(x.serie))<0)return;
+      var n=normSerie(x.serie);
+      var ok=(seriesCad||[]).some(function(d){return serieDaLoja(d)&&d.serieNorm===n&&
+        ((d.situacao==="estoque"&&d.local===loc)||(d.situacao==="cliente"&&d.pedidoId===p.id)||
+         (d.situacao===SIT_VENDA_AGUARD&&(d.vendaAguard||{}).pedidoId===p.id));});
+      if(!ok)L.push("a série "+x.serie+" ("+(it.nome||"")+") não está mais na "+nomeCaixinha(loc));
+    });
+  });
+  return L.length?"Confira no estoque: "+L.join(" · ")+". O Administrador troca o número na ficha do pedido.":"";
+}
+function seriesAAcertar(){
+  var L=[];
+  (pedidos||[]).forEach(function(p){
+    if(!p||p.loja!==lojaAtual||p.status==="Cancelada"||p.cancelado||p.teste)return;
+    (p.itens||[]).forEach(function(i){
+      seriesAcertarDoItem(i).forEach(function(x){
+        var s=x.resolvida.serie||x.serie,loc=x.resolvida.loc||x.loc;
+        var acertada=serieEstaNaCaixinha(s,i.pid,loc)||(seriesCad||[]).some(function(d){return serieDaLoja(d)&&d.serieNorm===normSerie(s)&&d.situacao==="cliente"&&d.pedidoId===p.id;});
+        L.push({empresa:nomeLojaId(p.loja),loja:p.loja,caixinha:nomeCaixinha(loc),local:loc,produto:i.nome||"",pid:i.pid,serie:s,
+          pedido:p.numero||"",pedidoId:p.id,por:x.resolvida.por,em:x.resolvida.em,acertada:acertada});
+      });
+    });
+  });
+  return L;
+}
+window.__seriesAcertarMF=function(){return seriesAAcertar();};
+function htmlSeriesAAcertar(){
+  var adm=false;try{adm=ehAdministrador();}catch(e){adm=false;}
+  if(!adm)return "";
+  var L=seriesAAcertar().filter(function(x){return !x.acertada;});
+  if(!L.length)return "";
+  return '<div class="note warn" data-acertar="1" style="margin-bottom:12px"><b>Séries a acertar no estoque ('+L.length+")</b> — confirmadas pelo Administrador "+
+    "numa pendência de número de série, mas que não existem na caixinha. O acerto é feito no banco; até lá a aprovação do pedido fica travada."+
+    '<div style="overflow:auto;margin-top:8px"><table class="tbl"><thead><tr><th>Empresa</th><th>Caixinha</th><th>Produto</th><th>Série</th><th>Pedido</th></tr></thead><tbody>'+
+    L.map(function(x){return "<tr><td>"+esc(x.empresa)+"</td><td>"+esc(x.caixinha)+"</td><td>"+esc(x.produto)+"</td><td><b>"+esc(x.serie)+"</b></td><td>"+esc(x.pedido)+"</td></tr>";}).join("")+
+    "</tbody></table></div></div>";
+}
+/* a ficha do pedido: de onde sai cada item, a série conferida, a pendência com a foto */
+function htmlSerieConfPedido(p){
+  if(!p)return "";
+  var adm=false;try{adm=ehAdministrador();}catch(e){adm=false;}
+  var aberta=vendaPendente(p)&&p.status!=="Cancelada";
+  var h=[];
+  (p.itens||[]).forEach(function(i,ix){
+    if(!i)return;
+    var s=i.saidaEst,conf=i.serieConf||[],pend=(i.seriePend||[]);
+    if(!s&&!conf.length&&!pend.length)return;
+    var linhas=[];
+    if(s)linhas.push("Sai da <b>"+esc(nomeCaixinha(s.loc))+"</b> · escolhido por "+esc(s.por||"—")+
+      (s.escolha==="aprovacao"?" na aprovação":s.escolha==="serie"?" na conferência da série":" ao finalizar")+
+      (s.instalador?" · instalador: "+esc(s.instalador):""));
+    if(conf.length)linhas.push("Série conferida: <b>"+esc(conf.map(function(x){return x.serie;}).join(", "))+"</b>");
+    pend.forEach(function(x){
+      var foto=x.foto&&x.foto.dados?'<button type="button" class="anx-chip" data-anxver="serpend:'+esc(p.id)+":"+esc(x.id)+'">'+miniaturaAnexo(x.foto,"x")+
+        '<span class="anx-cn">foto da etiqueta</span></button>':"";
+      if(x.encerrada){linhas.push('<span class="t-sub">Pendência de série '+esc(x.serie)+" encerrada: "+esc(x.encerrada.motivo||"")+" · "+esc(x.encerrada.por||"")+"</span>");return;}
+      if(x.resolvida){
+        var r=x.resolvida,acertar=r.acertar&&!serieEstaNaCaixinha(r.serie||x.serie,i.pid,r.loc||x.loc);
+        linhas.push((acertar?'<span class="pill p-warn">resolvida — a acertar no estoque</span> ':'<span class="pill p-ok">pendência resolvida</span> ')+
+          (r.acao==="trocou"?"trocou o número "+esc(x.serie)+" pelo <b>"+esc(r.serie)+"</b>":"confirmou o número digitado <b>"+esc(x.serie)+"</b>")+
+          " · "+esc(r.por||"")+foto);
+        return;
+      }
+      linhas.push('<span class="pill p-crit">PENDÊNCIA DE NÚMERO DE SÉRIE</span> número <b>'+esc(x.serie)+"</b> não está na "+esc(nomeCaixinha(x.loc))+
+        " · "+esc(x.por||"")+foto+
+        (adm&&aberta?' <button class="btn sm" type="button" data-spdres="'+esc(p.id)+"|"+ix+"|"+esc(x.id)+'">Resolver</button>':
+          (aberta?' <span class="t-sub">O Administrador resolve; o financeiro só aprova depois.</span>':"")));
+    });
+    h.push("<div style=\"margin-top:4px\"><b>"+(i.qtd||1)+"× "+esc(i.nome||"")+"</b><br>"+linhas.join("<br>")+"</div>");
+  });
+  if(!h.length)return "";
+  var crit=(p.itens||[]).some(function(i){return pendSerieAbertas(i).length;});
+  return '<div class="note'+(crit?" crit":"")+'" data-serieconf="1"><b>Estoque de saída e número de série</b>'+h.join("")+"</div>";
+}
+function ligarSerieConfPedido(w,p){
+  if(!w)return;
+  Array.prototype.forEach.call(w.querySelectorAll("[data-spdres]"),function(b){b.onclick=function(){
+    var pt=String(b.getAttribute("data-spdres")).split("|");abrirResolverPendSerie(pedPorId(pt[0])||p,+pt[1],pt[2]);};});
+}
+/* ---------- a resolução do Administrador ---------- */
+var spdCtx=null;
+function abrirResolverPendSerie(p,ix,pendId){
+  if(!ehAdministrador()){toast("Só o Administrador resolve a pendência de número de série.");return false;}
+  var it=p&&(p.itens||[])[ix],x=it&&(it.seriePend||[]).filter(function(y){return y.id===pendId;})[0];
+  if(!x||x.resolvida||x.encerrada){toast("Esta pendência já foi resolvida.");return false;}
+  spdCtx={p:p,ix:ix,id:pendId};
+  $("spd_sub").innerHTML="Pedido "+esc(p.numero||"")+" · "+esc(p.cliente||"")+" · "+(it.qtd||1)+"× "+esc(it.nome||"")+
+    "<br>Número digitado: <b>"+esc(x.serie)+"</b> · sai da <b>"+esc(nomeCaixinha(x.loc))+"</b> · "+esc(x.por||"")+" em "+esc(String(x.em||"").slice(0,16).replace(/^(\d{4})-(\d\d)-(\d\d)/,"$3/$2/$1"));
+  $("spd_foto").innerHTML=x.foto&&x.foto.dados?'<img src="'+x.foto.dados+'" alt="Foto da etiqueta" style="max-width:100%;max-height:320px;border-radius:8px;border:1px solid var(--line)">':
+    '<div class="note crit">Sem foto.</div>';
+  $("spd_serie").value="";$("spd_alerta").innerHTML="";
+  $("spd_confHelp").innerHTML="Use quando a foto mostra que o número está certo. Se ele não existir na "+esc(nomeCaixinha(x.loc))+
+    ", a pendência fica <b>resolvida — a acertar no estoque</b>: o sistema NÃO cria a série; o acerto é no banco e, até lá, a aprovação continua travada.";
+  if($("spd_ler"))$("spd_ler").hidden=typeof window.__lerCodigoMF!=="function";
+  $("spdModal").hidden=false;
+  return true;
+}
+function pendDoCtx(){
+  var c=spdCtx;if(!c)return null;
+  var p=pedPorId(c.p.id)||c.p,it=(p.itens||[])[c.ix],x=it&&(it.seriePend||[]).filter(function(y){return y.id===c.id;})[0];
+  return x?{p:p,it:it,x:x}:null;
+}
+function resolverPendSerieTroca(){return travaSalvar("resolverPendSerieTroca",resolverPendSerieTroca__corpo,this,arguments);}
+async function resolverPendSerieTroca__corpo(nova){
+  var o=pendDoCtx();if(!o)return false;
+  var p=o.p,it=o.it,x=o.x,v=String(nova!=null?nova:(($("spd_serie")||{}).value||"")).trim();
+  function alerta(t){$("spd_alerta").innerHTML='<div class="note crit">'+esc(t)+"</div>";return false;}
+  if(!v)return alerta("Leia a etiqueta ou digite o número que está na caixinha.");
+  var n=normSerie(v);
+  if((p.itens||[]).some(function(y){return seriesDoItem(y).map(normSerie).indexOf(n)>=0;}))
+    return alerta("O número "+v+" já está em outro aparelho deste pedido.");
+  /* proteção 8: o número novo passa pela mesma checagem (está na caixinha e não está em outro pedido) */
+  var r=await serieNaCaixinhaAgora(v,it.pid,x.loc,p.id);
+  if(!r.ok)return alerta(r.texto);
+  var antes=copiaReg(p);
+  x.resolvida={por:usuarioAtual,em:agoraCarimbo(),acao:"trocou",serie:v,loc:x.loc};
+  it.series=seriesDoItem(it).concat([v]);if(!String(it.serie||"").trim())it.serie=it.series[0];
+  it.serieConf=(it.serieConf||[]).concat([{serie:v,loc:x.loc,por:usuarioAtual,em:agoraCarimbo(),modo:"administrador",tentativas:1}]);
+  registrarEvento(p,"Pendência de número de série resolvida por "+usuarioAtual+": trocou o número "+x.serie+" pelo "+v+
+    " (que está na "+nomeCaixinha(x.loc)+") · "+(it.nome||""));
+  try{await gravaConf("pedidos",p);}
+  catch(e){voltarReg(p,antes);return alerta("Não deu para gravar: "+motivoBanco(e)+". Nada mudou.");}
+  try{esquecerReservaSerie();}catch(eE){}
+  $("spdModal").hidden=true;spdCtx=null;
+  toast("Pendência resolvida: o pedido "+(p.numero||"")+" segue com a série "+v+".");
+  try{render();}catch(eR){}
+  return true;
+}
+function resolverPendSerieConfirma(){return travaSalvar("resolverPendSerieConfirma",resolverPendSerieConfirma__corpo,this,arguments);}
+async function resolverPendSerieConfirma__corpo(){
+  var o=pendDoCtx();if(!o)return false;
+  var p=o.p,it=o.it,x=o.x,n=normSerie(x.serie);
+  function alerta(t){$("spd_alerta").innerHTML='<div class="note crit">'+esc(t)+"</div>";return false;}
+  try{await carregarSeries();}catch(eC){}
+  await atualizarParaConferirSerie();
+  var oc=null;try{oc=serieOcupada(n,p.id);}catch(e1){oc=null;}
+  if(oc)return alerta(textoSerieReservada(x.serie,oc));
+  var existe=serieEstaNaCaixinha(x.serie,it.pid,x.loc);
+  var antes=copiaReg(p);
+  x.resolvida={por:usuarioAtual,em:agoraCarimbo(),acao:"confirmou",serie:x.serie,loc:x.loc,acertar:!existe};
+  it.series=seriesDoItem(it).concat([x.serie]);if(!String(it.serie||"").trim())it.serie=it.series[0];
+  registrarEvento(p,"Pendência de número de série resolvida por "+usuarioAtual+": confirmou o número digitado "+x.serie+
+    " · "+(it.nome||"")+(existe?"":" — ele não existe na "+nomeCaixinha(x.loc)+": fica A ACERTAR NO ESTOQUE (o acerto é no banco) e a aprovação continua travada até lá"));
+  try{await gravaConf("pedidos",p);}
+  catch(e){voltarReg(p,antes);return alerta("Não deu para gravar: "+motivoBanco(e)+". Nada mudou.");}
+  try{esquecerReservaSerie();}catch(eE){}
+  $("spdModal").hidden=true;spdCtx=null;
+  toast(existe?"Pendência resolvida.":"Pendência resolvida — a série "+x.serie+" fica a acertar no estoque. A aprovação continua travada até o acerto.");
+  try{render();}catch(eR){}
+  return true;
+}
+window.__pendSerieAdmMF={abrir:function(p,ix,id){return abrirResolverPendSerie(p,ix,id);},trocar:function(v){return resolverPendSerieTroca(v);},
+  confirmar:function(){return resolverPendSerieConfirma();},trava:travaSerieAprov,fora:seriesConferidasFora,
+  abertas:pendSerieAbertas,acertar:seriesAAcertar,html:htmlSerieConfPedido};
+/* ---------- proteção 5: a série volta para onde saiu de verdade ---------- */
+async function voltarSeriesDoPedido(p,saidas,texto){
+  try{await carregarSeries();}catch(e){return 0;}
+  var porPid={};
+  (saidas||[]).forEach(function(s){if(s&&s.qtd>0&&s.local&&s.local!=="venda")(porPid[s.pid]=porPid[s.pid]||[]).push({local:s.local,q:s.qtd});});
+  var docs=(seriesCad||[]).filter(function(d){return d.loja===p.loja&&d.pedidoId===p.id&&d.situacao==="cliente";});
+  var n=0;
+  for(var k=0;k<docs.length;k++){
+    var d=docs[k],fila=porPid[d.produtoId]||[],alvo=fila.filter(function(x){return x.q>0;})[0],loc="";
+    if(alvo){alvo.q--;loc=alvo.local;}
+    else if(!fila.length){
+      /* a série foi para o cliente na instalação e o estoque ainda não tinha baixado: volta para a
+         caixinha de onde o item sai, que é onde a peça continua */
+      var it=(p.itens||[]).filter(function(y){return seriesDoItem(y).map(normSerie).indexOf(d.serieNorm)>=0;})[0];
+      if(it&&!saidasLiquidas(p).some(function(s){return s.pid===d.produtoId;}))loc=localDoItemVenda(p,it);
+    }
+    if(!loc)continue;
+    var ped=d.pedidoNumero||p.numero||"";
+    d.situacao="estoque";d.local=loc;d.em=new Date().toISOString();d.por=usuarioAtual;
+    ["clienteId","cliente","equipId","pedidoId","pedidoNumero"].forEach(function(c){delete d[c];});
+    d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+      texto:"Voltou para a "+nomeCaixinha(loc)+" (de onde saiu) · pedido "+ped+" · "+(texto||"")}]);
+    try{await gravaConf("series",d);n++;}catch(eG){console.warn("série de volta",eG);}
+  }
+  return n;
+}
+/* venda reaberta e aprovada de novo com menos peças: a série que saiu do pedido volta junto */
+async function voltarSeriesSobrando(p,pid,loc,qtd){
+  try{await carregarSeries();}catch(e){return 0;}
+  var atuais={};
+  (p.itens||[]).forEach(function(it){if(it&&it.pid===pid)seriesDoItem(it).forEach(function(s){atuais[normSerie(s)]=1;});});
+  var docs=(seriesCad||[]).filter(function(d){return d.loja===p.loja&&d.pedidoId===p.id&&d.situacao==="cliente"&&d.produtoId===pid&&!atuais[d.serieNorm];});
+  var n=0;
+  for(var k=0;k<docs.length&&n<qtd;k++){
+    var d=docs[k],ped=d.pedidoNumero||p.numero||"";
+    d.situacao="estoque";d.local=loc;d.em=new Date().toISOString();d.por=usuarioAtual;
+    ["clienteId","cliente","equipId","pedidoId","pedidoNumero"].forEach(function(c){delete d[c];});
+    d.historico=(d.historico||[]).concat([{quando:hojeISO(),por:usuarioAtual,
+      texto:"Voltou para a "+nomeCaixinha(loc)+" (a venda "+ped+" foi alterada e a peça voltou)"}]);
+    try{await gravaConf("series",d);n++;}catch(eG){console.warn("série de volta",eG);}
+  }
+  return n;
+}
+function encerrarPendSerieDoPedido(p,motivo){
+  var n=0;
+  (p.itens||[]).forEach(function(i){pendSerieAbertas(i).forEach(function(x){
+    x.encerrada={por:usuarioAtual,em:agoraCarimbo(),motivo:motivo};n++;});});
+  if(n)registrarEvento(p,n+" pendência(s) de número de série encerrada(s): "+motivo);
+  return n;
+}
+/* ---------- C) trocar a caixinha na aprovação ---------- */
+function podeTrocarCaixinhaAprov(p){
+  return !!p&&pode("trocarCaixinhaAprov")&&vendaPendente(p)&&!p.aprovado&&p.status!=="Cancelada";
+}
+var tcxCtx=null;
+function abrirTrocaCaixinhaAprov(p,ix){
+  if(!podeTrocarCaixinhaAprov(p)){toast("Só quem tem a permissão \"Trocar a caixinha de saída na aprovação\" troca a caixinha.");return false;}
+  var it=(p.itens||[])[ix];if(!it)return false;
+  var de=localDoItemVenda(p,it),q=+(it.qtd||1);
+  tcxCtx={p:p,ix:ix,de:de};
+  $("tcx_sub").innerHTML="Pedido "+esc(p.numero||"")+" · "+q+"× "+esc(it.nome||"")+" · sai hoje da <b>"+esc(nomeCaixinha(de))+"</b>";
+  /* só as caixinhas da MESMA empresa do pedido */
+  var ops=[];try{ops=colabsComEstoque(true).filter(function(nm){if(EQUIPE.indexOf(nm)<0)return false;
+    var u=usuarioPor(nm);return !(u&&u.loja&&u.loja!=="ambas"&&u.loja!==(p.loja||lojaAtual));});}catch(e){ops=[];}
+  ops=ops.map(function(nm){return locColab(nm);}).filter(function(l){return l!==de;});
+  $("tcx_loc").innerHTML='<option value="">Escolha a caixinha</option>'+ops.map(function(l){
+    return '<option value="'+esc(l)+'">'+esc(nomeCaixinha(l))+" · "+esc(textoSaldoCaixinha(it.pid,l,q))+"</option>";}).join("");
+  $("tcx_alerta").innerHTML="";
+  $("tcx_nota").innerHTML=serieObrigatoriaPid(it.pid)?"Depois de escolher, confira o número de série na caixinha nova (leia a etiqueta ou digite).":"";
+  $("tcxModal").hidden=false;
+  return true;
+}
+function continuarTrocaCaixinhaAprov(nova){
+  var c=tcxCtx;if(!c)return false;
+  var p=pedPorId(c.p.id)||c.p,it=(p.itens||[])[c.ix];if(!it)return false;
+  var para=nova!=null?nova:(($("tcx_loc")||{}).value||"");
+  if(!para){$("tcx_alerta").innerHTML='<div class="note crit">Escolha a caixinha de onde a peça vai sair.</div>';return false;}
+  $("tcxModal").hidden=true;
+  if(!serieObrigatoriaPid(it.pid)){aplicarTrocaCaixinhaAprov(p,c.ix,para,null);return true;}
+  /* a série da caixinha nova é conferida pela mesma caixa, num item de ensaio */
+  var tmp=JSON.parse(JSON.stringify(it));
+  tmp.estoque=para;tmp.series=[];tmp.serie="";delete tmp.serieConf;tmp.seriePend=[];delete tmp.serieDepois;delete tmp.serieSemEstoque;
+  var ok=abrirSerieFalta([tmp],p.id,para,"",function(){aplicarTrocaCaixinhaAprov(p,c.ix,para,tmp);},{todos:true});
+  if(!ok)aplicarTrocaCaixinhaAprov(p,c.ix,para,null);
+  return true;
+}
+function aplicarTrocaCaixinhaAprov(){return travaSalvar("aplicarTrocaCaixinhaAprov",aplicarTrocaCaixinhaAprov__corpo,this,arguments);}
+async function aplicarTrocaCaixinhaAprov__corpo(p,ix,para,tmp){
+  var it=(p.itens||[])[ix];if(!it)return false;
+  if(!podeTrocarCaixinhaAprov(p)){toast("A troca não foi feita: o pedido não está mais esperando a aprovação.");return false;}
+  var antes=copiaReg(p),de=localDoItemVenda(p,it),agora=new Date().toISOString();
+  var serAnt=seriesDoItem(it).join(", "),autTx="";
+  var a=it.autEstoque;
+  if(a){autTx=" · a autorização "+(a.status==="pendente"?"que esperava ":"dada por ")+(a.resp||nomeCaixinha(a.local))+" deixou de valer";
+    it.autAnteriores=(it.autAnteriores||[]).concat([{aut:a,por:usuarioAtual,em:agora,motivo:"a caixinha foi trocada na aprovação"}]);
+    delete it.autEstoque;}
+  soltarSerieDoItem(it,"a caixinha de saída foi trocada na aprovação");
+  it.estoque=para;it.estEscolhido=true;
+  if(tmp){
+    it.series=seriesDoItem(tmp);it.serie=it.series[0]||"";
+    if(tmp.serieConf)it.serieConf=tmp.serieConf.slice();
+    (tmp.seriePend||[]).forEach(function(x){delete x.novo;});
+    it.seriePend=(it.seriePend||[]).concat(tmp.seriePend||[]);
+  }
+  it.saidaEst={loc:para,marcada:de,instalador:quemInstalaPedido(p)||"",por:usuarioAtual,em:agora,escolha:"aprovacao"};
+  registrarEvento(p,usuarioAtual+" trocou a saída da "+nomeCaixinha(de)+" para a "+nomeCaixinha(para)+" · "+(it.qtd||1)+"× "+(it.nome||"")+
+    (serAnt?" · série antes: "+serAnt:"")+(seriesDoItem(it).length?" · série conferida: "+seriesDoItem(it).join(", "):"")+
+    (pendSerieAbertas(it).length?" · com PENDÊNCIA DE NÚMERO DE SÉRIE":"")+autTx);
+  try{await gravaConf("pedidos",p);}
+  catch(e){voltarReg(p,antes);toast("Não deu para gravar a troca: "+motivoBanco(e)+". Nada mudou.");try{render();}catch(eR){}return false;}
+  try{esquecerReservaSerie();}catch(eE){}
+  tcxCtx=null;
+  toast("A peça do pedido "+(p.numero||"")+" passa a sair da "+nomeCaixinha(para)+".");
+  try{render();}catch(eR2){}
+  return true;
+}
+window.__trocaCxMF={pode:podeTrocarCaixinhaAprov,abrir:function(p,ix){return abrirTrocaCaixinhaAprov(p,ix);},
+  continuar:function(l){return continuarTrocaCaixinhaAprov(l);}};
+
 /* v668: sem série daquele produto no estoque, o item segue marcado "série a informar depois" —
    o caminho que já existia para a instalação agendada e para a instalação de outra pessoa. */
 function deixarSerieParaDepois(){
@@ -27058,6 +27795,9 @@ async function salvarPedidoTentar(){
   }
   var pedAntes=null;
   try{pedAntes=(typeof pedEditando!=="undefined"&&pedEditando)?pedEditando:null;}catch(ePa){}
+  /* v728 (regra dele): DE ONDE SAI O ESTOQUE — antes da série, porque a série é conferida na caixinha escolhida */
+  var pcx=itensPerguntaCaixinha();
+  if(pcx.length){abrirPerguntaCaixinha(pcx,function(){salvarPedido();});return null;}
   var fFalta=faltaSerieNaVenda(itens,pedAntes);
   if(fFalta){
     var locF="";try{locF=localVendaForm();}catch(eLf){locF="";}
@@ -27067,26 +27807,31 @@ async function salvarPedidoTentar(){
     return null;
   }
   try{marcarSerieAInformar(itens);}catch(eMi){}
-  /* v668: nenhuma série entra na venda sem estar na lista do estoque de onde o item sai */
-  var rSerV=recusaSeriesDaVenda(itens,pedAntes,
-    (typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"");
-  if(rSerV){
-    toast(rSerV);
-    try{esquecerReservaSerie();ajustarSelecaoSerieVenda();}catch(eRs){}
-    try{var avS=$("rv_alerta");if(avS&&$("revModal")&&!$("revModal").hidden)avS.innerHTML='<div class="note crit">'+esc(rSerV)+"</div>";}catch(eAs){}
-    return null;
-  }
-  var fSer=conferirSeriesPedido(itens,(typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"");
-  if(fSer){
-    toast(fSer);
-    try{esquecerReservaSerie();ajustarSelecaoSerieVenda();}catch(eS){}
-    try{var av=$("rv_alerta");if(av&&$("revModal")&&!$("revModal").hidden)av.innerHTML='<div class="note crit">'+esc(fSer)+"</div>";}catch(eA){}
-    return null;
-  }
+  /* v728: a trava do toque duplo liga ANTES da releitura do banco (await) — senão dois toques passavam juntos */
   salvandoPedidoEm=Date.now();
   var bts=[$("v_salvar"),$("rv_ok")].filter(Boolean);
   bts.forEach(function(b){b.disabled=true;});
-  try{return await salvarPedidoAgora();}
+  try{
+    /* v668: nenhuma série entra na venda sem estar na lista do estoque de onde o item sai */
+    /* v728 (proteção 6): a reserva da série é relida do banco na hora de gravar (outro aparelho pode ter acabado de usar) */
+    if((itens||[]).some(function(i){return seriesDoItem(i).length;})){try{await atualizarParaConferirSerie();}catch(eAc){}}
+    var rSerV=recusaSeriesDaVenda(itens,pedAntes,
+      (typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"");
+    if(rSerV){
+      toast(rSerV);
+      try{esquecerReservaSerie();ajustarSelecaoSerieVenda();}catch(eRs){}
+      try{var avS=$("rv_alerta");if(avS&&$("revModal")&&!$("revModal").hidden)avS.innerHTML='<div class="note crit">'+esc(rSerV)+"</div>";}catch(eAs){}
+      return null;
+    }
+    var fSer=conferirSeriesPedido(itens,(typeof pedEditando!=="undefined"&&pedEditando)?pedEditando.id:"");
+    if(fSer){
+      toast(fSer);
+      try{esquecerReservaSerie();ajustarSelecaoSerieVenda();}catch(eS){}
+      try{var av=$("rv_alerta");if(av&&$("revModal")&&!$("revModal").hidden)av.innerHTML='<div class="note crit">'+esc(fSer)+"</div>";}catch(eA){}
+      return null;
+    }
+    return await salvarPedidoAgora();
+  }
   finally{salvandoPedidoEm=0;bts.forEach(function(b){b.disabled=false;});}
 }
 window.__salvandoPedidoMF=function(){return !!salvandoPedidoEm;};
@@ -27743,7 +28488,9 @@ async function salvarPedidoAgora(){
      NÃO finaliza com peça saindo da caixinha de quem vende quando outra pessoa instala". A troca
      é automática, com aviso, e a revisão volta para a tela antes de o pedido fechar. Pedido
      aberto e NÃO editado continua sem mudar sozinho: quem não passa por aqui não muda. */
-  if(instaladorForm()&&itensForaDoInstalador(itens,instaladorForm()).length){conferirTrocaInstalador(true);return null;}
+  /* v728 (regra dele): acabou a troca automática — a pergunta "De onde sai o estoque?" é feita no começo do
+     Finalizar; aqui fica só a trava de dentro */
+  var pcxA=itensPerguntaCaixinha();if(pcxA.length){abrirPerguntaCaixinha(pcxA,function(){salvarPedido();});return null;}
   var falhaEst=aplicarEstoqueVenda();
   if(falhaEst){toast(falhaEst);try{abrirRevisaoPedido();}catch(eRv){}return null;}
   /* v597: a forma do adiantamento do orçamento nunca passa do que o cliente pagou (trava por dentro) */
@@ -29593,6 +30340,11 @@ function acharAnexo(chave){
     var p=pedPorId(dono);
     var a=p&&(p.arquivos||[]).filter(function(x){return x.id===aid;})[0];
     return a?{a:a,origem:"Pedido "+p.numero+" · "+(p.cliente||"")}:null;}
+  /* v728: a foto da etiqueta da pendência de número de série */
+  if(pt[0]==="serpend"){
+    var pS=pedPorId(dono),fS=null;
+    ((pS&&pS.itens)||[]).forEach(function(it){(it.seriePend||[]).forEach(function(x){if(x.id===aid&&x.foto)fS=x.foto;});});
+    return fS?{a:fS,origem:"Pedido "+pS.numero+" · foto da etiqueta (pendência de número de série)"}:null;}
   if(pt[0]==="cli"){
     var c=cliPorId(dono);
     var b=c&&(c.anexos||[]).filter(function(x){return x.id===aid;})[0];
@@ -30779,6 +31531,8 @@ function itensForaDoInstalador(lista,inst){
        vai sozinho para quem instala; o escolhido à mão é AVISADO (conferirItensAMao) e só muda se a
        pessoa mandar. */
     if(i&&i.estEscolhido&&i.estoque)return false;
+    /* v728: a saída escolhida na pergunta "De onde sai o estoque?" (ou na aprovação) foi decidida de propósito e está registrada */
+    if(i&&i.saidaEst&&i.saidaEst.loc&&i.saidaEst.loc===i.estoque)return false;
     return !!i&&!!i.pid&&!ehPlano(i)&&!ehServico(i)&&String(i.estoque||"").indexOf("colab:")===0&&
       i.estoque!==alvo&&!(alvoFav&&i.estoque===alvoFav&&!itemForaDoFavorito(i));});
 }
@@ -30920,11 +31674,17 @@ async function registrarTrocasEstoque(p){
     if(t.reqAntiga&&!its.some(function(o){return o.usoEstoque&&o.usoEstoque.reqId===t.reqAntiga;})){
       var r=requisicoes.filter(function(x){return x.id===t.reqAntiga;})[0];
       if(r&&(r.status==="pendente"||r.status==="separada")&&!(r.itens||[]).some(function(x){return x.recebido;})){
-        r.status="cancelada";r.motivoRecusa="o instalador do pedido "+p.numero+" foi trocado";
+        r.status="cancelada";r.motivoRecusa=t.escolhaCaixinha?"a saída do pedido "+p.numero+" passou para a "+nomeCaixinha(t.para):"o instalador do pedido "+p.numero+" foi trocado";
         r.canceladaPor=usuarioAtual;r.canceladaEm=hojeISO();
         try{await gravaConf("requisicoes",r);cancReq=true;}catch(e){console.warn(e);}
       }
     }
+    /* v728: a troca que veio da pergunta "De onde sai o estoque?" tem o histórico verdadeiro na saída
+       escolhida (registrarSaidasEstoque) — nada de "Instalador trocado" quando ninguém trocou */
+    if(t.escolhaCaixinha){
+      if(cancReq)registrarEvento(p,"A requisição de "+de+" ao almoxarifado foi cancelada: "+codNomeItem(it)+" passa a sair da "+nomeCaixinha(t.para));
+      if(t.recebido)registrarEvento(p,"O produto "+codNomeItem(it)+" está com "+de+": transfira para a "+nomeCaixinha(t.para));
+    }else
     registrarEvento(p,"Instalador trocado por "+t.por+": "+(it.qtd||1)+"× "+codNomeItem(it)+" passa a sair do "+
       nomeLocal(t.para)+" (antes: "+de+")"+
       (t.autAntiga==="pendente"?" · a autorização que esperava "+de+" foi cancelada":"")+
@@ -31225,7 +31985,8 @@ function escolherEstoqueDoItem(ix,v){
     else delete i.autEstoque;
   }
   /* a série é por estoque (v562): mudou de onde sai, a escolhida no outro estoque não serve */
-  try{if(locItemCarrinho(i)!==antes&&controlaSeriePid(i.pid)&&(i.serie||(i.series&&i.series.length))){i.serie="";if(i.series)i.series=[];}}catch(eS){}
+  /* v728 (proteção 3): mudou a caixinha, a série conferida cai e precisa ser conferida de novo */
+  try{if(locItemCarrinho(i)!==antes&&controlaSeriePid(i.pid))soltarSerieDoItem(i,"a caixinha de saída mudou");}catch(eS){}
   try{render();}catch(eR2){}
   try{ajustarSelecaoSerieVenda();}catch(eA){}
   return true;
@@ -31449,7 +32210,7 @@ function planoEstoqueVenda(){
     var loc=i.estoque||padraoI;
     /* v564: item NOVO com origem que a regra nova não permite volta para a origem automática.
        v700: o escolhido à mão fica, se quem vende pode usar aquele estoque */
-    if(!origemPermitidaVenda(loc)&&!(i.estEscolhido&&i.estoque&&origemAMaoPermitida(loc)))loc=padraoI;
+    if(!origemPermitidaVenda(loc)&&!(i.estEscolhido&&i.estoque&&(origemAMaoPermitida(loc)||(i.saidaEst&&i.saidaEst.loc===loc))))loc=padraoI;
     if(loc===LOC_EMPRESA)return;
     /* v564: ninguém usa estoque de terceiro, então não há mais autorização de estoque */
     var aut=false;
@@ -31581,6 +32342,8 @@ function aplicarEstoqueVenda(){
 async function criarReqsDaVenda(p){
   var porLoc={},n=0,falhou=0,mudou=false;
   try{if(await registrarTrocasEstoque(p))mudou=true;}catch(eTr){console.warn("troca do instalador",eTr);}
+  /* v728: de onde sai o estoque — quem escolheu, quando e o instalador; e a pendência de série */
+  try{if(registrarSaidasEstoque(p))mudou=true;}catch(eSe){console.warn("saída do estoque",eSe);}
   /* v597: item que saiu da garantia (ou voltou para ela) fica no histórico do pedido */
   (p.itens||[]).forEach(function(it){
     if(!it)return;
@@ -31754,10 +32517,10 @@ document.addEventListener("change",function(e){var id=e.target&&e.target.id;
     try{conferirSeriesPelaOrigem();}catch(x){console.warn(x);}
     try{calcular();}catch(x){}
   }
-  /* 05/11: trocou o instalador e algum produto sai da caixinha de outra pessoa → pergunta de onde sai */
-  if(id==="v_inst"||id==="v_iresp"){try{conferirTrocaInstalador(false);}catch(x){console.warn(x);}}
-  /* v700: item escolhido à mão em outro estoque — avisa, com Manter ou Mudar (nada muda sozinho) */
-  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"||id==="v_idata"){try{conferirItensAMao();}catch(x){console.warn(x);}}});
+  /* v728 (regra dele): trocar quem vende ou quem instala NÃO move peça nenhuma — acabou a troca
+     automática da v619 e a janela "Manter / Mudar" da v700; a pergunta "De onde sai o estoque?"
+     é feita no Finalizar */
+  if(id==="v_vend"||id==="v_inst"||id==="v_iresp"){try{ajustarSelecaoSerieVenda();}catch(x){}}});
 /* a foto de antes da troca, para o "Cancelar a troca do instalador" */
 document.addEventListener("focusin",function(e){var id=e.target&&e.target.id;
   if((id==="v_inst"||id==="v_iresp")&&!tiCtx){try{tiAntes=fotoInstalador();}catch(x){}}});
@@ -31767,8 +32530,8 @@ document.addEventListener("click",function(e){
   if(e.target&&e.target.closest&&e.target.closest("#v_temInst"))setTimeout(function(){try{opcoesEstoqueItem();notaEstoqueItem();
     /* v691: mudou a pergunta da instalação — quem informa a série pode ter mudado junto */
     try{ajustarSelecaoSerieVenda();}catch(xS2){}
-    var a=tiAntes&&tiAntes.quem;if(instaladorForm()&&instaladorForm()!==a)conferirTrocaInstalador(false);
-    try{conferirItensAMao();}catch(xA){}}catch(x){}},0);});
+    /* v728: a troca automática e a janela da v700 saíram — a pergunta é feita no Finalizar */
+    }catch(x){}},0);});
 /* o nome de cada estoque dentro do campo do item (v595) */
 function rotuloEstoqueVenda(loc,vend,ins,comInst){
   if(comInst&&ins&&loc===locColab(ins))return "Caixinha de quem instala · "+ins;
@@ -36222,6 +36985,8 @@ async function ajustarBaixa(p,docBaixa,docEstorno){
       }
     } else if(d<0){
       await lancarMov(pid,-d,"venda",loc,docEstorno,p.cliente||"",hojeISO(),"");
+      /* v728 (proteção 5): a série da peça que voltou volta junto, para a mesma caixinha */
+      try{await voltarSeriesSobrando(p,pid,loc,-d);}catch(eVb){console.warn("séries de volta",eVb);}
       /* estorno: o que foi zerado na aprovação volta junto, para ninguém ganhar produto */
       var zs=0;movEst.forEach(function(m){if(m.zeroPedido!==p.id||m.produtoId!==pid)return;
         if(m.destino===loc&&m.origem==="ajuste")zs+=+m.qtd||0;
@@ -36714,6 +37479,8 @@ async function cancelarPedido__corpo(p,motivo){
       var solEnc=soltarReservasEncPedido(p,"pedido "+(p.numero||"")+" cancelado");
       if(solEnc)registrarEvento(p,"Encomenda: a reserva de "+solEnc+" unidade(s) foi solta pelo cancelamento");
     }catch(eSe){console.warn("soltar reserva da encomenda",eSe);}
+    /* v728: a pendência de número de série do pedido cancelado é encerrada, com registro */
+    try{encerrarPendSerieDoPedido(p,"pedido "+(p.numero||"")+" cancelado");}catch(ePs){}
     await gravarPedido(p);
     /* v577: o PIX e o dinheiro que entraram no caixa na aprovação são ESTORNADOS (nada se apaga) */
     var nEst=0;
@@ -36733,7 +37500,10 @@ async function cancelarPedido__corpo(p,motivo){
     if(descF.length)registrarEvento(p,"Desconto no salário cancelado junto com o pedido");
     /* estorno: só o que de fato saiu (líquido de estornos anteriores) volta para onde saiu.
        Venda ainda não aprovada não tinha baixa — a reserva some sozinha. */
+    var saidasSerC=[];try{saidasSerC=saidasLiquidas(p);}catch(eSl){saidasSerC=[];}
     var devolvidas=await estornarVenda(p,motivo.trim());
+    /* v728 (proteção 5): a série volta para a caixinha de onde saiu de verdade (a da baixa) */
+    try{await voltarSeriesDoPedido(p,saidasSerC,"pedido "+(p.numero||"")+" cancelado");}catch(eVs){console.warn("séries do cancelamento",eVs);}
     /* AS REQUISIÇÕES QUE FICAM ABERTAS (21/10): a de reposição, que já era cancelada, e
        também a de RETIRADA — a venda cancelada não tem mais por que tirar nada do estoque. */
     /* REPOSIÇÃO JÁ ACEITA (30/10, regra dele): quem recebe o produto de volta do cliente é o
@@ -38211,9 +38981,16 @@ function reservasDeSerie(){
     if(!p||p.loja!==lojaAtual)return;
     if(p.status==="Cancelada"||p.cancelado||p.teste)return;
     (p.itens||[]).forEach(function(i){
-      var n=normSerie(i&&i.serie);
-      if(n&&!m[n])m[n]={pedido:p,item:i};
+      /* v728: todas as séries do item, não só a primeira */
+      seriesDoItem(i).forEach(function(sx){var n=normSerie(sx);if(n&&!m[n])m[n]={pedido:p,item:i};});
     });
+  });
+  /* v728 (proteção 1): a venda guardada pela metade (rascunho aberto) também segura a série — menos a que está aberta nesta tela */
+  (typeof rascunhos!=="undefined"&&rascunhos||[]).forEach(function(r){
+    if(!r||r.loja!==lojaAtual||rascunhoEncerrado(r))return;
+    if(typeof rascunhoAberto!=="undefined"&&rascunhoAberto&&rascunhoAberto.id===r.id)return;
+    (r.itens||[]).forEach(function(i){seriesDoItem(i).forEach(function(sx){var n=normSerie(sx);
+      if(n&&!m[n])m[n]={pedido:{id:"rasc:"+r.id,numero:"",vendedor:r.vendedor||r.salvoPor||""},item:i,rasc:r};});});
   });
   SER_RES.mapa=m;SER_RES.em=Date.now();
   return m;
@@ -38994,6 +39771,8 @@ function nomeEstoqueMsg(loc){
 function msgSerieForaDoEstoque(v,pid,loc,pedId){
   var n=normSerie(v);
   var oc=null;try{oc=serieOcupada(n,pedId||"");}catch(e1){oc=null;}
+  /* v728: a série segura numa venda guardada (rascunho) diz de quem é */
+  if(oc&&oc.rasc)return textoSerieReservada(v,oc);
   if(oc)return "Este número de série já está em outro lugar: "+v+" (pedido "+((oc.pedido&&oc.pedido.numero)||"sem número")+
     "). Escolha outro aparelho no item antes de fechar o pedido.";
   var eq=null;try{eq=ivsAparelhoDaSerie(n);}catch(e2){eq=null;}
@@ -44508,6 +45287,7 @@ function pendSerieFiltradas(){
 }
 function renderPendSerie(){
   var w=$("spLista");if(!w)return;
+  if($("spAcertar"))$("spAcertar").innerHTML=htmlSeriesAAcertar();   /* v728: só o Administrador vê */
   if(!podeVerPendSerie()){
     w.innerHTML='<div class="note">Esta tela é de quem cuida do estoque e do Administrador.</div>';
     if($("spKpis"))$("spKpis").innerHTML="";
@@ -79941,6 +80721,7 @@ function renderPedDet(){
   /* v610: acerto de empréstimo é entre as duas empresas — não há cliente para assinar */
   else if((p.encerrada||p.status)&&!p.entreEmpresas)av+=htmlSituacaoAssinatura(p,"pd");
   if(naoEstavaAberto(p))av+='<div class="note warn" data-naoestava="1"><b>'+esc(textoNaoEstava(p))+".</b></div>";
+  av+=htmlSerieConfPedido(p);   /* v728 */
   if(p.instalacaoAgora&&!p.instalacao)
     av+='<div class="note ok"><b>Instalação feita na entrega</b> · '+esc(p.instalador||"—")+
       " — sem agendamento futuro, então a venda seguiu direto para a Aprovação Financeira.</div>";
@@ -79954,6 +80735,7 @@ function renderPedDet(){
   av=htmlPendenciaVenda(p,true)+av;   /* v553 */
   $("pd_aviso").innerHTML=avisoAjuste+av;avisoAjuste="";
   try{ligarAtalhosAssinatura($("pd_aviso"));}catch(eLa){}
+  try{ligarSerieConfPedido($("pd_aviso"),p);}catch(eLs){}
   Array.prototype.forEach.call($("pd_aviso").querySelectorAll("[data-pendok]"),function(bt){bt.onclick=function(){resolverPendencia(p);};});
   var ehOS=!!osDoPedido(p);
   $("pd_acoes").innerHTML='<button class="btn ghost" type="button" id="pd_pdf">'+(ehOS?"PDF da OS":"PDF da venda")+'</button>'+
@@ -80122,6 +80904,30 @@ function ligarPedDet(){
     var novoIt={pid:pr.id,nome:pr.nome,cod:pr.cod,qtd:qp,valor:vp,valorTabela:+pr.cheia||0,vinculo:uid(),
       serie:"",pontos:+pr.pontos||0,garantia:"Bronze",incluidoNaReabertura:true};
     if(modeloBase){novoIt.valorBase=vp;novoIt.valorFinal=vp;novoIt.precoAuto=false;}
+    /* v728 (regra dele): purificador e bebedouro incluídos na venda em correção passam pela MESMA
+       conferência da venda — ler a etiqueta ou digitar, conferir na caixinha de onde sai, "Sair de lá?"
+       na caixinha do colega da mesma empresa, pendência com foto na 2ª vez com o mesmo número.
+       Sem lista para escolher; nada entra no pedido antes de conferir. */
+    if(pedeSerieProduto(pr)&&serieObrigatoriaProd(pr)){
+      var rascPd=pedRasc,locPd="";try{locPd=localDaVenda(p);}catch(eLp){locPd="";}
+      novoIt.series=[];
+      var abriuPd=abrirSerieFalta([novoIt],"",locPd,"",function(){
+        if(pedRasc!==rascPd||pedAberto!==p){toast("A ficha do pedido mudou: inclua o produto de novo.");return;}
+        var serPd=seriesDoItem(novoIt);
+        for(var isp=0;isp<serPd.length;isp++){
+          var jaPd=itemComAMesmaSerie(pedRasc.itens,serPd[isp]);
+          if(jaPd){toast("A série "+serPd[isp]+" já está no item "+(jaPd.nome||"")+" desta venda — cada aparelho tem a sua série.");return;}
+        }
+        pedRasc.itens.push(novoIt);
+        recomporFormasPedido(pedRasc,p);
+        try{esquecerReservaSerie();}catch(eEr){}
+        renderPedDet();limparInclusao("pd_prod","pd_qtd",["pd_valor"]);
+        toast(qp+"× "+pr.nome+" incluído — toque em Salvar alterações."+
+          (pendSerieAbertas(novoIt).length?" Com PENDÊNCIA DE NÚMERO DE SÉRIE: o Administrador confere pela foto e o financeiro só aprova depois.":""));
+      },{fixo:true,inst:quemInstalaPedido(p)});
+      if(!abriuPd)toast("Não deu para abrir a conferência da série. Tente de novo.");
+      return;
+    }
     pedRasc.itens.push(novoIt);
     recomporFormasPedido(pedRasc,p);
     renderPedDet();limparInclusao("pd_prod","pd_qtd",["pd_valor"]);};
@@ -80220,6 +81026,7 @@ function ligarPedDet(){
       else p.troca=null;
     }
     p.total=r.total;p.depreciado=r.dep;p.base=r.base;p.pontos=r.pontos;marcarDepRecalc(p);
+    try{registrarSaidasEstoque(p);}catch(eRsP){}   /* v728: caixinha escolhida e pendência de série no histórico */
     conferirExc100(p);   /* v716: a conta já veio sem a exceção se os itens ou as formas mudaram */
     if(assGuardada)p.assinaturaImg=assGuardada;
     /* v684: a alteração NUNCA desliga a marca. Antes, sem a imagem na memória, ia "assinado:false"
@@ -80373,6 +81180,12 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
   }
   /* v708: a venda paga antes da instalação (assinada, só esperando a instalação) também aprova */
   var antesInst=filaAntesInst(p);
+  /* v728 (regra dele): com pendência de número de série (ou série a acertar no estoque) o financeiro NÃO
+     aprova — igual à trava da assinatura. Antes de recusar, relê as séries do banco. */
+  var tSerA=travaSerieAprov(p)||(antesInst?"":seriesConferidasFora(p));
+  if(tSerA){try{await carregarSeries();await atualizarParaConferirSerie();}catch(eSa){}
+    tSerA=travaSerieAprov(p)||(antesInst?"":seriesConferidasFora(p));
+    if(tSerA){toast(tSerA);faixaMF(tSerA,"ruim",0);try{render();}catch(eRs){}return false;}}
   if(p.status!=="Aguardando aprovação financeira"&&p.status!=="Aguardando aprovação de crédito"&&!antesInst){
     toast("O pedido "+p.numero+" ainda está em: "+p.status+"."+
       (instalacaoFuturaPed(p)&&p.status==="Aguardando instalação"&&!assinaturaEmDia(p)
@@ -80428,6 +81241,8 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
       var mA2=textoFaltaAssinatura(frP)+". O pedido "+p.numero+" não foi aprovado — a tela foi atualizada.";
       toast(mA2);faixaMF(mA2,"ruim",0);return false;
     }
+    /* v728: a pendência de série conferida de novo com o pedido do banco */
+    if(travaSerieAprov(frP)){var mS2=travaSerieAprov(frP);voltarReg(p,frP);try{render();}catch(eRs2){}toast(mS2);faixaMF(mS2,"ruim",0);return false;}
     if(pedidoMudouNoBanco(p,frP)){
       voltarReg(p,frP);try{render();}catch(eR){}
       var mP=frP.status==="Aprovada"||frP.aprovado&&!vendaPendente(frP)
@@ -86264,8 +87079,9 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
       esc(dataBR(p.instaladoEm||""))+"): "+esc(p.obsInstalacao)+"</div>":"")+
     '<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px">'+
       '<div><div class="t-sub" style="margin-bottom:4px">Produtos · baixa do estoque de <b>'+esc(textoLocaisBaixa(p))+"</b></div>"+
-        ((p.itens||[]).map(function(i){return (i.qtd||1)+"× "+esc(i.nome)+(i.serie?' <span class="t-sub">série '+esc(i.serie)+"</span>":"")+
+        ((p.itens||[]).map(function(i,ix){return (i.qtd||1)+"× "+esc(i.nome)+(i.serie?' <span class="t-sub">série '+esc(seriesDoItem(i).join(", ")||i.serie)+"</span>":"")+
           (!ehPlano(i)&&!ehServico(i)?' <span class="t-sub">· sai do '+esc(nomeLocal(localDoItemVenda(p,i)))+"</span>":"")+
+          htmlSaidaItemFin(p,i,ix)+   /* v728 */
           (i.daInstalacao?' <span class="pill p-acc">incluído na instalação</span>':"");}).join("<br>")||"—")+"</div>"+
       '<div><div class="t-sub" style="margin-bottom:4px">Valores a conferir</div>'+
         (formas.map(function(f){return esc(f.tipo)+" · "+f.parc+"× · <b>"+BRL(f.valor)+"</b>"+
@@ -86286,9 +87102,13 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
           /* 22/12: sem a assinatura em dia, o botão fica desligado e o quadro diz o que fazer */
           var semAss=!assinaturaEmDia(p);
           if(semAss)trava=trava||{texto:"",ass:true};
+          /* v728: pendência de número de série — o botão fica desligado, igual à assinatura */
+          var tSerF=travaSerieAprov(p)||(filaAntesInst(p)?"":seriesConferidasFora(p));
+          if(tSerF)trava=trava||{texto:"",serie:true};
           /* 05/11: produto saindo da caixinha de quem NÃO vai instalar — avisa, o financeiro decide */
           var foraI=itensForaDoInstaladorPed(p);
           return (semAss?'<div style="margin-top:10px" data-fin-ass="'+esc(p.id)+'">'+htmlSituacaoAssinatura(p,"fin")+"</div>":"")+
+            (tSerF?'<div class="note crit" style="margin-top:10px" data-fin-serie="'+esc(p.id)+'"><b>Aprovação travada.</b> '+esc(tSerF)+"</div>":"")+
             (trava&&trava.texto?'<div class="note crit" style="margin-top:10px"><b>Aprovação travada.</b> '+trava.texto+
               " O financeiro só libera esta venda depois que a retirada for <b>aceita</b> pelo responsável pelo estoque."+
               ' <button class="btn ghost sm" type="button" data-finreq="'+p.id+'" style="margin-top:8px">Ver as requisições de estoque</button></div>':"")+
@@ -86312,7 +87132,7 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
             (credFin(p)&&!podeAprovarCredito()
               ? '<span class="t-sub">Venda em crédito: quem aprova é o departamento financeiro ('+esc(EQUIPE.filter(podeAprovarCredito).join(", ")||"ninguém")+").</span>"
               : '<button class="btn'+(trava?" mut":"")+'" type="button" data-finok="'+p.id+'"'+(trava?" disabled":"")+
-              ' title="'+(trava?(trava.ass?"Falta a assinatura do cliente":"Retirada de estoque não regularizada"):"Aprovar o recebimento")+'">'+(credFin(p)?"Aprovar crédito e recebimento":"Aprovar recebimento")+"</button>")+
+              ' title="'+(trava?(trava.ass?"Falta a assinatura do cliente":trava.serie?"Falta resolver o número de série":"Retirada de estoque não regularizada"):"Aprovar o recebimento")+'">'+(credFin(p)?"Aprovar crédito e recebimento":"Aprovar recebimento")+"</button>")+
             (credFin(p)
               ? '<button class="btn mut" type="button" data-fincred="'+p.id+'">Recusar crédito</button>'
               : '<button class="btn mut" type="button" data-findev="'+p.id+'">Devolver</button>')+
@@ -87318,6 +88138,9 @@ function renderFin(){
     };});
   Array.prototype.forEach.call(tela.querySelectorAll("[data-fincfg]"),function(bt){
     bt.onclick=function(){ir("pgto");};});
+  /* v728: trocar a caixinha de saída na aprovação */
+  Array.prototype.forEach.call(tela.querySelectorAll("[data-fintrocacx]"),function(bt){bt.onclick=function(){
+    var pt=String(bt.getAttribute("data-fintrocacx")).split("|");abrirTrocaCaixinhaAprov(pedPorId(pt[0]),+pt[1]);};});
   Array.prototype.forEach.call(tela.querySelectorAll("[data-findev]"),function(bt){
     bt.onclick=function(){var p=porId(bt.getAttribute("data-findev"));if(p)devolverVenda(p);};});
   Array.prototype.forEach.call(tela.querySelectorAll("[data-fincred]"),function(bt){
@@ -89393,6 +90216,7 @@ var ACOES=[
   ["verCustos","Ver custo, margem e dados fiscais dos produtos (informação interna)"],
   ["conferirPlanosInf","Conferir planos informados pelos vendedores"],
   ["aprovarFinanceiro","Aprovar venda no financeiro"],
+  ["trocarCaixinhaAprov","Trocar a caixinha de saída na aprovação"],
   ["reabrirVenda","Reabrir e alterar venda encerrada"],
   ["aprovarDesconto","Aprovar venda abaixo da tabela"],
   ["entradaNF","Conferir e dar entrada em nota fiscal"],
@@ -95881,6 +96705,15 @@ function avisosDoTrabalho(){
       if($("mpDe"))$("mpDe").value="";
       if($("mpAte"))$("mpAte").value="";
       ir("manut");}});
+  /* v728: pendência de número de série — o Administrador da empresa vê, com a foto da etiqueta */
+  try{if(ehAdministrador())(pedidos||[]).forEach(function(p){
+    if(!p||p.loja!==lojaAtual||p.status==="Cancelada"||p.teste||!vendaPendente(p))return;
+    (p.itens||[]).forEach(function(i){pendSerieAbertas(i).forEach(function(x){
+      L.push({chave:"serpend:"+p.id+":"+x.id,icone:"🏷️",titulo:"Pendência de número de série · pedido "+(p.numero||""),
+        texto:(i.nome||"")+" · número "+x.serie+" não está na "+nomeCaixinha(x.loc)+" · "+(x.por||""),
+        quando:String(x.em||"").slice(0,10),img:(x.foto&&x.foto.dados)||"",
+        ir:function(){ir("pedidos");try{abrirPedido(p);}catch(e){}}});});});
+  });}catch(eSp){}
   return L;
 }
 var _pendSino=[];
@@ -95915,6 +96748,7 @@ function desenharSino(){
   w.innerHTML=L.map(function(it,ix){
     return '<button class="sino-it" type="button" data-pend="'+ix+'">'+
       '<span class="sino-ic">'+it.icone+"</span>"+
+      (it.img?'<img src="'+it.img+'" alt="Foto da etiqueta" style="width:44px;height:44px;object-fit:cover;border-radius:6px;flex:none">':"")+
       '<span class="sino-tx"><b>'+esc(it.titulo)+"</b><span>"+esc(it.texto||"")+
         (it.quando?" · "+esc(dataBR(localDoISO(it.quando))):"")+"</span></span></button>";
   }).join("");
@@ -99010,15 +99844,17 @@ function ligar(){
           .catch(function(){}).then(function(){ajustarSerieInstalacao.__lendo=false;});
       }
     }
-    var loc="";try{loc=locColab(euNoEstoque());}catch(eL){loc="";}
-    var q=Math.max(1,parseInt(($("ins_qtd")||{}).value,10)||1);
-    montarCaixaSerieEm(cx,pr,loc,q,(instAberta||{}).id||"","ins_serie");
+    /* v728 (regra dele): sem lista de séries para escolher — ao tocar em "Incluir na venda" abre a MESMA
+       conferência da venda: ler a etiqueta ou digitar, conferir na caixinha de onde sai, "Sair de lá?" se
+       estiver com o colega, e na 2ª vez com o mesmo número a pendência com foto. */
+    cx.innerHTML="";cx.hidden=true;cx.__sig="";cx.__sigPid="";
+    try{serBoxZerar();}catch(eZb){}
     var nt=$("ins_serieNota");
     if(nt){
       nt.hidden=false;
       nt.innerHTML=serieObrigatoriaProd(pr)
-        ?"<b>Obrigatório:</b> purificador e bebedouro não entram na venda sem o número de série."
-        :"Informe a série, se o aparelho tiver.";
+        ?"<b>Obrigatório:</b> ao tocar em <b>Incluir na venda</b>, leia a etiqueta pela câmera ou digite o número de cada aparelho — o sistema confere na sua caixinha."
+        :"Ao tocar em <b>Incluir na venda</b>, informe a série, se o aparelho tiver.";
     }
   }
   function zerarSerieInstalacao(){
@@ -99039,45 +99875,64 @@ function ligar(){
     var pr=prodPorId($("ins_prod").value);
     if(!pr){toast("Escolha o produto.");return;}
     var q=qtdInformada("ins_qtd");if(!q)return;
-    /* v642: purificador e bebedouro não entram na venda sem o número de série, aqui também */
     var locIns="";try{locIns=locColab(euNoEstoque());}catch(eLi){locIns="";}
-    var serIns=pedeSerieProduto(pr)?seriesDaCaixaVenda(pr.id,q):[];
-    if(serieObrigatoriaProd(pr)&&serIns.length<q){
-      toast("Informe o número de série"+(q>1?" de cada uma das "+q+" unidades":"")+" de "+
-        (pr.cod||pr.nome)+" — purificador e bebedouro não entram na venda sem série.");
-      try{ajustarSerieInstalacao();}catch(eAs){}
-      try{$("ins_serieWrap").scrollIntoView({block:"center"});}catch(eSs){}
+    /* v728 (regra dele): purificador e bebedouro passam pela MESMA conferência da venda (uma linha por unidade,
+       série reservada em outro pedido aberto, "Sair de lá?" na caixinha do colega da mesma empresa, pendência
+       com foto na 2ª vez com o mesmo número). Nada de lista para escolher. */
+    if(pedeSerieProduto(pr)&&serieObrigatoriaProd(pr)){
+      var tmpI={pid:pr.id,nome:pr.nome,cod:pr.cod,qtd:q,estoque:locIns,series:[],serie:"",vinculo:uid()};
+      /* sem o id do pedido: a série que já está em outro item DESTE pedido também aparece como reservada */
+      var abriu=abrirSerieFalta([tmpI],"",locIns,"",function(){incluirNaInstalacao(p,pr,q,tmpI,locIns);},{fixo:true,inst:usuarioAtual});
+      if(!abriu)toast("Não deu para abrir a conferência da série. Tente de novo.");
       return;
     }
+    await incluirNaInstalacao(p,pr,q,null,locIns);};
+  /* inclui o produto na venda da instalação; com série, o item conferido (tmpI) traz séries, pendências e a caixinha */
+  window.__incluirInstMF=function(p,pr,q,tmpI,locIns){return incluirNaInstalacao(p,pr,q,tmpI,locIns);};
+  async function incluirNaInstalacao(p,pr,q,tmpI,locIns){
+    if(!p||p.aprovado)return false;
+    var serIns=tmpI?seriesDoItem(tmpI):[];
     for(var isi=0;isi<serIns.length;isi++){
-      var itJaI=itemComAMesmaSerie(p.itens,serIns[isi]);
+      var itJaI=itemComAMesmaSerie(p.itens||[],serIns[isi]);
       if(itJaI){
         toast("A série "+serIns[isi]+" já está no item "+(itJaI.nome||"")+" desta venda — cada "+
           "aparelho tem a sua série.");
-        return;
+        return false;
       }
     }
     /* entra na venda pelo preço de tabela, cobrado do cliente */
     p.itens=p.itens||[];
-    var ja=p.itens.filter(function(i){return i.daInstalacao&&i.pid===pr.id;})[0];
+    var antesI=copiaReg(p);
+    var ja=tmpI?null:p.itens.filter(function(i){return i.daInstalacao&&i.pid===pr.id&&!seriesDoItem(i).length;})[0];
     var novoIns=null;
     if(ja)ja.qtd=(ja.qtd||1)+q;
     else p.itens.push(novoIns={pid:pr.id,nome:pr.nome,cod:pr.cod,qtd:q,valor:+pr.cheia||0,serie:"",
-      pontos:+pr.pontos||0,garantia:"Bronze",daInstalacao:true});
-    if(serIns.length){
-      var alvoIns=ja||novoIns;
-      alvoIns.series=seriesDoItem(alvoIns).concat(serIns);
-      alvoIns.serie=alvoIns.series[0];
-      alvoIns.serieFora=(alvoIns.serieFora||[]).concat(
-        serieForaDoEstoque(pr.id,pr.nome,serIns,locIns,p.id));
-      if(alvoIns.serieFora.length)
-        toast("Série fora do estoque — conferir: o almoxarifado foi avisado no sino.");
+      pontos:+pr.pontos||0,garantia:"Bronze",daInstalacao:true,vinculo:(tmpI&&tmpI.vinculo)||uid()});
+    if(tmpI&&novoIns){
+      novoIns.series=serIns.slice();novoIns.serie=serIns[0]||"";
+      if(tmpI.serieConf)novoIns.serieConf=tmpI.serieConf.slice();
+      if(tmpI.seriePend&&tmpI.seriePend.length)novoIns.seriePend=tmpI.seriePend.slice();
+      /* "Sair de lá": a peça sai da caixinha do colega, com a autorização de estoque de sempre */
+      if(tmpI.estoque&&tmpI.estoque!==locIns){
+        novoIns.estoque=tmpI.estoque;novoIns.estEscolhido=true;
+        if(tmpI.saidaEst)novoIns.saidaEst=tmpI.saidaEst;
+        if(tmpI.autEstoque)novoIns.autEstoque=tmpI.autEstoque;
+      }
     }
+    try{registrarSaidasEstoque(p);}catch(eRs){}
     var r=atualizarTotaisPedido(p);
-    await gravarPedido(p);renderInstalacao();
+    /* a trava do depreciado de sempre (gravarPedido) e a gravação conferida: falhou, nada muda */
+    if(DEP_RECALC&&DEP_RECALC.has(p)){DEP_RECALC.delete(p);if(!conferirDepAntesDeGravar(p)){voltarReg(p,antesI);try{renderInstalacao();}catch(eR1){}return false;}}
+    try{await gravaConf("pedidos",p);}
+    catch(eG){voltarReg(p,antesI);toast("Não deu para incluir: "+motivoBanco(eG)+". Nada mudou.");try{renderInstalacao();}catch(eR0){}return false;}
+    try{esquecerReservaSerie();}catch(eE){}
+    renderInstalacao();
     limparInclusao("ins_prod","ins_qtd");
     zerarSerieInstalacao();
-    toast(q+"× "+pr.nome+" incluído na venda ("+BRL((+pr.cheia||0)*q)+") · falta receber "+BRL(Math.max(0,r.dif))+".");};
+    toast(q+"× "+pr.nome+" incluído na venda ("+BRL((+pr.cheia||0)*q)+") · falta receber "+BRL(Math.max(0,r.dif))+"."+
+      (novoIns&&pendSerieAbertas(novoIns).length?" Com PENDÊNCIA DE NÚMERO DE SÉRIE: o Administrador confere pela foto.":""));
+    return true;
+  }
   $("ins_salvar").onclick=async function(){
     var p=instAberta;if(!p||!podeInstalar(p))return;
     p.obsInstalacao=textoFinalFrasesObs("ins_obs");   /* 22/12: o Salvar aceita incompleto; a trava é só ao finalizar */
@@ -99098,6 +99953,13 @@ function ligar(){
   var bSfF=$("sf_fechar");
   if(bSfF)bSfF.onclick=function(){
     $("sfModal").hidden=true;sfCtx=null;try{serBoxZerar();}catch(eZf){}};
+  /* v728: a pendência de série (Administrador) e a troca da caixinha na aprovação */
+  if($("spd_fechar"))$("spd_fechar").onclick=function(){$("spdModal").hidden=true;spdCtx=null;};
+  if($("spd_trocar"))$("spd_trocar").onclick=function(){resolverPendSerieTroca();};
+  if($("spd_confirmar"))$("spd_confirmar").onclick=function(){resolverPendSerieConfirma();};
+  if($("spd_ler"))$("spd_ler").onclick=function(){if(window.__lerCodigoMF)window.__lerCodigoMF($("spd_serie"));};
+  if($("tcx_fechar"))$("tcx_fechar").onclick=function(){$("tcxModal").hidden=true;tcxCtx=null;};
+  if($("tcx_ok"))$("tcx_ok").onclick=function(){continuarTrocaCaixinhaAprov();};
   /* v650: a contagem do estoque — quantos produtos contar e a janela das diferenças */
   var bCtq=$("ctq_ok");
   if(bCtq)bCtq.onclick=async function(){
@@ -100609,6 +101471,9 @@ function ligar(){
   /* O FINALIZAR ABRE A REVISÃO (21/10): o vendedor confere tudo junto e só então confirma.
      Editando um pedido já salvo, a revisão não entra no caminho — ali o fluxo é outro. */
   $("v_salvar").onclick=function(){
+    /* v728: "De onde sai o estoque?" vem ANTES da revisão — a revisão já mostra a caixinha escolhida */
+    var pqF=[];try{pqF=itensPerguntaCaixinha();}catch(ePq){pqF=[];}
+    if(pqF.length){abrirPerguntaCaixinha(pqF,function(){$("v_salvar").onclick();});return;}
     /* edição sem nada a escolher no estoque grava direto, como sempre; com escolha, abre a revisão */
     if(pedEditando&&!faltaEstRevisao()){salvarPedido();return;}
     abrirRevisaoPedido();
