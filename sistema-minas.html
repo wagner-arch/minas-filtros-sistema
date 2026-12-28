@@ -24963,6 +24963,11 @@ function renderFormas(){
       (formaComVenc1(f.tipo)?'<div data-pgt="'+i+'" style="grid-column:1/-1"></div>':"")+
       /* quanto fica cada parcela desta forma (pedido dele, 20/09) */
       '<div class="pg-parc" data-pgp="'+i+'"></div>'+
+      /* v730: forma que oscila (marca pedeValorQueCai no cadastro): o valor que cai é obrigatório */
+      (formaPedeCai(f.tipo)?'<div class="fld" data-caiq="'+i+'" style="grid-column:1/-1">'+
+        '<label>Valor que cai para a empresa (da proposta da '+esc(f.tipo)+') *</label>'+
+        '<input type="text" inputmode="decimal" data-cai="'+i+'" value="'+(valorCaiDigitado(f)!=null?brMF(valorCaiDigitado(f)):"")+'" placeholder="0,00">'+
+        '<div class="help" data-caiinfo="'+i+'" style="margin-top:4px"></div></div>':"")+
       /* NEGOCIAÇÃO COM TROCA: a empresa pega UM purificador por venda (regra dele, 25/09) — não
          há campo de quantidade. O que a troca exige é o VALOR, que não pode ser zero. */
       (f.tipo===FORMA_TROCA
@@ -24979,7 +24984,7 @@ function renderFormas(){
       if(k==="valor"){formas[i].base=numMF(el.value);formas[i].__auto=false;}
       else formas[i][k]=(k==="parc"?parseInt(el.value,10):el.value);
       /* trocou a forma: as datas e valores de parcela da forma anterior não valem para a nova */
-      if(k==="tipo"){delete formas[i].venc1;delete formas[i].parcAjuste;delete formas[i].parcelas;}
+      if(k==="tipo"){delete formas[i].venc1;delete formas[i].parcAjuste;delete formas[i].parcelas;delete formas[i].cai;}
       /* trocou a forma ou o parcelamento: o preço do item novo se refaz pela tabela cheia,
          a menos que alguém já tenha digitado um valor à mão (v161) */
       if(k==="tipo"||k==="parc"){try{atualizarPrecoItemNovo();}catch(e){}}
@@ -25011,7 +25016,67 @@ function renderFormas(){
   Array.prototype.forEach.call(w.querySelectorAll("[data-rmf]"),function(b){
     b.onclick=function(){formas.splice(+b.getAttribute("data-rmf"),1);renderFormas();calcular();};
   });
+  /* v730: o valor que cai digitado pelo vendedor */
+  Array.prototype.forEach.call(w.querySelectorAll("[data-cai]"),function(el){
+    el.oninput=el.onchange=function(){
+      var f=formas[+el.getAttribute("data-cai")];if(!f)return;
+      definirValorCai(f,numMF(el.value));
+      calcular();
+    };
+  });
   atualizarParcelasFormas();
+  try{atualizarQuadrosCai();}catch(eCai){}
+}
+/* v730: a recusa da venda inteira ("" = pode finalizar): toda forma marcada com valor válido e nunca
+   maior que o que o cliente paga nela */
+function erroCaiDaVenda(fs){
+  var e="";
+  (fs||[]).forEach(function(f){
+    if(e||!f||!(+f.valor>0)||!formaPedeCai(f.tipo))return;
+    var v=valorCaiDigitado(f);
+    e=erroValorCai(f,v||0);
+  });
+  return e;
+}
+/* v730: grava na forma da tela o valor que cai digitado (o mesmo valor válido não mexe no registro) */
+function definirValorCai(f,v){
+  v=centavos(+v||0);
+  if(!(v>0)){delete f.cai;return;}
+  var at=caiDaForma(f);
+  if(at&&Math.abs(valorCaiDigitado(f)-v)<0.005)return;
+  f.cai={v:v,por:usuarioAtual,em:agoraCarimbo(),sig:sigCai(f)};
+}
+/* v730: o fator do valor que cai na tela da venda (a base dos itens já com o Desconto Especial) */
+function fatorCaiDaTela(fd){
+  try{
+    var b=(itens||[]).reduce(function(a,i){return itemCobertoSemCobranca(i)?a:a+centavos(baseDoItem(i)*(+fd||1));},0);
+    return fatorValorQueCai(formas,b);
+  }catch(e){return 1;}
+}
+/* v730: o quadro de cada forma que pede o valor que cai — o que o cliente paga, o que cai e a taxa */
+function atualizarQuadrosCai(){
+  var w=$("v_formas");if(!w)return;
+  Array.prototype.forEach.call(w.querySelectorAll("[data-caiq]"),function(q){
+    var i=+q.getAttribute("data-caiq"),f=formas[i],info=q.querySelector("[data-caiinfo]"),inp=q.querySelector("[data-cai]");
+    if(!f||!info)return;
+    /* a forma, as parcelas ou o valor do cliente mudaram depois de informado: pede de novo */
+    var mudou=false;
+    if(f.cai&&!caiDaForma(f)){delete f.cai;mudou=true;if(inp&&document.activeElement!==inp)inp.value="";}
+    var n=Math.max(1,+f.parc||1),pc=parcelaDe(+f.valor||0,n),v=valorCaiDigitado(f);
+    var h="Cliente paga <b>"+BRL(+f.valor||0)+"</b>"+(n>1?" em "+n+"× de "+BRL(pc.parc)+(Math.abs(pc.primeira-pc.parc)>0.004?" (1ª "+BRL(pc.primeira)+")":""):" à vista")+
+      " · tabela: taxa "+String(taxaTabelaPctForma(f.tipo,n).toFixed(2)).replace(".",",")+"%";
+    if(v!=null){
+      var a=avisoTaxaCai(f,v),er=erroValorCai(f,v);
+      if(!er)h+="<br>Cai para a empresa <b>"+BRL(v)+"</b> · taxa real <b>"+BRL(a.rs)+" ("+String(a.real.toFixed(2)).replace(".",",")+"%)</b>";
+      if(er)h+='<div class="note crit" data-caierro="1" style="margin-top:6px">'+esc(er)+"</div>";
+      else if(a.longe)h+='<div class="note warn" data-caiaviso="1" style="margin-top:6px"><b>Confira a digitação:</b> a taxa real ('+
+        String(a.real.toFixed(2)).replace(".",",")+"%) está mais de 3 pontos longe da tabela ("+String(a.tab.toFixed(2)).replace(".",",")+"%).</div>";
+    }else{
+      h+='<div class="note warn" data-caifalta="1" style="margin-top:6px">'+(mudou?"A forma, as parcelas ou o valor do cliente mudaram: ":"")+
+        "Informe o valor que cai para a empresa (da proposta). Sem ele a venda não finaliza.</div>";
+    }
+    info.innerHTML=h;
+  });
 }
 /* regra do Wagner (12/09): sem instalador informado ou sem instalação futura, o vendedor é o
    instalador e fica com os 20% — na tela o campo mostra isso */
@@ -25794,7 +25859,10 @@ function calcular(){
     var n=Math.max(1,+f.parc||1),coef=coefDe(f.tipo,n)||1;
     /* arredondamento normal, como o orçamento faz — para cima sobrava um centavo contra ele */
     f.baseDep=coef?(Math.round(((f.valor/n)/coef)*100)/100):f.valor;
+    /* v730: forma com o valor que cai informado (e ainda desta forma): ele é o depreciado dela */
+    var vCai=valorQueCai(f);if(vCai!=null)f.baseDep=vCai;
   });
+  try{atualizarQuadrosCai();}catch(eCai){console.warn("valor que cai",eCai);}
   var total=centavos(formas.reduce(function(a,f){return a+(+f.valor||0);},0));
   $("o_cProd").textContent=BRL(prodF);
   $("o_cGar").textContent=BRL(garF);
@@ -25904,6 +25972,7 @@ function calcular(){
      para decidir a tabela em que o item cai e para a base. O frete fica de fora, porque não
      comissiona. */
   var fatorDescCom=fatorDescontoComissao(comp);
+  fatorDescCom*=fatorCaiDaTela(fatorDescCom);   /* v730: a faixa e a base pelo valor que realmente cai */
   /* v716: o pedido salvo que está sendo editado com a exceção de comissão 100% (e ainda igual) */
   var excTela=false;try{excTela=!!(pedEditando&&exc100Vale(pedEditando,itens,formas));}catch(eEx){excTela=false;}
   var somaTab=somaTabelaCarrinho();   /* v581: uma vez para a tabela inteira, não por linha */
@@ -26415,6 +26484,7 @@ function abrirRevisaoPedido(){
      rateio do Desconto Especial. Antes ela chamava a faixa com o valor sem esse rateio, e um
      pedido com Desconto Especial podia mostrar aqui uma faixa e pagar outra. */
   var fatorRev=fatorDescontoComissao(r&&r.comp);
+  fatorRev*=fatorCaiDaTela(fatorRev);   /* v730 */
   var abaixoRev=[];
   var linhas=itens.map(function(i,ix){
     if(itemCobertoSemCobranca(i))
@@ -27802,6 +27872,11 @@ async function salvarPedido(){
 async function salvarPedidoTentar(){
   if(salvandoPedidoEm&&Date.now()-salvandoPedidoEm<90000){
     toast("O pedido já está sendo gravado — aguarde um instante.");return null;}
+  /* v730: forma que pede o valor que cai — sem ele (ou maior que o do cliente) não finaliza */
+  var eCaiT=erroCaiDaVenda(formas);
+  if(eCaiT){toast(eCaiT);faixaMF(eCaiT,"ruim",0);
+    try{var avC=$("rv_alerta");if(avC&&$("revModal")&&!$("revModal").hidden)avC.innerHTML='<div class="note crit">'+esc(eCaiT)+"</div>";}catch(eAc){}
+    try{irEtapa(2);}catch(eIe){}return null;}
   var fMan=faltaManutNaVenda();
   if(fMan){
     toast(fMan);
@@ -28330,6 +28405,9 @@ async function salvarPedidoAgora(){
   /* v548: vencimento da 1ª parcela nunca antes do dia da venda; ao gravar, a data fica na forma */
   var eV1=erroVenc1(formas,dataVendaForm());
   if(eV1){toast(eV1);irEtapa(2);return;}
+  /* v730: a mesma trava do valor que cai, por dentro */
+  var eCaiA=erroCaiDaVenda(formas);
+  if(eCaiA){toast(eCaiA);irEtapa(2);return;}
   /* v553: com pendência, dizer qual */
   if(pendVendaForm().tem&&!pendVendaForm().texto){toast("Venda com pendência: escreva qual é a pendência.");
     irEtapa(6);try{$("v_pendTexto").focus();}catch(ePd){}return;}
@@ -48279,7 +48357,7 @@ function lancConciliado(m){return !!(m&&(m.conciliadoExtrato||m.conciliacaoChave
 function tituloConciliado(t){return !!(t&&(t.conciliacao||t.conciliado===true));}
 function compBR(c){var p=String(c||"").split("-");return p.length>1?p[1]+"/"+p[0]:String(c||"");}
 /* cartão (Sipag, Débito Sicoob, qualquer cartão) fica como está no Contas a Receber (item 2) */
-function tituloDeCartao(t){return !!(t&&(t.antecipada||/cart[ãa]o|d[ée]bito|sipag/i.test(String(t.formaTipo||""))));}
+function tituloDeCartao(t){return !!(t&&(t.antecipada||t.liquidoInformado!=null||/cart[ãa]o|d[ée]bito|sipag/i.test(String(t.formaTipo||""))));}
 function podeDataPagaTitulo(t){
   return !!(t&&t.status==="pago"&&t.loja===lojaAtual&&podeMudarDataPaga()&&!tituloDeCartao(t)&&!tituloDescFolha(t)&&!tituloOculto(t));
 }
@@ -51013,6 +51091,7 @@ async function gerarReceberDoPedido(p,dataDesc,opc){
         valor:Math.round(v*100)/100,
         parcela:1,totalParcelas:n,antecipada:true,
         status:"aberto",valorPago:0,criadoEm:hojeISO()};
+      liquidoInformadoNoTitulo(ta,f);   /* v730 */
       if(!monta)titulos.push(ta);gerados.push(ta);return;
     }
     var pcF=parcelasCalc(f,p.data);   /* v549 */
@@ -51026,6 +51105,7 @@ async function gerarReceberDoPedido(p,dataDesc,opc){
         /* v549: nessas formas, o valor de cada parcela é o da venda (digitado ou repartido) */
         valor:(pcF.length?pcF[i-1].valor:(i===n?Math.round((v-parcela*(n-1))*100)/100:parcela)),
         parcela:i,totalParcelas:n,status:"aberto",valorPago:0,criadoEm:hojeISO()};
+      liquidoInformadoNoTitulo(t,f);   /* v730 */
       if(!monta)titulos.push(t);gerados.push(t);
     }
   });
@@ -51374,7 +51454,7 @@ async function confirmarBaixa__corpo(){
       principal.valor=base;
       var ct=await centroFixo("Taxa de cartão","Impostos e taxas","saida");
       novos.push({id:ref+"-t",loja:lojaAtual,caixaId:cx,data:data,tipo:"saida",valor:falta,hora:agoraHM(),
-        descricao:"Taxa retida · "+(t0.pessoa||t0.descricao||""),nomePadrao:"Taxa de cartão",centroId:ct,
+        descricao:(nomeTaxaTitulo(t0)?nomeTaxaTitulo(t0)+" · "+(t0.pessoa||""):"Taxa retida · "+(t0.pessoa||t0.descricao||"")),nomePadrao:(nomeTaxaForma(t0)||"Taxa de cartão"),centroId:ct,
         tituloId:t0.id,taxaDe:t0.id,taxaEsperada:arred(base-previstoTitulo(t0)),baixaRef:ref,por:usuarioAtual});
       tc.taxaBaixa=falta;
     } else if(bxMotivo==="desconto"){
@@ -58865,9 +58945,31 @@ function fatorLiquido(forma,n){
   return (f>0&&f<=1.0001)?Math.min(f,1):1;
 }
 function liquidoEsperado(t){
+  /* v730: o valor que cai confirmado na aprovação é o que o financeiro espera receber */
+  if(t&&t.liquidoInformado!=null&&+t.liquidoInformado>0)return Math.round((+t.liquidoInformado)*100)/100;
   return Math.round((+t.valor||0)*fatorLiquido(t.formaTipo,t.totalParcelas)*100)/100;
 }
+/* v730: o título da forma com o valor que cai guarda o líquido informado (na proporção da parcela) */
+function liquidoInformadoNoTitulo(t,f){
+  try{
+    var c=valorQueCai(f),vf=+(f&&f.valor)||0;
+    if(c==null||!(vf>0)||!(+t.valor>0))return;
+    t.liquidoInformado=Math.round(c*((+t.valor)/vf)*100)/100;
+    t.taxaNomeForma=String(f.tipo||"");
+  }catch(e){}
+}
+/* v730: o nome do lançamento da taxa — da forma com o valor que cai, diz de qual forma e de qual pedido */
+function nomeTaxaTitulo(t){
+  if(t&&t.liquidoInformado!=null&&(t.taxaNomeForma||t.formaTipo))
+    return "Taxa "+(t.taxaNomeForma||t.formaTipo)+(t.docRef?" — "+String(t.docRef).replace(/^Pedido /,"pedido "):"");
+  return "";
+}
+/* o nome padrão (sem o pedido): é por ele que o fechamento e o DRE somam a taxa de cada forma */
+function nomeTaxaForma(t){
+  return (t&&t.liquidoInformado!=null&&(t.taxaNomeForma||t.formaTipo))?"Taxa "+(t.taxaNomeForma||t.formaTipo):"";
+}
 function taxaEsperadaPct(t){
+  if(t&&t.liquidoInformado!=null&&+t.liquidoInformado>0&&+t.valor>0)return Math.round((1-(+t.liquidoInformado)/(+t.valor))*10000)/100;
   var f=fatorLiquido(t.formaTipo,t.totalParcelas);
   return Math.round((1-f)*10000)/100;
 }
@@ -59695,8 +59797,8 @@ async function baixarLinhaConcil(l,cx){
         if(!ctTaxa)ctTaxa=await centroFixo("Taxa de cartão","Impostos e taxas","saida");
         var tx=Math.round((bruto-pt)*100)/100;tc.taxaBaixa=tx;
         var mT={id:uid(),loja:lojaAtual,caixaId:cx,data:l.data,tipo:"saida",valor:tx,
-          descricao:"Taxa retida · "+(t.pessoa||t.descricao||"")+(l.alertaTaxa?" · taxa "+String(l.pctReal).replace(".",",")+"% (cadastrada "+String(l.pctEsp).replace(".",",")+"%)":""),
-          nomePadrao:"Taxa de cartão",taxaDivergente:!!l.alertaTaxa,centroId:ctTaxa,tituloId:t.id,taxaDe:t.id,por:usuarioAtual,conciliacaoChave:chave};
+          descricao:(nomeTaxaTitulo(t)?nomeTaxaTitulo(t)+" · "+(t.pessoa||""):"Taxa retida · "+(t.pessoa||t.descricao||""))+(l.alertaTaxa?" · taxa "+String(l.pctReal).replace(".",",")+"% (cadastrada "+String(l.pctEsp).replace(".",",")+"%)":""),
+          nomePadrao:(nomeTaxaForma(t)||"Taxa de cartão"),taxaDivergente:!!l.alertaTaxa,centroId:ctTaxa,tituloId:t.id,taxaDe:t.id,por:usuarioAtual,conciliacaoChave:chave};
         lista.push({colecao:"movs",obj:mT});
         (function(mT){depois.push(function(){movs.push(mT);});})(mT);
       }
@@ -80417,13 +80519,94 @@ function revisarAutorizacaoDesconto(p,r,solDesc,d0,itensNovos){
    essa conta sobre o valor ATUAL da forma — vale para a forma incluída depois (na instalação ou na
    ficha) e para a que mudou de valor. A taxa de cada forma não mudou. */
 function depDaForma(f){
+  var c=valorQueCai(f);if(c!=null)return c;   /* v730: o valor que cai informado vale no lugar da tabela */
+  return depTabelaForma(f);
+}
+/* o depreciado da forma pela TABELA de coeficientes (a estimativa, sem o valor que cai) */
+function depTabelaForma(f){
   var v=+(f&&f.valor)||0,n=Math.max(1,+(f&&f.parc)||1),coef=coefDe(f&&f.tipo,n)||1;
   return Math.round(((v/n)/coef)*100)/100;
+}
+/* ===== VALOR QUE CAI PARA A EMPRESA (23/12/2026, v730, decisão dele) =====
+   Forma com a marca `pedeValorQueCai:true` no cadastro (o código só LÊ a marca; quem marca é o
+   Oráculo, no banco): o valor que a operadora realmente repassa muda de cliente para cliente, então
+   a venda pede "Valor que cai para a empresa" e ELE é o depreciado daquela forma — comissão, meta,
+   faturamento, a faixa ("abaixo da tabela", nos dois sentidos) e o que o financeiro espera receber.
+   A tabela de coeficientes fica só como estimativa enquanto a venda é montada.
+   Na forma do pedido: `cai = {v, por, em, sig, conf, confPor, confEm, de}` — `v` o do vendedor,
+   `conf` o confirmado pelo financeiro (vale ele), `sig` a forma daquele momento (tipo|parcelas|
+   valor do cliente). Mudou a forma, as parcelas ou o valor do cliente: o `sig` não bate, o valor
+   deixa de valer e é pedido de novo, e a confirmação também. */
+function formaPedeCai(nome){
+  var f=null;try{f=formasPgto.filter(function(x){return x.nome===nome;})[0]||null;}catch(e){f=null;}
+  return !!(f&&f.pedeValorQueCai===true);
+}
+function sigCai(f){return [String(f&&f.tipo||""),Math.max(1,+(f&&f.parc)||1),centavos(+(f&&f.valor)||0).toFixed(2)].join("|");}
+/* o cai guardado ainda é desta forma? */
+function caiDaForma(f){return (f&&f.cai&&typeof f.cai==="object"&&f.cai.sig===sigCai(f))?f.cai:null;}
+/* o valor que vale (o confirmado; senão o do vendedor) — null = sem valor válido (a tabela vale) */
+function valorQueCai(f){
+  var v=valorCaiDigitado(f);
+  /* maior que o que o cliente paga nunca entra na conta (a tela mostra a recusa) */
+  if(v==null||v>centavos(+(f&&f.valor)||0)+0.004)return null;
+  return v;
+}
+/* o valor guardado, válido ou não (para mostrar a recusa) */
+function valorCaiDigitado(f){
+  var c=caiDaForma(f);if(!c)return null;
+  var v=(c.conf!=null&&c.conf!=="")?+c.conf:+c.v;
+  return (v>0)?centavos(v):null;
+}
+function caiConfirmado(f){var c=caiDaForma(f);return !!(c&&c.conf!=null&&c.conf!==""&&+c.conf>0);}
+/* a taxa da TABELA para aquela forma e parcelas, em % do que o cliente paga */
+function taxaTabelaPctForma(tipo,n){return Math.round((1-fatorLiquido(tipo,n))*10000)/100;}
+/* a recusa do valor digitado ("" = vale) */
+function erroValorCai(f,v){
+  var cli=centavos(+(f&&f.valor)||0);v=centavos(+v||0);
+  if(!(v>0))return "Informe o valor que cai para a empresa na forma "+(f&&f.tipo||"")+" (da proposta da operadora).";
+  if(v>cli+0.004)return "O valor que cai para a empresa ("+BRL(v)+") não pode ser maior que o que o cliente paga na forma "+(f&&f.tipo||"")+" ("+BRL(cli)+").";
+  return "";
+}
+/* taxa real × tabela: mais de 3 pontos percentuais de diferença pede conferência (aviso, não trava) */
+function avisoTaxaCai(f,v){
+  var cli=+(f&&f.valor)||0;v=+v||0;if(!(cli>0)||!(v>0))return null;
+  var real=Math.round(((cli-v)/cli)*10000)/100,tab=taxaTabelaPctForma(f.tipo,f.parc);
+  return {real:real,tab:tab,rs:centavos(cli-v),longe:Math.abs(real-tab)>3.0001};
+}
+/* as formas da venda que pedem o valor e ainda não têm um valor válido */
+function formasSemCai(fs){
+  return (fs||[]).filter(function(f){return f&&+f.valor>0&&formaPedeCai(f.tipo)&&valorQueCai(f)==null;});
+}
+/* forma marcada (ou com valor informado) que o financeiro ainda não confirmou */
+function formasCaiAConfirmar(p){
+  return ((p&&p.formas)||[]).filter(function(f){
+    if(!f||!(+f.valor>0))return false;
+    return (formaPedeCai(f.tipo)||caiDaForma(f))&&!caiConfirmado(f);});
+}
+/* quanto o valor real tira (+) ou põe (−) no depreciado em relação à tabela, somando as formas */
+function difCaiFormas(fs){
+  return centavos((fs||[]).reduce(function(a,f){var c=valorQueCai(f);return c==null?a:a+(depTabelaForma(f)-c);},0));
+}
+/* o fator que leva a base dos itens (estimada pela tabela) ao valor real: a diferença é repartida
+   entre os itens pelo peso de cada um, como o Desconto Especial. 1 = nada muda. */
+function fatorValorQueCai(fs,basePg){
+  var d=difCaiFormas(fs);basePg=+basePg||0;
+  if(!(basePg>0)||Math.abs(d)<0.005)return 1;
+  return Math.max(0,(basePg-d)/basePg);
+}
+/* texto de uma forma no cartão da aprovação e na ficha */
+function textoCaiForma(f){
+  var c=caiDaForma(f),v=valorQueCai(f);if(v==null)return "";
+  var a=avisoTaxaCai(f,v);
+  return (c.conf!=null&&c.conf!==""?"Confirmado: cai ":"Vendedor informou: cai ")+BRL(v)+
+    (a?" (taxa "+BRL(a.rs)+" / "+String(a.real.toFixed(2)).replace(".",",")+"%)":"");
 }
 function temBaseDep(f){return !!f&&f.baseDep!=null&&f.baseDep!=="";}
 function pedidoComBaseDep(fs){return (fs||[]).some(temBaseDep);}
 function somaDepFormas(fs){
-  return centavos((fs||[]).reduce(function(a,f){return a+(temBaseDep(f)?(+f.baseDep||0):depDaForma(f));},0));
+  return centavos((fs||[]).reduce(function(a,f){
+    var c=valorQueCai(f);if(c!=null)return a+c;   /* v730: o valor que cai vale mais que o baseDep guardado */
+    return a+(temBaseDep(f)?(+f.baseDep||0):depDaForma(f));},0));
 }
 /* o valor da forma mudou (ficha do pedido, instalação): o baseDep acompanha. `todas` refaz todas as
    formas; sem ele só preenche a que não tem. Só no pedido que está sendo salvo. */
@@ -80522,7 +80705,7 @@ function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora,e
      a empresa recebe, já sem a taxa). Nele o `f.base` é o valor COBRADO (`f.valor=centavos(f.base)`),
      então somar `f.base` dava o depreciado CHEIO — era o defeito da instalação, da autorização de
      desconto e da venda reaberta. O depreciado é a soma do depreciado de cada forma (`somaDepFormas`). */
-  if(pedidoComBaseDep(formas))dep=somaDepFormas(formas);
+  if(pedidoComBaseDep(formas)||formas.some(function(f){return valorQueCai(f)!=null;}))dep=somaDepFormas(formas);   /* v730: com o valor que cai também */
   /* pedido do modelo v206–v234 (sem baseDep): o depreciado é a soma das bases repartidas (v208) */
   else if(formas.some(function(f){return f.base!=null&&(+f.base||0)>0;}))
     dep=centavos(formas.reduce(function(a,f){return a+(+f.base||0);},0));
@@ -80531,6 +80714,13 @@ function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora,e
     return somaVend>0?(((+i.valor||0)*(i.qtd||1))/somaVend):(itens.length?1/itens.length:0);
   });
   var partesP=repartirDep(dep,pesosP);
+  /* v730: VALOR QUE CAI — a diferença entre o que a tabela estimava e o que realmente cai é repartida
+     entre os itens do modelo novo pelo peso de cada um (como o Desconto Especial), nos dois sentidos.
+     O item antigo já sai da repartição do depreciado, que já é o real. */
+  var basePgCai=itens.reduce(function(a,i){
+    if(itemCobertoSemCobranca(i)||i.valorBase==null)return a;
+    return a+centavos(valorBaseItem(i)*(i.qtd||1)*fDesc);},0);
+  var fCai=fatorValorQueCai(formas,basePgCai);
   var base=0,pontos=0,abaixo=false,depAbaixo=0,linhas=[];
   itens.forEach(function(i,ix){
     if(itemCobertoSemCobranca(i))return;   /* coberto pelo plano ou pela garantia: fora da faixa e da comissão */
@@ -80542,8 +80732,8 @@ function recalcPedido(itens,formas,fatorAbaixo,descEspecial,freteLoja,credFora,e
        entrava o `valorBase` cheio: na autorização de desconto, na conclusão da instalação e no ajuste
        da venda reaberta a base voltava para a tabela, como se o item não tivesse desconto. */
     var vbI=novoM?valorBaseItem(i):0;
-    var depI=novoM?centavos(vbI*(i.qtd||1)*fDesc):(partesP[ix]||0);
-    var unit=novoM?centavos(vbI*fDesc):centavos(depI/(i.qtd||1));
+    var depI=novoM?centavos(vbI*(i.qtd||1)*fDesc*fCai):(partesP[ix]||0);
+    var unit=novoM?centavos(vbI*fDesc*fCai):centavos(depI/(i.qtd||1));
     var fx=faixa(unit,p);
     var f=fatorDaFaixa(fx,fatorAbaixo,exc);   /* v716: com a exceção de comissão 100%, a faixa de 70% conta 1 */
     base+=depI*f;pontos+=(+i.pontos||0)*(i.qtd||1)*f;
@@ -81377,6 +81567,10 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     else{var mA=textoFaltaAssinatura(p)+". O pedido "+p.numero+" não foi aprovado.";
       toast(mA);faixaMF(mA,"ruim",0);try{render();}catch(eRb){}return false;}
   }
+  /* v730: SEM O VALOR QUE CAI CONFIRMADO PELO FINANCEIRO NÃO APROVA (forma com a marca pedeValorQueCai) */
+  var caiAP=formasCaiAConfirmar(p);
+  if(caiAP.length){var mC="Confirme o valor que cai para a empresa ("+caiAP.map(function(f){return f.tipo;}).join(", ")+") antes de aprovar o pedido "+p.numero+".";
+    toast(mC);faixaMF(mC,"ruim",0);try{render();}catch(eRcai){}return false;}
   /* v708: a venda paga antes da instalação (assinada, só esperando a instalação) também aprova */
   var antesInst=filaAntesInst(p);
   /* v728 (regra dele): com pendência de número de série (ou série a acertar no estoque) o financeiro NÃO
@@ -81442,6 +81636,9 @@ async function aprovarVenda__corpo(p,caixaId,pagoEm,cxFormas,decRec){
     }
     /* v728: a pendência de série conferida de novo com o pedido do banco */
     if(travaSerieAprov(frP)){var mS2=travaSerieAprov(frP);voltarReg(p,frP);try{render();}catch(eRs2){}toast(mS2);faixaMF(mS2,"ruim",0);return false;}
+    /* v730: o valor que cai conferido de novo com o pedido do banco */
+    if(formasCaiAConfirmar(frP).length){voltarReg(p,frP);try{render();}catch(eRc3){}
+      var mC2="Falta confirmar o valor que cai para a empresa no pedido "+p.numero+" — a tela foi atualizada.";toast(mC2);faixaMF(mC2,"ruim",0);return false;}
     if(pedidoMudouNoBanco(p,frP)){
       voltarReg(p,frP);try{render();}catch(eR){}
       var mP=frP.status==="Aprovada"||frP.aprovado&&!vendaPendente(frP)
@@ -87042,6 +87239,71 @@ async function liberarSemAssinatura__corpo(p,motivo){
   try{render();}catch(eR){}
   return true;
 }
+/* ===== v730: o quadro do valor que cai no cartão da aprovação ===== */
+function htmlConfirmarCai(p){
+  var h="";
+  (p.formas||[]).forEach(function(f,ix){
+    if(!f||!(+f.valor>0))return;
+    if(!formaPedeCai(f.tipo)&&!caiDaForma(f))return;
+    var c=caiDaForma(f),v=valorQueCai(f),conf=caiConfirmado(f),sug=(v!=null)?v:depTabelaForma(f);
+    var a=avisoTaxaCai(f,sug);
+    var cab=esc(f.tipo)+" · "+(+f.parc||1)+"× · o cliente paga <b>"+BRL(+f.valor||0)+"</b>";
+    var linha;
+    if(conf)linha='<b>Confirmado</b> por '+esc(c.confPor||"—")+(c.confEm?" em "+esc(dataBR(String(c.confEm).slice(0,10))):"")+
+      ": cai <b>"+BRL(v)+"</b> (taxa "+BRL(a.rs)+" / "+String(a.real.toFixed(2)).replace(".",",")+"%)";
+    else if(c&&+c.v>0)linha="<b>Vendedor informou:</b> cai <b>"+BRL(+c.v)+"</b> (taxa "+BRL(a.rs)+" / "+String(a.real.toFixed(2)).replace(".",",")+"%)";
+    else linha="<b>O valor que cai não foi informado</b> (pedido de antes desta regra, ou a forma mudou). Sugestão pela tabela: "+BRL(sug)+
+      " (taxa "+String(taxaTabelaPctForma(f.tipo,f.parc).toFixed(2)).replace(".",",")+"%).";
+    h+='<div class="note '+(conf?"ok":"warn")+'" style="margin-top:10px" data-caifin="'+esc(p.id)+"|"+ix+'">'+
+      '<div>'+cab+"</div><div>"+linha+"</div>"+
+      (conf?"":"<div>O financeiro confirma o valor que caiu (ou vai cair). Se for diferente, corrija aqui: a comissão, as metas e o que se espera receber acompanham.</div>")+
+      '<div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-top:6px">'+
+        '<div class="fld" style="margin:0"><label>Valor que cai para a empresa</label>'+
+        '<input type="text" inputmode="decimal" data-caival="'+esc(p.id)+"|"+ix+'" value="'+brMF(sug)+'" style="max-width:160px"></div>'+
+        '<button class="btn'+(conf?" ghost":"")+' sm" type="button" data-caiconf="'+esc(p.id)+"|"+ix+'">'+(conf?"Corrigir o valor":"Confirmar o valor que cai")+"</button>"+
+      "</div></div>";
+  });
+  return h;
+}
+/* confirmar ou corrigir: refaz a conta inteira (depreciado, base, faixa, pontos), registra no histórico e grava */
+function confirmarValorCai(){return travaSalvar("confirmarValorCai",confirmarValorCai__corpo,this,arguments);}
+async function confirmarValorCai__corpo(p,ix,valor){
+  if(!pode("aprovarFinanceiro")){toast("Só o financeiro confirma o valor que cai para a empresa.");return false;}
+  if(!p||!vendaPendente(p)){toast("Este pedido já foi aprovado ou está cancelado.");return false;}
+  var fr=null;
+  try{fr=await lerFrescoFin("pedidos",p.id,p);}catch(eF){toast(MSG_SEM_CONFERIR);return false;}
+  if(!fr){toast("O pedido "+p.numero+" não foi achado no banco. Nada foi gravado.");return false;}
+  if(pedidoMudouNoBanco(p,fr)){voltarReg(p,fr);try{render();}catch(eR){}
+    toast("O pedido "+p.numero+" mudou em outro aparelho. A tela foi atualizada — confira e confirme de novo.");return false;}
+  var f=(p.formas||[])[ix];
+  if(!f||!(+f.valor>0)){toast("Forma de pagamento não achada no pedido.");return false;}
+  var v=centavos(+valor||0),er=erroValorCai(f,v);
+  if(er){toast(er);faixaMF(er,"ruim",0);return false;}
+  var antes=JSON.parse(JSON.stringify(p));
+  var c=caiDaForma(f),prev=valorQueCai(f),era=prev;
+  if(!c)c={v:null,sig:sigCai(f),semVendedor:true,de:depTabelaForma(f)};
+  c.conf=v;c.confPor=usuarioAtual;c.confEm=agoraCarimbo();
+  f.cai=c;
+  if(pedidoComBaseDep(p.formas))f.baseDep=v;
+  var r=atualizarTotaisPedido(p);
+  var txt;
+  if(era==null)txt="Financeiro ("+usuarioAtual+") informou o valor que cai na forma "+f.tipo+": "+BRL(v)+" (a tabela estimava "+BRL(depTabelaForma(f))+")";
+  else if(Math.abs(era-v)>=0.005)txt="Financeiro ("+usuarioAtual+") corrigiu o valor que cai na forma "+f.tipo+" de "+BRL(era)+" para "+BRL(v);
+  else txt="Financeiro ("+usuarioAtual+") confirmou o valor que cai na forma "+f.tipo+": "+BRL(v);
+  /* pelo valor real a venda ficou abaixo da tabela: vai para a autorização do Administrador, como sempre */
+  if(r&&r.abaixo&&!p.descontoAutorizado&&!p.abaixoTabela){
+    p.abaixoTabela=true;p.status=etapaVenda(p);
+    txt+=" · pelo valor real a venda ficou abaixo da tabela e foi para a autorização do Administrador";
+  }
+  registrarEvento(p,txt);
+  try{await gravaConf("pedidos",p);}
+  catch(eG){voltarReg(p,antes);toast(RECUSA_BANCO+" (Motivo: "+motivoBanco(eG)+")");try{render();}catch(eR2){}return false;}
+  toast(txt.replace(/^Financeiro \([^)]*\) /,"")+".");
+  try{render();}catch(eR3){}
+  return true;
+}
+window.__caiMF={confirmar:function(p,ix,v){return confirmarValorCai__corpo(p,ix,v);},aConfirmar:formasCaiAConfirmar,
+  valor:valorQueCai,sig:sigCai,pede:formaPedeCai,erro:erroCaiDaVenda,fator:fatorValorQueCai,tabela:depTabelaForma};
 window.__libAssMF={liberar:function(p,m){return liberarSemAssinatura__corpo(p,m);},pedir:pedirMotivoLiberacao};
 /* a resposta da janela vira marca no pedido (novo ou editado) — ninguém mais confere campo solto */
 function aplicarRespAssinaturaPed(p,resp){
@@ -87284,7 +87546,8 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
           (i.daInstalacao?' <span class="pill p-acc">incluído na instalação</span>':"");}).join("<br>")||"—")+"</div>"+
       '<div><div class="t-sub" style="margin-bottom:4px">Valores a conferir</div>'+
         (formas.map(function(f){return esc(f.tipo)+" · "+f.parc+"× · <b>"+BRL(f.valor)+"</b>"+
-          (textoVenc1(f,p.data)?' <span class="t-sub">· '+esc(textoVenc1(f,p.data))+"</span>":"");}).join("<br>")||"—")+   /* v548 */
+          (textoVenc1(f,p.data)?' <span class="t-sub">· '+esc(textoVenc1(f,p.data))+"</span>":"")+
+          (textoCaiForma(f)?' <span class="t-sub" data-caitxt="1">· '+esc(textoCaiForma(f))+"</span>":"");}).join("<br>")||"—")+   /* v548; v730 */
         /* v517: quem pagou o frete (pedido antigo com frete = cliente) */
         (textoFretePed(p)?'<div class="t-sub" style="margin-top:6px">'+esc(textoFretePed(p))+
           (freteLojaDe(p)>0?" · na aprovação nasce a conta a pagar “Frete do pedido "+esc(p.numero)+"”":"")+"</div>":"")+
@@ -87304,9 +87567,13 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
           /* v728: pendência de número de série — o botão fica desligado, igual à assinatura */
           var tSerF=travaSerieAprov(p)||(filaAntesInst(p)?"":seriesConferidasFora(p));
           if(tSerF)trava=trava||{texto:"",serie:true};
+          /* v730: forma com o valor que cai ainda não confirmado pelo financeiro — o botão fica desligado */
+          var caiAC=formasCaiAConfirmar(p);
+          if(caiAC.length)trava=trava||{texto:"",cai:true};
           /* 05/11: produto saindo da caixinha de quem NÃO vai instalar — avisa, o financeiro decide */
           var foraI=itensForaDoInstaladorPed(p);
           return (semAss?'<div style="margin-top:10px" data-fin-ass="'+esc(p.id)+'">'+htmlSituacaoAssinatura(p,"fin")+"</div>":"")+
+            htmlConfirmarCai(p)+
             (tSerF?'<div class="note crit" style="margin-top:10px" data-fin-serie="'+esc(p.id)+'"><b>Aprovação travada.</b> '+esc(tSerF)+"</div>":"")+
             (trava&&trava.texto?'<div class="note crit" style="margin-top:10px"><b>Aprovação travada.</b> '+trava.texto+
               " O financeiro só libera esta venda depois que a retirada for <b>aceita</b> pelo responsável pelo estoque."+
@@ -87331,7 +87598,7 @@ function cartaoFin(p,podeAprovar,cxs,cxPadrao){
             (credFin(p)&&!podeAprovarCredito()
               ? '<span class="t-sub">Venda em crédito: quem aprova é o departamento financeiro ('+esc(EQUIPE.filter(podeAprovarCredito).join(", ")||"ninguém")+").</span>"
               : '<button class="btn'+(trava?" mut":"")+'" type="button" data-finok="'+p.id+'"'+(trava?" disabled":"")+
-              ' title="'+(trava?(trava.ass?"Falta a assinatura do cliente":trava.serie?"Falta resolver o número de série":"Retirada de estoque não regularizada"):"Aprovar o recebimento")+'">'+(credFin(p)?"Aprovar crédito e recebimento":"Aprovar recebimento")+"</button>")+
+              ' title="'+(trava?(trava.ass?"Falta a assinatura do cliente":trava.serie?"Falta resolver o número de série":trava.cai?"Falta confirmar o valor que cai para a empresa":"Retirada de estoque não regularizada"):"Aprovar o recebimento")+'">'+(credFin(p)?"Aprovar crédito e recebimento":"Aprovar recebimento")+"</button>")+
             (credFin(p)
               ? '<button class="btn mut" type="button" data-fincred="'+p.id+'">Recusar crédito</button>'
               : '<button class="btn mut" type="button" data-findev="'+p.id+'">Devolver</button>')+
@@ -88315,6 +88582,14 @@ function renderFin(){
       var t=null;
       if(t)t.click();else{eeAba="req";try{renderEstEmpresa();}catch(e){}}
       toast("A retirada precisa ser aceita pelo responsável pelo estoque antes de o financeiro aprovar.");};
+  });
+  /* v730: confirmar (ou corrigir) o valor que cai para a empresa */
+  Array.prototype.forEach.call(tela.querySelectorAll("[data-caiconf]"),function(bt){
+    bt.onclick=async function(){
+      var k=String(bt.getAttribute("data-caiconf")).split("|"),p=porId(k[0]);if(!p)return;
+      var inp=tela.querySelector('[data-caival="'+k[0]+"|"+k[1]+'"]');
+      await confirmarValorCai(p,+k[1],numMF(inp?inp.value:""));
+    };
   });
   Array.prototype.forEach.call(tela.querySelectorAll("[data-finok]"),function(bt){
     bt.onclick=async function(){
