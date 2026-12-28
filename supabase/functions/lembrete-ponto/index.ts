@@ -18,6 +18,9 @@
 //   web_push_publica / web_push_privada   no cofre do banco (vault), lidos por RPC
 //
 // Vários horários do mesmo colaborador no mesmo minuto viram UM aviso só.
+//
+// 28/12: também leva o aviso da MENSAGEM PROGRAMADA ("Conecte o seu WhatsApp…"), pedido pela função "whatsapp"
+//   com a chave de serviço do projeto (ver avisosDoWhatsapp). O lembrete de ponto não muda.
 
 import { createClient } from "npm:@supabase/supabase-js@2.45.4";
 import webpush from "npm:web-push@3.6.7";
@@ -136,8 +139,47 @@ async function mandarWeb(assinatura: unknown, titulo: string, texto: string) {
   }
 }
 
+/* 28/12 (mensagem programada com envio automático): a função "whatsapp" pede o aviso "Conecte o seu WhatsApp…"
+   pelo MESMO caminho. Ela não tem o segredo do banco: prova que é o servidor com a chave de serviço do próprio
+   projeto (as duas funções a recebem do Supabase; nunca vai para o navegador). Cada aviso vai sozinho, com o
+   título e o texto que vierem; nada é gravado no registro do ponto. No Android a mensagem vai como
+   "lembrete_ponto" porque é o único tipo que o aplicativo 2.3 mostra (o título é o nosso); o toque abre o
+   sistema e a tela decide abrir as Mensagens programadas (ver iniciarLembretePonto no sistema). */
+async function avisosDoWhatsapp(corpo: any) {
+  const lista = (Array.isArray(corpo?.avisos) ? corpo.avisos : []).filter((a: any) => a && a.nome && a.texto).slice(0, 50);
+  const nomes = [...new Set(lista.map((a: any) => String(a.nome)))];
+  if (!nomes.length) return { ok: true, resultados: [] };
+  const { data: aps } = await sb.from("dispositivos_ponto")
+    .select("user_id,aparelho,nome,tipo,token,assinatura,permissao,ativo")
+    .in("nome", nomes).eq("ativo", true).eq("permissao", "autorizado");
+  const resultados: string[] = [];
+  for (const a0 of lista) {
+    const titulo = String(a0.titulo || "Mensagem programada").slice(0, 80), texto = String(a0.texto).slice(0, 300);
+    const meus = (aps || []).filter((a) => a.nome === a0.nome);
+    const res: string[] = [];
+    for (const a of meus) {
+      let r = "";
+      try {
+        if (a.tipo === "android" && a.token) r = await mandarAndroid(a.token, titulo, texto, []);
+        else if (a.tipo === "web" && a.assinatura) r = await mandarWeb(a.assinatura, titulo, texto);
+        else r = "sem endereço";
+      } catch (e) { r = "erro " + String((e as Error).message || e).slice(0, 120); }
+      if (r === "invalido") await sb.from("dispositivos_ponto").update({ ativo: false }).eq("user_id", a.user_id).eq("aparelho", a.aparelho);
+      res.push(a.tipo + ":" + r);
+    }
+    resultados.push(meus.length ? res.join(" | ") : "sem celular autorizado");
+  }
+  return { ok: true, resultados };
+}
+
 Deno.serve(async (req) => {
   try {
+    const auth = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "");
+    if (auth && auth === SUPA_SR) {
+      const corpo = await req.json().catch(() => ({}));
+      if (corpo?.zap !== true) return new Response("recusado", { status: 401 });
+      return new Response(JSON.stringify(await avisosDoWhatsapp(corpo)), { status: 200, headers: { "Content-Type": "application/json" } });
+    }
     const seg = req.headers.get("x-segredo") || "";
     const { data: ok } = await sb.rpc("lembrete_ponto_confere", { p_segredo: seg });
     if (!ok) return new Response("recusado", { status: 401 });

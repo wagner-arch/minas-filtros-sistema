@@ -40,6 +40,10 @@
 //     com o nome no formato do sistema (empresa-código da pessoa). Envios, números conferidos, períodos
 //     de desconexão e históricos nunca são apagados.
 //
+//   - MENSAGEM PROGRAMADA COM ENVIO AUTOMÁTICO (28/12): ação "programada" (tela) e "programadas_rodar" (o banco,
+//     de minuto em minuto, com o segredo). A situação mora em whatsapp_programadas, com trava por linha; a
+//     atividade recebe só uma cópia. Detalhe na seção MENSAGENS PROGRAMADAS, mais abaixo.
+//
 // SEGREDOS (nenhum no repositório): endereço, chave da Evolution e o segredo ficam no cofre do banco,
 //   lidos por public.whatsapp_config() (só o servidor executa).
 
@@ -458,6 +462,526 @@ async function enviar(p: any, b: any) {
   }
 }
 
+/* ===================== MENSAGENS PROGRAMADAS (28/12, envio automático — plano aprovado pelo Wagner) =====================
+   A atividade de follow-up continua no docs; a SITUAÇÃO mora em whatsapp_programadas (supabase/whatsapp-programadas.sql),
+   que só esta função muda, sempre com UPDATE condicional (código + versão + situação permitida): duas chamadas ao
+   mesmo tempo nunca pegam a mesma mensagem. A atividade recebe uma cópia (zapPrg*) e o histórico pela
+   whatsapp_prog_espelho, que mescla campos — nunca troca o documento inteiro.
+   Horário: 7h às 21h de Brasília, sem domingo nem feriado da empresa (config/feriados; sem a lista, os nacionais);
+   sábado envia normal. Fora disso, espera a próxima abertura (7h do próximo dia útil).
+   Aviso (WhatsApp desconectado): 30 min antes; se isso cair antes das 7h, às 20h do último dia antes da mensagem
+   que não seja domingo/feriado; se esse dia ficar a mais de 48 h, às 7h do próprio dia da mensagem. Um por mensagem.
+   Desconectado ou fora do ar na hora: tenta de 5 em 5 minutos por até 2 horas; depois, "precisa de você".
+   Uma mensagem por conexão a cada minuto (o robô roda de minuto em minuto): cabe nos 20 s e nos 60 por hora. */
+const PROG_TENTA_MIN = 5, PROG_TENTA_H = 2, PROG_ENVIANDO_MIN = 10;
+const HORA_ABRE = "07:00", HORA_FECHA = "21:00", AVISO_ANTES_MIN = 30, AVISO_VESPERA = "20:00", AVISO_MAX_H = 48;
+const FERIADOS_NACIONAIS = ["2026-01-01", "2026-04-03", "2026-04-21", "2026-05-01", "2026-09-07", "2026-10-12", "2026-11-02",
+  "2026-11-15", "2026-11-20", "2026-12-25", "2027-01-01", "2027-03-26", "2027-04-21", "2027-05-01", "2027-09-07", "2027-10-12",
+  "2027-11-02", "2027-11-15", "2027-11-20", "2027-12-25"];
+const SIT_NOME: Record<string, string> = { programada: "programada", enviando: "sendo enviada", enviada: "já enviada",
+  tentando: "tentando de novo", precisa: "esperando você", cancelada: "cancelada", excluida: "excluída" };
+/* o que cada ação pede (a tabela aprovada) */
+const PROG_OPS: Record<string, string[]> = {
+  editar: ["programada", "tentando", "precisa"],
+  auto: ["programada", "tentando"],
+  cancelar: ["programada", "tentando", "precisa"],
+  excluir: ["programada", "tentando", "precisa", "cancelada"],
+  enviar_agora: ["programada", "tentando", "precisa"],
+  reprogramar: ["programada", "tentando", "precisa", "cancelada"],
+};
+
+/* ---- horas em Brasília (-03:00 fixo desde 2019) ---- */
+export function partesSP(ms: number) {
+  const d = new Date(ms - 3 * 3600e3);
+  return { dia: d.toISOString().slice(0, 10), hora: d.getUTCHours(), min: d.getUTCMinutes(), dow: d.getUTCDay() };
+}
+export function msSP(dia: string, hm: string) { return Date.parse(dia + "T" + hm + ":00-03:00"); }
+function somaDiaSP(dia: string, n: number) { const d = new Date(dia + "T12:00:00Z"); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function hmSP(ms: number) { const p = partesSP(ms); return String(p.hora).padStart(2, "0") + ":" + String(p.min).padStart(2, "0"); }
+function dataCurtaSP(ms: number) { const d = partesSP(ms).dia; return d.slice(8, 10) + "/" + d.slice(5, 7); }
+/* o carimbo do histórico, como o sistema grava (agoraCarimbo: "AAAA-MM-DD HH:MM") */
+export function carimboSP(ms: number) { return partesSP(ms).dia + " " + hmSP(ms); }
+export function diaUtilZap(dia: string, fer: Set<string>) { return new Date(dia + "T12:00:00Z").getUTCDay() !== 0 && !fer.has(dia); }
+/* a primeira hora em que a mensagem pode sair, a partir de ms */
+export function horaEfetiva(ms: number, fer: Set<string>): number {
+  let dia = partesSP(ms).dia, t = ms;
+  for (let i = 0; i < 40; i++) {
+    if (diaUtilZap(dia, fer)) {
+      const abre = msSP(dia, HORA_ABRE), fecha = msSP(dia, HORA_FECHA);
+      if (t < abre) return abre;
+      if (t < fecha) return t;
+    }
+    dia = somaDiaSP(dia, 1); t = msSP(dia, HORA_ABRE);
+  }
+  return t;
+}
+/* quando avisar (WhatsApp desconectado), para uma mensagem que sai em "envia" (já dentro do horário) */
+export function horaDoAviso(envia: number, fer: Set<string>): number {
+  const a = envia - AVISO_ANTES_MIN * 60e3, pa = partesSP(a), pe = partesSP(envia);
+  if (pa.dia === pe.dia && a >= msSP(pe.dia, HORA_ABRE)) return a;
+  let d = somaDiaSP(pe.dia, -1);
+  for (let i = 0; i < 40 && !diaUtilZap(d, fer); i++) d = somaDiaSP(d, -1);
+  const v = msSP(d, AVISO_VESPERA);
+  if (envia - v > AVISO_MAX_H * 3600e3) return msSP(pe.dia, HORA_ABRE);
+  return v;
+}
+/* texto curto de quando sai: "às 09:00" no mesmo dia do aviso; senão "em 29/12 às 07:10" */
+function quandoTexto(envia: number, ref: number) {
+  return (partesSP(envia).dia === partesSP(ref).dia ? "" : "em " + dataCurtaSP(envia) + " ") + "às " + hmSP(envia);
+}
+async function feriadosZap(loja: string): Promise<Set<string>> {
+  const { data } = await sb.from("docs").select("data").eq("colecao", "config").eq("id", loja === "wf" ? "wf:feriados" : "feriados").maybeSingle();
+  const L = data && data.data && data.data.lista;
+  if (!Array.isArray(L)) return new Set(FERIADOS_NACIONAIS);
+  return new Set(L.filter((f: any) => f && String(f.ativo) !== "false" && f.data).map((f: any) => String(f.data)));
+}
+function h(por: string, texto: string, agoraMs = Date.now()) { return { quando: carimboSP(agoraMs), por, texto }; }
+function cortaTxt(t: string, n = 300) { t = String(t || ""); return t.length > n ? t.slice(0, n - 1) + "…" : t; }
+
+/* ---- a linha da mensagem ---- */
+async function lerProg(id: string) {
+  const { data } = await sb.from("whatsapp_programadas").select("*").eq("id", id).maybeSingle();
+  return data;
+}
+/* muda a mensagem SÓ se ninguém mudou antes (versão) e se a situação ainda é uma das permitidas */
+async function mudarProg(row: any, campos: Record<string, unknown>, permitidas: string[], hist: any[] = []) {
+  const novo: Record<string, unknown> = { ...campos, versao: (row.versao || 1) + 1, atualizado_em: new Date().toISOString() };
+  if (hist.length) novo.historico = [...(Array.isArray(row.historico) ? row.historico : []), ...hist];
+  const { data, error } = await sb.from("whatsapp_programadas").update(novo).eq("id", row.id).eq("versao", row.versao || 1)
+    .in("situacao", permitidas).select("*");
+  if (error) throw new Error("mensagem programada: " + error.message);
+  return data && data[0] ? data[0] : null;
+}
+/* a cópia na atividade: os campos de sempre + os de cada situação, e o histórico */
+export function camposDoc(row: any): Record<string, unknown> {
+  return { zapPrgV2: true, zapPrgSit: row.situacao, zapPrgAuto: !!row.automatico, zapPrgMotivo: row.motivo || "",
+    zapPrgParaAdm: !!row.para_adm, zapPrgEnviaEm: row.envia_em, zapPrgAvisoDado: row.aviso_dado_em || null,
+    zapPrgTentativas: row.tentativas || 0, zapPrgRemetente: row.remetente, zapPrgVersao: row.versao };
+}
+async function espelho(row: any, extra: Record<string, unknown> = {}, hist: any[] = []) {
+  const { error } = await sb.rpc("whatsapp_prog_espelho", { p_loja: row.loja, p_id: row.id,
+    p_campos: { ...camposDoc(row), ...extra }, p_hist: hist });
+  if (error) console.error("espelho da mensagem programada", error.message);
+}
+async function docAtividade(loja: string, id: string) {
+  const { data } = await sb.from("docs").select("loja,data").eq("colecao", "atendimentos").eq("id", id).maybeSingle();
+  if (!data || data.loja !== loja) return null;
+  return data.data || {};
+}
+/* o perfil (e a ficha) de uma pessoa pelo nome — quem envia */
+async function perfilPorNome(nome: string) {
+  const { data: p } = await sb.from("perfis").select("user_id,nome,funcao,loja,ativo,ambas").eq("nome", nome).maybeSingle();
+  if (!p) return null;
+  const f = (await fichas()).find((u) => u && u.nome === p.nome) || null;
+  return { ...p, ficha: f, pode: podeUsar(p, f) };
+}
+/* o telefone do envio: o 1º preenchido do cadastro (regra da v692); sem cadastro, o guardado na mensagem */
+async function telefoneDaProg(row: any) {
+  if (row.cliente_id) {
+    const { data } = await sb.from("docs").select("loja,data").eq("colecao", "clientes").eq("id", row.cliente_id).maybeSingle();
+    const c = data && data.loja === row.loja ? data.data : null;
+    if (c) for (const k of ["tel", "tel2", "tel3", "tel4"]) if (String(c[k] || "").replace(/\D/g, "")) return String(c[k]);
+  }
+  return String(row.telefone || "");
+}
+function podeMexerProg(p: any, row: any) {
+  return lojaPermitida(p, row.loja) && (p.nome === row.programou || p.nome === row.remetente || p.funcao === "Administrador");
+}
+function recusaSituacao(sit: string) {
+  if (sit === "enviando") return "A mensagem está sendo enviada agora — não dá para mexer nela.";
+  if (sit === "enviada") return "A mensagem já foi enviada — não dá para mexer nela.";
+  if (sit === "excluida") return "A mensagem foi excluída.";
+  return "Com a mensagem " + (SIT_NOME[sit] || sit) + ", isto não pode ser feito.";
+}
+
+/* ---- o envio de UMA mensagem já pega ("enviando") ----
+   robo: true = o robô (todas as conferências); false = "Enviar agora" de quem clicou (envia pelo WhatsApp dele;
+   sem a janela de horário e sem a conferência da resposta do cliente — é a pessoa que decide).
+   Devolve { fim, ... }: enviada | tentando | precisa | voltar (devolve à situação de antes, sem contar) | cancelada | adiada */
+async function enviarProgramada(row: any, quem: any, robo: boolean, agoraMs: number): Promise<any> {
+  const doc = await docAtividade(row.loja, row.id);
+  if (!doc || doc.zapEnviadoEm || doc.finalizado === true || doc.status === "cancelada" || doc.status === "finalizado")
+    return { fim: "cancelada", motivo: "A atividade da mensagem foi finalizada ou cancelada fora da tela de mensagens." };
+  if (robo) {
+    /* a atividade foi mexida pela agenda (dia, hora, quem envia ou texto): a mensagem segue a atividade e espera */
+    const qDoc = doc.data ? msSP(String(doc.data), String(doc.inicio || "09:00")) : NaN;
+    const mudou = (!isNaN(qDoc) && qDoc !== Date.parse(row.quando)) || (doc.colaborador && doc.colaborador !== row.remetente) ||
+      (typeof doc.zapMsg === "string" && doc.zapMsg.trim() && doc.zapMsg !== row.texto);
+    if (mudou) return { fim: "adiada", sync: { quando: isNaN(qDoc) ? row.quando : new Date(qDoc).toISOString(),
+      remetente: doc.colaborador || row.remetente, texto: typeof doc.zapMsg === "string" && doc.zapMsg.trim() ? doc.zapMsg : row.texto } };
+    if (!quem || !quem.pode) return { fim: "precisa", paraAdm: true,
+      motivo: "Quem ia enviar (" + row.remetente + ") não está mais ativo na empresa." };
+    if (!lojaPermitida(quem, row.loja)) return { fim: "precisa", paraAdm: true,
+      motivo: "Quem ia enviar (" + row.remetente + ") não trabalha mais nesta empresa." };
+  }
+  const tel = await telefoneDaProg(row);
+  const def = defeitoTelefone(tel);
+  if (def === "semDDD") return { fim: "precisa", motivo: "Telefone sem DDD — complete o cadastro.", semDDD: true };
+  if (def === "fixo") return { fim: "precisa", motivo: "Este telefone é fixo — não tem WhatsApp.", fixo: true };
+  if (def) return { fim: "precisa", motivo: "Número inválido para o WhatsApp.", invalido: true };
+  const numero = celularBR(tel)!;
+  if (robo) {
+    const { data: rec } = await sb.from("whatsapp_recebidas").select("ultima_em").eq("user_id", quem.user_id).eq("numero", numero).maybeSingle();
+    if (rec && Date.parse(rec.ultima_em) > Date.parse(row.programada_em))
+      return { fim: "precisa", respondeu: true, motivo: "O cliente mandou mensagem depois que ela foi programada — leia a conversa antes de enviar." };
+  }
+  const { data: existe, error: eCad } = await sb.rpc("whatsapp_numero_no_sistema", { p_loja: row.loja, p_numero: numero });
+  if (eCad) throw new Error("conferência do cadastro: " + eCad.message);
+  if (!existe) return { fim: "precisa", foraDoCadastro: true,
+    motivo: "Este número não está em nenhum cadastro da empresa — o sistema só envia para quem está cadastrado." };
+  let c = await minhaConexao(quem.user_id);
+  if (!c || !conexaoValeNa(quem, c, row.loja)) return { fim: "tentando", conectar: true, motivo: "o WhatsApp de " + quem.nome + " não está conectado" };
+  c = await sincronizar(c);
+  if (c.situacao !== "conectado") return { fim: "tentando", conectar: true, motivo: "o WhatsApp de " + quem.nome + " está desconectado" };
+  await garantirAvisos(c);
+  const uso = await usoDaHora(quem.user_id);
+  if (uso.liberaEm) return { fim: "voltar", limite: true, ...uso, motivo: "limite de " + POR_HORA + " mensagens nesta hora" };
+  if (uso.esperaS > 0) return { fim: "voltar", espera: uso.esperaS, ...uso, motivo: "espera de " + uso.esperaS + " s entre envios" };
+  const conf = await conferirNumero(row.loja, c.instancia, numero);
+  const base = { loja: row.loja, user_id: quem.user_id, nome: quem.nome, cliente_id: row.cliente_id || null,
+    cliente_nome: row.cliente_nome || null, tipo: "followup", ref_id: row.id, atend_id: String(row.id).slice(0, 80) };
+  if (conf.tem === false) {
+    await registrar({ ...base, telefone: numero, situacao: "sem_whatsapp", motivo: "número sem WhatsApp" });
+    return { fim: "precisa", semWhatsapp: true, motivo: "Este número não tem WhatsApp." };
+  }
+  try {
+    const id = await PROVEDOR.enviarTexto(c.instancia, numero, String(row.texto || ""));
+    const envioId = await registrar({ ...base, telefone: numero, situacao: "enviado", mensagem_id: id, jid: conf.jid });
+    return { fim: "enviada", envioId, numero, por: quem.nome };
+  } catch (e) {
+    if (e instanceof ForaDoAr) {
+      if (await evolutionNoAr()) {
+        try {
+          await atualizarConexao(quem.user_id, { situacao: "desconectado", motivo: MOTIVO_TRAVADA,
+            desconectado_em: new Date().toISOString(), aviso_visto: false });
+        } catch (eM) { console.error("marcar travada", String((eM as Error).message || eM)); }
+        return { fim: "tentando", travada: true, motivo: "a conexão do WhatsApp de " + quem.nome + " travou" };
+      }
+      await anotarFora(row.loja, quem, String((e as Error).message || e));
+      return { fim: "tentando", fora: true, motivo: "o WhatsApp do sistema está fora do ar" };
+    }
+    await registrar({ ...base, telefone: numero, situacao: "falhou", motivo: String((e as Error).message || e) });
+    return { fim: "precisa", motivo: String((e as Error).message || e) };
+  }
+}
+
+/* grava o resultado de um envio (a mensagem está "enviando", pega por esta chamada) */
+async function fecharEnvio(row: any, r: any, robo: boolean, quemClicou: string, agoraMs: number) {
+  const ag = new Date(agoraMs).toISOString(), solta = { enviando_desde: null, enviando_por: null, situacao_antes: null };
+  if (r.fim === "enviada") {
+    const txt = robo ? "Enviada automaticamente às " + hmSP(agoraMs) + " pelo WhatsApp de " + r.por
+      : "Enviada por " + quemClicou + " às " + hmSP(agoraMs) + " (Enviar agora) pelo WhatsApp de " + r.por;
+    const hi = [h(robo ? "Robô do WhatsApp" : quemClicou, txt, agoraMs)];
+    const n = await mudarProg(row, { ...solta, situacao: "enviada", envio_id: r.envioId ? String(r.envioId) : null, enviada_em: ag,
+      enviada_por: r.por, enviada_auto: robo, motivo: null, para_adm: false }, ["enviando"], hi);
+    const extra = { zapEnviadoEm: carimboSP(agoraMs), zapEnviadoPor: r.por, zapPrgEnviadaAuto: robo,
+      finalizado: true, status: "finalizado", situacao: "concluida" };
+    if (n) {
+      await espelho(n, extra, hi);
+      /* o "Enviar agora" devolve à tela exatamente o que entrou na atividade (fora da resposta em JSON da linha) */
+      Object.defineProperty(n, "__espelho", { value: { extra, hi }, enumerable: false });
+    }
+    return n;
+  }
+  if (r.fim === "voltar") {
+    const n = await mudarProg(row, { ...solta, situacao: row.situacao_antes || "programada" }, ["enviando"]);
+    return n;
+  }
+  if (r.fim === "cancelada") {
+    const hi = [h("Robô do WhatsApp", "Não enviada: " + r.motivo, agoraMs)];
+    const n = await mudarProg(row, { ...solta, situacao: "cancelada", motivo: r.motivo }, ["enviando"], hi);
+    if (n) await espelho(n, {}, hi);
+    return n;
+  }
+  if (r.fim === "adiada") {
+    const fer = await feriadosZap(row.loja);
+    const q = Date.parse(r.sync.quando), ef = horaEfetiva(q, fer);
+    const hi = [h("Robô do WhatsApp", "A atividade foi mudada na agenda: a mensagem segue a atividade (" +
+      dataCurtaSP(q) + " " + hmSP(q) + ", pelo WhatsApp de " + r.sync.remetente + ").", agoraMs)];
+    const n = await mudarProg(row, { ...solta, situacao: row.situacao_antes || "programada", quando: r.sync.quando,
+      envia_em: new Date(ef).toISOString(), aviso_em: new Date(horaDoAviso(ef, fer)).toISOString(), aviso_dado_em: null,
+      remetente: r.sync.remetente, texto: r.sync.texto }, ["enviando"], hi);
+    if (n) await espelho(n, {}, hi);
+    return n;
+  }
+  if (r.fim === "tentando" && robo) {
+    const primeira = row.primeira_falha_em ? Date.parse(row.primeira_falha_em) : agoraMs;
+    if (agoraMs - primeira >= PROG_TENTA_H * 3600e3) {
+      r = { fim: "precisa", motivo: "Não saiu em " + PROG_TENTA_H + " horas de tentativas: " + r.motivo + "." };
+    } else {
+      const hi = (row.tentativas || 0) === 0
+        ? [h("Robô do WhatsApp", "Não saiu às " + hmSP(agoraMs) + ": " + r.motivo + ". Tentando de novo a cada " + PROG_TENTA_MIN +
+          " minutos por até " + PROG_TENTA_H + " horas.", agoraMs)] : [];
+      const n = await mudarProg(row, { ...solta, situacao: "tentando", tentativas: (row.tentativas || 0) + 1,
+        primeira_falha_em: new Date(primeira).toISOString(), proxima_em: new Date(agoraMs + PROG_TENTA_MIN * 60e3).toISOString(),
+        motivo: r.motivo }, ["enviando"], hi);
+      if (n) await espelho(n, {}, hi);
+      return n;
+    }
+  }
+  if (r.fim === "tentando") {
+    /* "Enviar agora" com o WhatsApp de quem clicou desconectado: nada muda; a tela abre o QR e tenta de novo */
+    return await mudarProg(row, { ...solta, situacao: row.situacao_antes || "programada" }, ["enviando"]);
+  }
+  /* precisa de você */
+  const hi = [h(robo ? "Robô do WhatsApp" : quemClicou, "Não enviada: " + r.motivo, agoraMs)];
+  const n = await mudarProg(row, { ...solta, situacao: "precisa", motivo: r.motivo, para_adm: !!r.paraAdm }, ["enviando"], hi);
+  if (n) await espelho(n, {}, hi);
+  return n;
+}
+
+/* pega UMA mensagem (marca "enviando") — só uma chamada consegue */
+async function pegarProg(row: any, por: string, permitidas: string[]) {
+  return await mudarProg(row, { situacao: "enviando", enviando_desde: new Date().toISOString(), enviando_por: por,
+    situacao_antes: row.situacao }, permitidas);
+}
+
+/* ---- o aviso no celular: o MESMO caminho dos lembretes de ponto (função lembrete-ponto) ---- */
+async function avisarCelular(nome: string, titulo: string, texto: string): Promise<string> {
+  try {
+    const r = await fetch(SUPA_URL + "/functions/v1/lembrete-ponto", { method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + SUPA_SR, "apikey": SUPA_SR },
+      body: JSON.stringify({ zap: true, avisos: [{ nome, titulo, texto, abrir: "zapprog" }] }), signal: AbortSignal.timeout(20000) });
+    const t = await r.text();
+    return (r.ok ? "" : "erro " + r.status + " ") + t.slice(0, 200);
+  } catch (e) { return "erro " + String((e as Error).message || e).slice(0, 150); }
+}
+
+/* ---- o robô (de minuto em minuto, chamado pelo banco quando há o que fazer) ---- */
+export async function rodarProgramadas(agoraMs = Date.now()) {
+  const ag = new Date(agoraMs).toISOString();
+  const out = { presas: 0, avisos: 0, enviadas: 0, tentando: 0, precisa: 0, adiadas: 0, outras: 0 };
+  const T = () => sb.from("whatsapp_programadas");
+  /* 1) presa em "enviando" (a função caiu no meio): nunca reenvia sozinha — vai para "precisa de você" */
+  const { data: presas } = await T().select("*").eq("situacao", "enviando").lt("enviando_desde", new Date(agoraMs - PROG_ENVIANDO_MIN * 60e3).toISOString()).limit(100);
+  for (const r of presas || []) {
+    const hi = [h("Robô do WhatsApp", "O envio não confirmou. Confira no WhatsApp se a mensagem saiu antes de enviar de novo.", agoraMs)];
+    const n = await mudarProg(r, { situacao: "precisa", motivo: "O envio não confirmou — confira no WhatsApp antes de enviar de novo.",
+      enviando_desde: null, enviando_por: null, situacao_antes: null }, ["enviando"], hi);
+    if (n) { out.presas++; await espelho(n, {}, hi); }
+  }
+  const ferCache: Record<string, Set<string>> = {};
+  const fer = async (l: string) => ferCache[l] || (ferCache[l] = await feriadosZap(l));
+  const pessoas: Record<string, any> = {};
+  const pessoa = async (nome: string) => (nome in pessoas ? pessoas[nome] : (pessoas[nome] = await perfilPorNome(nome)));
+  /* 2) avisos (nunca entre 21h e 7h) */
+  const sp = partesSP(agoraMs);
+  if (agoraMs >= msSP(sp.dia, HORA_ABRE) && agoraMs < msSP(sp.dia, HORA_FECHA)) {
+    const { data: av } = await T().select("*").in("situacao", ["programada", "tentando"]).eq("automatico", true)
+      .is("aviso_dado_em", null).lte("aviso_em", ag).limit(200);
+    for (const r of av || []) {
+      try {
+        if (Date.parse(r.envia_em) <= agoraMs) { await mudarProg(r, { aviso_dado_em: ag, aviso_resultado: "passou a hora" }, ["programada", "tentando"]); continue; }
+        const quem = await pessoa(r.remetente);
+        let conectado = false;
+        if (quem && quem.pode) {
+          let c = await minhaConexao(quem.user_id);
+          if (c && conexaoValeNa(quem, c, r.loja)) { try { c = await sincronizar(c); } catch { /* segue */ } conectado = c.situacao === "conectado"; }
+        }
+        if (conectado) { await mudarProg(r, { aviso_dado_em: ag, aviso_resultado: "conectado: sem aviso" }, ["programada", "tentando"]); continue; }
+        const texto = "Conecte o seu WhatsApp para enviar a mensagem programada para " + (r.cliente_nome || "o cliente") + " " +
+          quandoTexto(Date.parse(r.envia_em), agoraMs) + ".";
+        /* primeiro marca (um aviso por mensagem, mesmo com dois robôs); depois manda */
+        const hi = [h("Robô do WhatsApp", "Aviso a " + r.remetente + ": " + texto, agoraMs)];
+        const n = await mudarProg(r, { aviso_dado_em: ag, aviso_resultado: "avisando" }, ["programada", "tentando"], hi);
+        if (!n) continue;
+        out.avisos++;
+        const res = quem ? await avisarCelular(r.remetente, "Mensagem programada", texto) : "sem cadastro";
+        await sb.from("whatsapp_programadas").update({ aviso_resultado: cortaTxt(res || "ok", 300) }).eq("id", r.id);
+        await espelho(n, {}, hi);
+      } catch (e) { console.error("aviso programada", String((e as Error).message || e)); }
+    }
+  }
+  /* 3) os envios: uma mensagem por pessoa a cada rodada (o robô roda de minuto em minuto) */
+  const { data: L1 } = await T().select("*").eq("situacao", "programada").eq("automatico", true).lte("envia_em", ag).order("envia_em", { ascending: true }).limit(200);
+  const { data: L2 } = await T().select("*").eq("situacao", "tentando").lte("proxima_em", ag).order("proxima_em", { ascending: true }).limit(200);
+  const fila = [...(L1 || []), ...(L2 || [])].sort((a, b) => Date.parse(a.envia_em) - Date.parse(b.envia_em));
+  const jaFoi = new Set<string>();
+  for (const r0 of fila) {
+    if (jaFoi.has(r0.remetente)) continue;
+    try {
+      const f = await fer(r0.loja);
+      /* a) fora do horário (madrugada, domingo, feriado): espera a próxima abertura */
+      const ef = horaEfetiva(agoraMs, f);
+      if (ef > agoraMs + 1000) {
+        const hi = [h("Robô do WhatsApp", "Fora do horário de envio: espera até " + dataCurtaSP(ef) + " às " + hmSP(ef) + ".", agoraMs)];
+        const campos: Record<string, unknown> = r0.situacao === "tentando" ? { proxima_em: new Date(ef).toISOString() } : { envia_em: new Date(ef).toISOString() };
+        const n = await mudarProg(r0, campos, [r0.situacao], hi);
+        if (n) { out.adiadas++; await espelho(n, {}, hi); }
+        continue;
+      }
+      /* g) a trava: marca "enviando" — se outra rodada pegou antes, esta não consegue */
+      const r = await pegarProg(r0, "robo", [r0.situacao]);
+      if (!r) { out.outras++; continue; }
+      jaFoi.add(r0.remetente);
+      let res: any;
+      try { res = await enviarProgramada(r, await pessoa(r.remetente), true, agoraMs); }
+      catch (e) {
+        if (e instanceof ForaDoAr) res = { fim: "tentando", fora: true, motivo: "o WhatsApp do sistema está fora do ar" };
+        else res = { fim: "tentando", motivo: "erro no servidor: " + cortaTxt(String((e as Error).message || e), 120) };
+      }
+      const n = await fecharEnvio(r, res, true, "", agoraMs);
+      const s = n ? n.situacao : "";
+      if (s === "enviada") out.enviadas++; else if (s === "tentando") out.tentando++; else if (s === "precisa") out.precisa++;
+      else if (res.fim === "adiada") out.adiadas++; else out.outras++;
+    } catch (e) { console.error("robô das programadas", String((e as Error).message || e)); }
+  }
+  return { ok: true, ...out };
+}
+
+/* ---- as ações de quem está no sistema ---- */
+function dadosHora(b: any) {
+  const data = String(b.data || ""), hora = String(b.hora || "");
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data) || !/^\d{2}:\d{2}$/.test(hora)) throw new Recusa("Escolha o dia e a hora.");
+  return { data, hora, ms: msSP(data, hora) };
+}
+async function remetenteValido(nome: string, loja: string) {
+  const q = await perfilPorNome(nome);
+  if (!q || !q.pode) throw new Recusa("Quem vai enviar (" + nome + ") não está ativo.");
+  if (!lojaPermitida(q, loja)) throw new Recusa("Quem vai enviar (" + nome + ") não é desta empresa.");
+  return q;
+}
+async function situacaoConexaoDe(nome: string, loja: string) {
+  const q = await perfilPorNome(nome);
+  if (!q) return "sem cadastro";
+  let c = await minhaConexao(q.user_id);
+  if (!c || !conexaoValeNa(q, c, loja)) return "desconectado";
+  try { c = await sincronizar(c); } catch { /* fica o que está gravado */ }
+  return c.situacao;
+}
+export async function acaoProgramada(p: any, b: any, agoraMs = Date.now()) {
+  const loja = String(b.loja || ""), op = String(b.op || ""), id = String(b.id || "");
+  if (!lojaPermitida(p, loja)) throw new Recusa("Empresa errada para este usuário.");
+  if (op === "conexao_de") return { ok: true, situacao: await situacaoConexaoDe(String(b.nome || ""), loja) };
+  if (op === "lista") {
+    const { data } = await sb.from("whatsapp_programadas").select("*").eq("loja", loja).order("envia_em", { ascending: false }).limit(1000);
+    return { ok: true, lista: data || [] };
+  }
+  if (!id) throw new Recusa("Mensagem sem código.");
+  if (op === "ler") {
+    const a = await lerProg(id);
+    if (!a || a.loja !== loja) return { ok: true, prog: null };
+    return { ok: true, prog: a, doc: camposDoc(a), pode: podeMexerProg(p, a) };
+  }
+  const ag = new Date(agoraMs).toISOString();
+  if (op === "criar") {
+    const doc = await docAtividade(loja, id);
+    if (!doc || !doc.zapProgramado) throw new Recusa("A atividade da mensagem não foi encontrada nesta empresa.");
+    if (doc.zapEnviadoEm || doc.finalizado === true || doc.status === "cancelada" || doc.status === "finalizado")
+      throw new Recusa("Esta mensagem já foi enviada, finalizada ou cancelada.");
+    if (!(p.nome === doc.criadoPor || p.nome === doc.colaborador || p.funcao === "Administrador"))
+      throw new Recusa("Só quem programou, quem vai enviar e o Administrador mexem nesta mensagem.");
+    if (await lerProg(id)) throw new Recusa("Esta mensagem já está no envio automático.");
+    const texto = String(doc.zapMsg || "").trim();
+    if (!texto) throw new Recusa("A mensagem está sem texto.");
+    const remetente = String(doc.colaborador || p.nome);
+    await remetenteValido(remetente, loja);
+    const quando = msSP(String(doc.data), String(doc.inicio || "09:00"));
+    if (isNaN(quando)) throw new Recusa("A mensagem está sem dia ou hora.");
+    const f = await feriadosZap(loja), ef = horaEfetiva(Math.max(quando, agoraMs), f);
+    const antiga = b.antiga === true, auto = b.automatico !== false;
+    const hi = [h(p.nome, antiga
+      ? "Envio automático ligado por " + p.nome + " (mensagem programada antes desta versão)."
+      : "Programada por " + p.nome + " para " + dataCurtaSP(quando) + " às " + hmSP(quando) + ", pelo WhatsApp de " + remetente +
+        (auto ? " — envio automático na hora marcada." : " — envio com 1 clique (sem automático)."), agoraMs)];
+    if (ef !== quando && ef > quando) hi.push(h(p.nome, "Fora do horário de envio (7h às 21h, sem domingo e feriado): sai em " +
+      dataCurtaSP(ef) + " às " + hmSP(ef) + ".", agoraMs));
+    const row = { id, loja, cliente_id: doc.clienteId || null, cliente_nome: doc.cliente || null, telefone: doc.tel || null, texto,
+      quando: new Date(quando).toISOString(), envia_em: new Date(ef).toISOString(), aviso_em: new Date(horaDoAviso(ef, f)).toISOString(),
+      automatico: auto, situacao: "programada", remetente, programou: String(doc.criadoPor || p.nome), programada_em: ag,
+      versao: 1, historico: hi };
+    const { error } = await sb.from("whatsapp_programadas").insert(row);
+    if (error) throw new Recusa(/duplicate|unique/i.test(error.message) ? "Esta mensagem já está no envio automático." : "O banco não guardou: " + error.message);
+    await espelho(row, {}, hi);
+    return { ok: true, prog: row, doc: camposDoc(row), hist: hi, conexao: await situacaoConexaoDe(remetente, loja) };
+  }
+  const row = await lerProg(id);
+  if (!row || row.loja !== loja) throw new Recusa("Mensagem não encontrada no envio automático.");
+  if (!podeMexerProg(p, row)) throw new Recusa("Só quem programou, quem vai enviar e o Administrador mexem nesta mensagem.");
+  const perm = PROG_OPS[op];
+  if (!perm) throw new Recusa("Pedido desconhecido.");
+  if (perm.indexOf(row.situacao) < 0) throw new Recusa(recusaSituacao(row.situacao), { situacao: row.situacao, prog: row });
+  if (op === "auto" && (row.situacao === "programada" || row.situacao === "tentando") && b.ligar === true && row.automatico)
+    return { ok: true, prog: row, doc: camposDoc(row), hist: [] };
+  /* a resposta de cada ação: a linha nova e o que entra na atividade (a tela aplica igual ao servidor) */
+  const fim = async (n: any, extra: Record<string, unknown>, hi: any[]) => {
+    if (!n) {
+      const a = await lerProg(id);
+      throw new Recusa(a && perm.indexOf(a.situacao) < 0 ? recusaSituacao(a.situacao) : "A mensagem mudou agora mesmo. Abra de novo e confira.",
+        { situacao: a && a.situacao, prog: a });
+    }
+    await espelho(n, extra, hi);
+    return { ok: true, prog: n, doc: { ...camposDoc(n), ...extra }, hist: hi };
+  };
+  if (op === "editar" || op === "reprogramar") {
+    const d = dadosHora(b);
+    if (d.ms < agoraMs - 60e3) throw new Recusa("O dia e a hora não podem ficar no passado.");
+    const texto = op === "editar" ? String(b.texto ?? row.texto).trim() : row.texto;
+    if (!texto) throw new Recusa("Escreva a mensagem.");
+    const remetente = op === "editar" ? String(b.remetente || row.remetente) : row.remetente;
+    if (remetente !== row.remetente || row.situacao === "precisa") await remetenteValido(remetente, loja);
+    const f = await feriadosZap(loja), ef = horaEfetiva(d.ms, f);
+    const partes: string[] = [];
+    const antesQ = Date.parse(row.quando);
+    if (texto !== row.texto) partes.push("texto antes: «" + cortaTxt(row.texto, 500) + "» · depois: «" + cortaTxt(texto, 500) + "»");
+    if (d.ms !== antesQ) partes.push("dia e hora: " + dataCurtaSP(antesQ) + " " + hmSP(antesQ) + " → " + dataCurtaSP(d.ms) + " " + hmSP(d.ms));
+    if (remetente !== row.remetente) partes.push("quem envia: " + row.remetente + " → " + remetente);
+    if (op === "editar" && !partes.length && row.situacao === "programada") return { ok: true, prog: row, doc: camposDoc(row), hist: [] };
+    const hi = [h(p.nome, (op === "editar" ? "Editada por " + p.nome : "Reprogramada por " + p.nome + " para " + dataCurtaSP(d.ms) + " às " + hmSP(d.ms)) +
+      (op === "editar" && partes.length ? ": " + partes.join(" · ") : "") +
+      (row.situacao === "cancelada" ? " (estava cancelada)" : "") + ".", agoraMs)];
+    if (ef > d.ms) hi.push(h(p.nome, "Fora do horário de envio (7h às 21h, sem domingo e feriado): sai em " + dataCurtaSP(ef) + " às " + hmSP(ef) + ".", agoraMs));
+    const campos = { texto, remetente, quando: new Date(d.ms).toISOString(), envia_em: new Date(ef).toISOString(),
+      aviso_em: new Date(horaDoAviso(ef, f)).toISOString(), aviso_dado_em: null, aviso_resultado: null, situacao: "programada",
+      tentativas: 0, primeira_falha_em: null, proxima_em: null, motivo: null, para_adm: false, programada_em: ag };
+    const extra: Record<string, unknown> = { zapMsg: texto, obs: "Mensagem programada para o WhatsApp:\n" + texto, data: d.data,
+      inicio: d.hora, colaborador: remetente, status: "", finalizado: false };
+    return await fim(await mudarProg(row, campos, perm, hi), extra, hi);
+  }
+  if (op === "auto") {
+    const ligar = b.ligar === true;
+    const hi = [h(p.nome, ligar ? "Envio automático ligado por " + p.nome + "." : "Envio automático desligado por " + p.nome + ": sai com 1 clique na hora.", agoraMs)];
+    const campos: Record<string, unknown> = { automatico: ligar, situacao: "programada", proxima_em: null, tentativas: 0, primeira_falha_em: null, motivo: null };
+    if (ligar) campos.programada_em = ag;
+    return await fim(await mudarProg(row, campos, perm, hi), {}, hi);
+  }
+  if (op === "cancelar") {
+    const hi = [h(p.nome, "Cancelada por " + p.nome + ".", agoraMs)];
+    return await fim(await mudarProg(row, { situacao: "cancelada", motivo: null, para_adm: false }, perm, hi), { status: "cancelada" }, hi);
+  }
+  if (op === "excluir") {
+    const hi = [h(p.nome, "Excluída por " + p.nome + " (texto guardado: «" + cortaTxt(row.texto, 500) + "»).", agoraMs)];
+    return await fim(await mudarProg(row, { situacao: "excluida", excluida_por: p.nome, excluida_em: ag, para_adm: false }, perm, hi),
+      { status: "cancelada", zapPrgExcluida: { por: p.nome, em: carimboSP(agoraMs), texto: row.texto } }, hi);
+  }
+  if (op === "enviar_agora") {
+    if (!p.pode) throw new Recusa("O seu WhatsApp do sistema foi bloqueado pelo Administrador.", { bloqueado: true });
+    const r = await pegarProg(row, p.nome, perm);
+    if (!r) { const a = await lerProg(id); throw new Recusa(a && perm.indexOf(a.situacao) < 0 ? recusaSituacao(a.situacao) : "A mensagem mudou agora mesmo. Abra de novo e confira.", { situacao: a && a.situacao, prog: a }); }
+    let res: any;
+    try { res = await enviarProgramada(r, p, false, agoraMs); }
+    catch (e) {
+      res = e instanceof ForaDoAr ? { fim: "tentando", fora: true, motivo: FORA_DO_AR } : { fim: "voltar", motivo: String((e as Error).message || e) };
+    }
+    /* do "Enviar agora", só a recusa de número/cadastro vira "precisa"; o resto volta como estava */
+    if (res.fim === "precisa" && !(res.semDDD || res.fixo || res.invalido || res.foraDoCadastro || res.semWhatsapp)) res = { ...res, fim: "voltar" };
+    const n = await fecharEnvio(r, res, false, p.nome, agoraMs);
+    if (res.fim === "enviada") {
+      const esp = n && (n as any).__espelho;
+      return { ok: true, enviada: true, prog: n, numero: res.numero, envioId: res.envioId,
+        doc: n ? { ...camposDoc(n), ...(esp ? esp.extra : {}) } : null, hist: esp ? esp.hi : [] };
+    }
+    const extra: Record<string, unknown> = {};
+    ["conectar", "fora", "travada", "limite", "espera", "semDDD", "fixo", "invalido", "foraDoCadastro", "semWhatsapp", "liberaEm", "enviadasHora"]
+      .forEach((k) => { if (res[k] !== undefined) extra[k] = res[k]; });
+    const motivo = res.conectar ? "Seu WhatsApp não está conectado ao sistema." : res.travada ? TRAVADA_TXT : res.fora ? FORA_DO_AR
+      : res.limite ? "Você chegou ao limite de " + POR_HORA + " mensagens nesta hora." : res.espera ? "Espere " + res.espera + " segundos entre um envio e outro."
+      : res.motivo;
+    throw new Recusa(motivo, { ...extra, prog: n || (await lerProg(id)) });
+  }
+  throw new Recusa("Pedido desconhecido.");
+}
+
 /* ===================== avisos da Evolution ===================== */
 function lista(x: any): any[] { return Array.isArray(x) ? x : x ? [x] : []; }
 /* número de quem mandou: @s.whatsapp.net; no endereço novo (@lid) o número vem à parte */
@@ -492,6 +1016,14 @@ async function avisoRecebida(con: any, dados: any) {
     if (!x || x.key?.fromMe) continue;                             /* o que a própria vendedora mandou */
     const numero = numeroDoRemetente(x);
     if (!numero) continue;
+    /* 28/12 (mensagem programada): só a HORA da última mensagem recebida deste número nesta conexão —
+       nada do texto. Serve à regra "o cliente mandou mensagem depois que ela foi programada". */
+    try {
+      const tsR = Number(x.messageTimestamp) ? new Date(Number(x.messageTimestamp) * 1000).toISOString() : new Date().toISOString();
+      const { data: ja } = await sb.from("whatsapp_recebidas").select("ultima_em").eq("user_id", con.user_id).eq("numero", numero).maybeSingle();
+      if (!ja || Date.parse(ja.ultima_em) < Date.parse(tsR))
+        await sb.from("whatsapp_recebidas").upsert({ user_id: con.user_id, numero, ultima_em: tsR });
+    } catch (eR) { console.error("recebida", String((eR as Error).message || eR)); }
     const desde = new Date(Date.now() - DIAS_RESPOSTA * 864e5).toISOString();
     /* a mais NOVA enviada a esse número em 7 dias; já respondida → nada (uma resposta conta uma vez) */
     const { data: env } = await sb.from("whatsapp_envios").select("id,respondida_em,criado_em").eq("user_id", con.user_id)
@@ -697,6 +1229,12 @@ Deno.serve(async (req) => {
       if (!c.segredo || req.headers.get("x-segredo") !== c.segredo) return resp({ erro: "recusado" }, 403);
       return resp(await faxina());
     }
+    /* 28/12: o robô das mensagens programadas (o banco chama de minuto em minuto, só quando há o que fazer) */
+    if (b.acao === "programadas_rodar") {
+      const c = await cfg();
+      if (!c.segredo || req.headers.get("x-segredo") !== c.segredo) return resp({ erro: "recusado" }, 403);
+      return resp(await rodarProgramadas());
+    }
     p = await pessoa(req);
     switch (b.acao) {
       case "estado": {
@@ -779,6 +1317,10 @@ Deno.serve(async (req) => {
       }
       case "enviar":
         return resp(await enviar(p, b));
+      /* 28/12: mensagem programada — criar, editar, reprogramar, ligar/desligar o automático, cancelar,
+         excluir, enviar agora, a lista da empresa e a conexão de quem vai enviar */
+      case "programada":
+        return resp(await acaoProgramada(p, b));
       case "conferir_numero": {
         /* 01/12: antes do envio MANUAL a tela pergunta se o telefone serve. A MESMA regra do envio automático
            (celular com DDD; número em algum cadastro DA EMPRESA ABERTA; "sem WhatsApp" conferido nos últimos 30
