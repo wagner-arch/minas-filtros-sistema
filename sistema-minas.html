@@ -61304,19 +61304,19 @@ function calcDia(quem,p){
      - a compensar: deve a carga do PERÍODO; as horas trabalhadas abatem a dívida, então o saldo é
        sempre trabalhado − jornada do dia. DIA INTEIRO não conta como dia de jornada (carga 0).
      - abonada: a carga cai só no pedaço folgado; o resto do dia continua sendo cobrado normal. */
-  var fg=folgaEm(quem,p.data);
+  /* 28/12: VÁRIAS folgas no mesmo dia valem todas, cada uma no seu pedaço; a parte comum conta uma
+     vez só, com o tipo da lançada mais recente. A conta sai do mapa dos minutos (minutosFolga):
+     o que foi ABONADO deixa de ser exigido; o que ficou A COMPENSAR continua devido. Com uma folga
+     só, os números são exatamente os de antes. */
+  var mapFg=minutosFolga(quem,p.data,j),fg=mapFg.principal;
   if(fg&&p.tipo!=="falta"&&p.tipo!=="justificada"){
-    var mFg=cargaFolga(j,fg),diaTodoFg=folgaDiaTodo(j,fg);
-    r.folga=fg;r.folgaMin=mFg;r.folgaDiaTodo=diaTodoFg;
+    var cargaJ=cargaDiaria(j),diaTodoFg=mapFg.coberto>=cargaJ;
+    r.folga=fg;r.folgas=mapFg.folgas;r.folgaMin=mapFg.coberto;r.folgaDiaTodo=diaTodoFg;
+    r.folgaAbonado=mapFg.abonado;r.folgaDevido=mapFg.compensar;
     r.trabalhado=horasDoDia(p,quem);
-    if(fg.tipo==="compensar"){
-      r.folgaDevido=mFg;
-      r.carga=diaTodoFg?0:cargaDiaria(j);
-      r.saldo=r.trabalhado-cargaDiaria(j);
-    }else{
-      r.carga=diaTodoFg?0:Math.max(0,cargaDiaria(j)-mFg);
-      r.saldo=r.trabalhado-r.carga;
-    }
+    var exigido=Math.max(0,cargaJ-mapFg.abonado);
+    r.carga=diaTodoFg?0:exigido;
+    r.saldo=r.trabalhado-exigido;
     r.saldoBruto=r.saldo;
     return r;
   }
@@ -61391,7 +61391,7 @@ function resumoPonto(quem,c){
       /* v733: no dia de folga dada pela empresa não é falta — a compensar fica devendo, abonada não */
       var sr=diaSemRegistro(quem,k);
       if(sr.falta)r.faltas++;
-      else{r.folgaDias++;if(sr.folga.tipo==="compensar"){r.folgaCompDias++;r.folgaCompMin+=sr.folgaMin;}}
+      else{r.folgaDias++;if(sr.compensar){r.folgaCompDias++;r.folgaCompMin+=sr.compensar;}}
       r.saldo+=sr.saldo;
     }
     cur.setDate(cur.getDate()+1);
@@ -61450,16 +61450,76 @@ function folgaPegaQuem(f,quem){
   if(f.todos)return true;
   return (f.quem||[]).indexOf(quem)>=0;
 }
-/* a folga que vale para a pessoa no dia: a INDIVIDUAL vence a COLETIVA; entre iguais, a última lançada.
+/* DUAS OU MAIS FOLGAS NO MESMO DIA (28/12, decisão dele): VALEM TODAS, cada uma no seu pedaço do
+   dia. Onde os períodos se sobrepõem, a hora conta UMA VEZ SÓ e vale o tipo da folga lançada mais
+   recentemente (a data e a hora do lançamento, o campo `em`). Nunca se soma a mesma hora duas vezes.
    Férias, atestado e falta lançados no dia vencem a folga — isso é decidido em quem chama (pelo
    `tipo` do documento do dia), como já acontece com o feriado. */
-function folgaEm(quem,dia){
+/* todas as folgas ativas da pessoa no dia, da mais ANTIGA para a mais RECENTE pelo lançamento.
+   Empate no `em`: a individual vence a coletiva; depois, a ordem em que foram gravadas. */
+function folgasNoDia(quem,dia){
   var d=String(dia||"").slice(0,10);
   var l=folgasAtivas().filter(function(f){return f.data===d&&folgaPegaQuem(f,quem);});
-  if(!l.length)return null;
-  var ind=l.filter(function(f){return !f.todos;});
-  var usar=ind.length?ind:l;
-  return usar[usar.length-1];
+  return l.map(function(f,i){return {f:f,i:i};}).sort(function(a,b){
+    var ea=String(a.f.em||""),eb=String(b.f.em||"");
+    if(ea!==eb)return ea<eb?-1:1;
+    if(!!a.f.todos!==!!b.f.todos)return a.f.todos?-1:1;
+    return a.i-b.i;
+  }).map(function(x){return x.f;});
+}
+/* a folga PRINCIPAL do dia (a mais recente): é a que dá o texto curto e o cabeçalho das telas.
+   Para as CONTAS ninguém usa esta função sozinha: usa-se o mapa dos minutos (minutosFolga). */
+function folgaEm(quem,dia){
+  var l=folgasNoDia(quem,dia);
+  return l.length?l[l.length-1]:null;
+}
+/* os pedaços da jornada que cada folga cobre, em minutos [de,ate) dentro da jornada do dia */
+function pedacosFolga(j,f){
+  if(!f||!j)return [];
+  var e=minutos(j.entrada),ai=minutos(j.almocoIni),af=minutos(j.almocoFim),s=minutos(j.saida);
+  if(e==null||ai==null||af==null||s==null)return [];
+  var blocos=[[e,ai],[af,s]];
+  if(f.periodo==="manha")blocos=[[e,ai]];
+  else if(f.periodo==="tarde")blocos=[[af,s]];
+  else if(f.periodo==="faixa"){
+    var de=minutos(f.de||""),ate=minutos(f.ate||"");
+    if(de==null||ate==null||!(ate>de))return [];
+    blocos=blocos.map(function(b){return [Math.max(b[0],de),Math.min(b[1],ate)];});
+  }
+  return blocos.filter(function(b){return b[1]>b[0];});
+}
+/* O MAPA DOS MINUTOS DA JORNADA. Devolve quantos minutos do dia estão abonados e quantos ficam
+   a compensar, contando cada minuto UMA VEZ SÓ: onde duas folgas se encontram, vale o tipo da
+   mais recente. Devolve também o pedaço que cada folga ficou valendo (para a tela dizer a verdade). */
+function minutosFolga(quem,dia,j){
+  j=j||jornadaDe(quem,dia);
+  var l=folgasNoDia(quem,dia),r={abonado:0,compensar:0,coberto:0,folgas:l,porFolga:{},principal:l.length?l[l.length-1]:null};
+  if(!l.length)return r;
+  var cortes={};
+  l.forEach(function(f){pedacosFolga(j,f).forEach(function(b){cortes[b[0]]=1;cortes[b[1]]=1;});});
+  var pts=Object.keys(cortes).map(Number).sort(function(a,b){return a-b;});
+  l.forEach(function(f){r.porFolga[f.id]=0;});
+  for(var k=0;k<pts.length-1;k++){
+    var a=pts[k],b=pts[k+1],dur=b-a;
+    if(dur<=0)continue;
+    var dona=null;
+    l.forEach(function(f){   /* a lista já vem da mais antiga para a mais recente */
+      if(pedacosFolga(j,f).some(function(p){return p[0]<=a&&p[1]>=b;}))dona=f;
+    });
+    if(!dona)continue;
+    r.coberto+=dur;
+    if(dona.tipo==="compensar")r.compensar+=dur;else r.abonado+=dur;
+    r.porFolga[dona.id]=(r.porFolga[dona.id]||0)+dur;
+  }
+  var carga=cargaDiaria(j);
+  if(r.coberto>carga){r.coberto=carga;}   /* nunca mais que a jornada do dia */
+  return r;
+}
+/* a folga perdeu todo o seu pedaço para outra mais recente? (para a etiqueta na tela) */
+function folgaSubstituida(quem,dia,f,j){
+  if(!f)return false;
+  var m=minutosFolga(quem,dia,j);
+  return pedacosFolga(j||jornadaDe(quem,dia),f).length>0&&!m.porFolga[f.id];
 }
 /* quantos minutos DA JORNADA daquele dia o período da folga cobre */
 function cargaFolga(j,f){
@@ -61492,26 +61552,65 @@ function textoFolgaCurto(f){
   return (f.tipo==="compensar"?"folga da empresa (a compensar)":"folga da empresa")+
     (folgaDiaTodo(null,f)&&f.periodo==="dia"?"":" · "+textoPeriodoFolga(f));
 }
+/* 28/12: o dia pode ter MAIS DE UMA folga. O texto traz todas, da mais antiga para a mais recente,
+   e marca a que perdeu o seu pedaço para outra — a conta não muda, é só dizer a verdade na tela. */
+function textoFolgasDoDia(quem,dia,j){
+  var m=minutosFolga(quem,dia,j);
+  if(!m.folgas.length)return "";
+  return m.folgas.map(function(f){
+    return textoFolga(f)+(m.porFolga[f.id]?"":" (substituída na sobreposição)");
+  }).join(" + ");
+}
+/* 28/12: o que dizer a quem lança uma folga num dia que já tem outra. SÓ AVISO: nada é desfeito
+   nem corrigido sozinho. Diz qual já existe, e se o período se encosta no da nova, o que vale na
+   parte comum (o tipo da mais recente, que passa a ser a que está sendo lançada agora). */
+function avisoFolgaExistente(quem,dia,nova){
+  var l=folgasNoDia(quem,dia);
+  if(!l.length)return "";
+  var j=jornadaDe(quem,dia),pNova=pedacosFolga(j,nova),av=[];
+  l.forEach(function(f){
+    var pf=pedacosFolga(j,f),com=0;
+    pf.forEach(function(a){pNova.forEach(function(b){com+=Math.max(0,Math.min(a[1],b[1])-Math.max(a[0],b[0]));});});
+    av.push("· já há "+FOLGA_TIPOS[f.tipo]+" ("+textoPeriodoFolga(f)+(f.motivo?" · "+f.motivo:"")+")"+
+      (com>0?" — o período se sobrepõe em "+hhmm(com)+", e nessa parte passa a valer o tipo da folga nova"
+            :" — os períodos NÃO se encostam: as duas valem, cada uma no seu pedaço"));
+  });
+  return av.join("\n");
+}
+/* o curto, para a coluna Situação: com mais de uma folga, diz quantas */
+function textoFolgaCurtoDia(quem,dia){
+  var l=folgasNoDia(quem,dia);
+  if(!l.length)return "";
+  if(l.length===1)return textoFolgaCurto(l[0]);
+  return "folga da empresa · "+l.length+" lançamentos no dia";
+}
 /* o dia útil passado SEM nenhum registro: falta de sempre, ou a folga dada pela empresa.
    Na folga nunca é falta; o saldo é a parte da jornada que a pessoa ficou devendo. */
 function diaSemRegistro(quem,dia){
-  var j=jornadaDe(quem,dia),carga=cargaDiaria(j),f=folgaEm(quem,dia);
-  if(!f)return {falta:true,saldo:-carga,folga:null};
-  var mf=cargaFolga(j,f);
-  return {falta:false,folga:f,folgaMin:mf,
-    saldo:f.tipo==="compensar"?-carga:-Math.max(0,carga-mf)};
+  var j=jornadaDe(quem,dia),carga=cargaDiaria(j),m=minutosFolga(quem,dia,j);
+  if(!m.folgas.length)return {falta:true,saldo:-carga,folga:null};
+  /* o abonado não é cobrado; o resto do dia (a compensar e o que não foi liberado) fica devendo */
+  return {falta:false,folga:m.principal,folgas:m.folgas,folgaMin:m.coberto,
+    abonado:m.abonado,compensar:m.compensar,
+    saldo:-Math.max(0,carga-m.abonado)};
 }
 /* a folga cobre AQUELE horário do dia? (para o rastreio, que olha parada por parada).
    Dia inteiro cobre sempre; manhã, tarde e faixa só o pedaço delas. */
 function folgaNaHora(quem,dia,hm){
-  var f=folgaEm(quem,dia);
-  if(!f||f.periodo==="dia")return f;
+  var l=folgasNoDia(quem,dia);
+  if(!l.length)return null;
   var j=jornadaDe(quem,dia),mi=minutos(hm||"");
-  if(mi==null)return f;
-  if(f.periodo==="manha")return mi<=minutos(j.almocoIni)?f:null;
-  if(f.periodo==="tarde")return mi>=minutos(j.almocoFim)?f:null;
-  if(f.periodo==="faixa")return (mi>=minutos(f.de||"")&&mi<=minutos(f.ate||""))?f:null;
-  return f;
+  /* QUALQUER folga do dia que cubra aquele horário serve (é só para o rastreio não acusar nada) */
+  var achou=null;
+  l.forEach(function(f){
+    if(achou)return;
+    if(f.periodo==="dia"){achou=f;return;}
+    if(mi==null){achou=f;return;}
+    if(f.periodo==="manha"&&mi<=minutos(j.almocoIni))achou=f;
+    else if(f.periodo==="tarde"&&mi>=minutos(j.almocoFim))achou=f;
+    else if(f.periodo==="faixa"&&mi>=minutos(f.de||"")&&mi<=minutos(f.ate||""))achou=f;
+  });
+  return achou;
 }
 /* as folgas de um mês (para a lista da tela e para o pé do espelho), já em ordem de data */
 function folgasDoMes(c,quem){
@@ -62249,7 +62348,7 @@ function situacaoDoDia(nome,dia){
   if(p&&p.tipo==="falta")return {t:"faltou",c:"p-crit"};
   /* v733: a folga dada pela empresa (depois do feriado e da situação lançada na pessoa) */
   var fgS=folgaEm(nome,dia);
-  if(fgS)return {t:textoFolgaCurto(fgS),c:"p-mut"};
+  if(fgS)return {t:textoFolgaCurtoDia(nome,dia),c:"p-mut"};
   if(!ehDiaUtil(dia))return {t:"fim de semana",c:"p-mut"};
   var h=hojeISO();
   if(!p||!p.checkin){
@@ -62472,9 +62571,9 @@ function htmlEspelhoPonto(nome,c){
     var tr='<tr'+(classe?' class="'+classe+'"':"")+">";
     if(!temBat){
       /* dia sem batida: o texto ocupa as colunas das batidas */
-      var txt=semReg?"Falta · sem registro":folgaSemReg?textoFolga(folgaSemReg.folga):
+      var txt=semReg?"Falta · sem registro":folgaSemReg?textoFolgasDoDia(nome,k,j):
         (p&&p.tipo&&TIPO[p.tipo])?TIPO[p.tipo]+(fer?" · feriado: "+fer.nome:""):
-        (dd&&dd.folga)?textoFolga(dd.folga):
+        (dd&&dd.folga)?textoFolgasDoDia(nome,k,j):
         fer?"Feriado · "+fer.nome:(w===6?"Sábado":(w===0?"Domingo":""));
       /* v733: na folga o saldo aparece mesmo com carga 0 (o dia não é dia de jornada, mas pode ficar devendo) */
       var sd=semReg?-cargaDiaria(jornadaDe(nome,k)):folgaSemReg?folgaSemReg.saldo:
@@ -62487,7 +62586,7 @@ function htmlEspelhoPonto(nome,c){
       var obs=[];
       if(p.tipo&&p.tipo!=="normal")obs.push((TIPO[p.tipo]||p.tipo).toLowerCase());
       if(fer)obs.push("Feriado · "+fer.nome);
-      if(j.cobra&&dd&&dd.folga)obs.push(textoFolga(dd.folga));   /* v733 */
+      if(j.cobra&&dd&&dd.folga)obs.push(textoFolgasDoDia(nome,k,j));   /* v733; 28/12: todas as folgas do dia */
       if(j.cobra&&dd&&dd.faltas&&p.tipo!=="falta")obs.push("falta · sem a entrada");
       if(j.cobra&&dd&&dd.faltaSaida)obs.push(MSG_FALTA_SAIDA);
       if(j.cobra&&dd&&dd.emAndamento)obs.push("em andamento");
@@ -62642,6 +62741,14 @@ function renderFolgas(){
   var l=(CFG_FOLGAS.lista||[]).filter(function(f){
     return f&&f.data&&String(f.data).slice(0,7)===c&&(!quem||folgaPegaQuem(f,quem));
   }).sort(function(a,b){return String(a.data).localeCompare(String(b.data));});
+  /* 28/12: quem olha a lista precisa saber qual folga vale em cada pedaço do dia. Vale para
+     uma pessoa de cada vez: na folga de todos, olha-se a primeira da equipe que ela pega. */
+  function subst(f){
+    if(f.ativo===false)return false;
+    var alvo=f.todos?(equipeComJornada(f.data)[0]||""):((f.quem||[])[0]||"");
+    if(!alvo)return false;
+    try{return folgaSubstituida(alvo,f.data,f);}catch(eS){return false;}
+  }
   w.innerHTML=!l.length
     ?'<div class="empty"><div class="big">Nenhuma folga lançada em '+esc(rotuloComp(c))+"</div></div>"
     :'<div class="tw"><table><thead><tr><th>Dia</th><th>Tipo</th><th>Motivo</th><th>Período</th><th>Para quem</th><th>Lançada por</th><th>Situação</th><th></th></tr></thead><tbody>'+
@@ -62653,7 +62760,9 @@ function renderFolgas(){
           "<td>"+esc(f.por||"—")+(f.em?'<div class="t-sub">'+esc(dataCurta(f.em))+"</div>":"")+"</td>"+
           "<td>"+(f.ativo===false
             ?'<span class="pill p-mut">desfeita'+(f.desativadoPor?" por "+esc(f.desativadoPor):"")+"</span>"
-            :'<span class="pill p-ok">vale</span>')+"</td>"+
+            /* 28/12: a folga que existe mas perdeu todo o seu pedaço para outra mais recente */
+            :(subst(f)?'<span class="pill p-warn">substituída na sobreposição</span>'
+                      :'<span class="pill p-ok">vale</span>'))+"</td>"+
           '<td class="num">'+(pode&&f.ativo!==false?'<button class="btn ghost sm" type="button" data-fgx="'+esc(f.id)+'">Desfazer</button>':"")+"</td></tr>";
       }).join("")+"</tbody></table></div>";
   Array.prototype.forEach.call(w.querySelectorAll("[data-fgx]"),function(b){
@@ -62688,8 +62797,15 @@ async function lancarFolga__corpo(){
   var cFg=String(d).slice(0,7),fech=false;
   try{fech=mesFechado(lojaAtual,cFg);}catch(eF){}
   if(fech)avisos.push("o mês de "+rotuloComp(cFg)+" já foi fechado: a folga vale no cartão e no espelho, mas a foto do fechamento NÃO é refeita");
-  var jaL=(todos?equipeComJornada(d):quem).filter(function(n){return !!folgaEm(n,d);});
-  if(jaL.length)avisos.push("já há folga neste dia para: "+jaL.join(", ")+" (a nova passa a valer)");
+  /* 28/12: o aviso diz QUAL folga já existe e se o período se encosta no da nova (as duas valem,
+     cada uma no seu pedaço; na parte comum vale o tipo da mais recente — a que está sendo lançada) */
+  var novaFg={periodo:per,de:de,ate:ate};
+  var jaL=(todos?equipeComJornada(d):quem).filter(function(n){return folgasNoDia(n,d).length>0;});
+  if(jaL.length){
+    var det=jaL.slice(0,3).map(function(n){return n+":\n"+avisoFolgaExistente(n,d,novaFg);}).join("\n");
+    avisos.push("já há folga neste dia para "+jaL.length+" pessoa(s)\n"+det+
+      (jaL.length>3?"\n· … e mais "+(jaL.length-3):""));
+  }
   if(avisos.length&&!confirm("Atenção:\n\n· "+avisos.join("\n· ")+"\n\nLançar mesmo assim?"))return false;
   var antes=JSON.parse(JSON.stringify(CFG_FOLGAS));
   var f={id:uid(),data:d,tipo:tipo,motivo:mot,periodo:per,de:de,ate:ate,todos:todos,quem:quem,
@@ -62712,6 +62828,8 @@ async function desfazerFolga(id){
 }
 window.__folgasMF=function(l){if(l)CFG_FOLGAS={lista:l};return CFG_FOLGAS;};
 window.__folgaDiaMF=function(q,d){return folgaEm(q,d);};
+window.__folgasDiaMF=function(q,d){return folgasNoDia(q,d);};
+window.__minutosFolgaMF=function(q,d){return minutosFolga(q,d);};
 window.__lancarFolgaMF=function(){return lancarFolga();};
 window.__desfazerFolgaMF=function(id){return desfazerFolga(id);};
 window.__feriadosMF=function(l){if(l)CFG_FERIADOS={lista:l};return CFG_FERIADOS;};
@@ -64556,7 +64674,7 @@ function renderPonto(){
       x.tipo==="folga"?"folga":x.tipo==="ferias"?"férias":d.naoCobra?"não bate ponto":"");
     if(d.feriado)marca="feriado · "+d.feriado;
     /* v733: a folga dada pela empresa, com o tipo, o motivo e o período */
-    if(d.folga)marca=textoFolga(d.folga);
+    if(d.folga)marca=textoFolgasDoDia(quem,x.data,jornadaDe(quem,x.data));
     var pend=(x.solicitacoes||[]).filter(function(s){return s.status==="pendente";}).length;
     if(pend)marca=(marca?marca+" · ":"")+"ajuste solicitado";
     /* 01/12: dia passado sem a saída — conta como dívida até o ajuste aprovado */
@@ -64941,10 +65059,13 @@ function abrirAjustePonto(quem,data){
     p.ajustes.map(function(a){return esc(textoAjuste(a));}).join("<br>")+"</div>":"";
   $("pj_horas").hidden=(($("pj_tipo").value)!=="normal");
   /* v733: a folga dada pela empresa deste dia, se houver (a janela só a mostra; desfazer é na tela de Feriados) */
-  var fgJ=folgaEm(quem,pjData);
-  if(fgJ)$("pj_alerta").innerHTML=($("pj_alerta").innerHTML||"")+
-    '<div class="note"><b>'+esc(FOLGA_TIPOS[fgJ.tipo])+"</b> neste dia · "+esc(fgJ.motivo||"sem motivo")+" · "+esc(textoPeriodoFolga(fgJ))+
-    (fgJ.todos?" · para todos":" · para "+esc((fgJ.quem||[]).join(", ")))+
+  var fgsJ=folgasNoDia(quem,pjData);
+  if(fgsJ.length)$("pj_alerta").innerHTML=($("pj_alerta").innerHTML||"")+
+    '<div class="note">'+fgsJ.map(function(fgJ){
+      return "<b>"+esc(FOLGA_TIPOS[fgJ.tipo])+"</b> neste dia · "+esc(fgJ.motivo||"sem motivo")+" · "+esc(textoPeriodoFolga(fgJ))+
+        (fgJ.todos?" · para todos":" · para "+esc((fgJ.quem||[]).join(", ")))+
+        (folgaSubstituida(quem,pjData,fgJ)?" <i>(substituída na sobreposição)</i>":"");
+    }).join("<br>")+
     ". Para tirar, use <b>Folgas dadas pela empresa</b> em Configurações › Feriados.</div>";
   $("pj_fgPeriodo").value="dia";$("pj_fgDe").value="";$("pj_fgAte").value="";
   $("pj_folgaW").hidden=true;$("pj_fgDeW").hidden=true;$("pj_fgAteW").hidden=true;
@@ -64976,6 +65097,11 @@ async function salvarAjustePonto__corpo(){
       if(!deFg||!ateFg){$("pj_alerta").innerHTML='<div class="note crit"><b>Informe o horário de início e de fim da folga.</b></div>';return false;}
       if(minutos(ateFg)<=minutos(deFg)){$("pj_alerta").innerHTML='<div class="note crit"><b>O fim tem de ser depois do início.</b></div>';return false;}
     }
+    /* 28/12: a janela também avisa quando o dia já tem folga — antes gravava em silêncio. As duas
+       valem, cada uma no seu pedaço; na parte comum vale o tipo da nova. Nada é desfeito aqui. */
+    var avFg=avisoFolgaExistente(pjQuem,data,{periodo:perFg,de:deFg,ate:ateFg});
+    if(avFg&&!confirm("Atenção: "+pjQuem+" já tem folga lançada em "+dataCurta(data)+".\n\n"+avFg+
+      "\n\nA folga antiga continua na lista (quem desfaz é o Administrador, em Configurações › Feriados).\n\nLançar mesmo assim?"))return false;
     var antesFg=JSON.parse(JSON.stringify(CFG_FOLGAS));
     var nova={id:uid(),data:data,tipo:tipoFg,motivo:mot,periodo:perFg,de:deFg,ate:ateFg,todos:false,quem:[pjQuem],
       por:usuarioAtual,em:hojeISO()+" "+agoraHM(),ativo:true};
