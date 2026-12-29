@@ -19514,7 +19514,8 @@ function geoCarregar(el,rec){
   el.__tipoend=rec.tipoend||"";
   /* v731: o aviso e a sugestão da busca são do cadastro anterior — abrir outro limpa */
   var pf=String(el.id||"").replace(/_geo$/,"");
-  ["_geoAviso","_geoSug","_geoMsg"].forEach(function(s){var d=$(pf+s);if(d)d.innerHTML="";});
+  ["_geoAviso","_geoSug","_geoMsg","_ruralAviso"].forEach(function(s){var d=$(pf+s);if(d)d.innerHTML="";});
+  var te=$(pf+"_tipoend");if(te)te.__cepUrbano=null;
 }
 function geoEstadoForm(P){
   var el=$(P+"_geo");if(!el)return null;
@@ -19610,7 +19611,7 @@ function ligarGeoMini(P){
     return C.busca(o).then(function(r){
       bB.disabled=false;bB.textContent="Buscar pelo endereço";
       if(minha!==buscaN)return null;
-      if(r){por((+r.la).toFixed(6)+","+(+r.lo).toFixed(6),r.nivel,"",false);aviso(r.texto||"Localização exata encontrada.","ok");}
+      if(r){por((+r.la).toFixed(6)+","+(+r.lo).toFixed(6),r.nivel,"",false);aviso(r.texto||"Localização exata encontrada.",r.conferir?"":"ok");}
       else semExato();
       return r;
     },function(){bB.disabled=false;bB.textContent="Buscar pelo endereço";if(minha===buscaN)semExato();return null;});
@@ -103440,7 +103441,7 @@ function ligar(){
         .then(function(j){
           if(!j||!j.length)return null;
           return {la:+j[0].lat,lo:+j[0].lon,exato:false,
-            texto:(r&&r.semRua?"Esta rua não está na base de endereços do IBGE. ":"")+
+            texto:(r&&r.semRua?"Esta rua não está na base de endereços do IBGE. ":(r&&r.ambiguo?r.texto+" ":""))+
               "Ponto aproximado pelo mapa aberto, sem o número da casa: "+String(j[0].display_name||q).slice(0,90)+". Confira no mapa ou use “Marcar onde estou” no local."};
         });
     });
@@ -108698,6 +108699,7 @@ function erro(msg){
       if(nota===melhor)cands.push(p);
     }
     if(!cands.length)return null;
+    var todos=cands.slice(0);   /* a rua inteira na cidade, antes de separar por CEP e bairro */
     /* mesmo nome em trechos de CEP ou bairros diferentes: o CEP e o bairro desempatam */
     cep=String(cep||"").replace(/\D/g,"");
     var conf=false;
@@ -108713,7 +108715,77 @@ function erro(msg){
       ibgeDecodificar(x[5]).forEach(function(pt){pt.c=x[4];lista.push(pt);});
     });
     lista.sort(function(a,b){return a.n-b.n;});
-    return {lista:lista,locais:Object.keys(locais),solto:melhor<1.5};
+    /* nome só parecido (comparação solta): o número não é procurado fora do que o CEP ou o bairro confirmou */
+    return {lista:lista,locais:Object.keys(locais),solto:melhor<1.5,trechos:melhor<1.5?cands:todos};
+  }
+  /* ---- O NÚMERO EXATO NOS TRECHOS DA RUA (regra dele, 28/12) ----
+     A mesma rua vem na base em vários trechos, um por bairro, e o número muitas vezes está no
+     trecho do bairro vizinho. Ordem: o CEP de rua digitado (é ele que decide quando o número
+     existe em mais de um CEP) → o trecho do bairro digitado → os outros trechos da rua, só
+     quando os trechos com o número têm um CEP só. O CEP geral da cidade (final 000) é o mesmo
+     na cidade toda e não prova que a rua é a mesma: aí a casa tem de estar a até 1 km do trecho
+     do bairro digitado. Pontos a 50 m ou mais entre si nunca viram uma média.
+     Devolve null (o número não existe na rua), {ambiguo:true} ou {la,lo,bairro,ceps}. */
+  var IBGE_MESMO_PONTO_M=50,IBGE_PERTO_M=1000;
+  function ibgeMetros(a,b){
+    var y=(a.la-b.la)*1.1132,x=(a.lo-b.lo)*1.1132*Math.cos(a.la/1e5*Math.PI/180);
+    return Math.sqrt(x*x+y*y);
+  }
+  function ibgeCepDeRua(c){return /^[0-9]{8}$/.test(c||"")&&!/000$/.test(c);}
+  function ibgeJuntos(l){
+    for(var i=0;i<l.length;i++)for(var j=0;j<i;j++)if(ibgeMetros(l[i],l[j])>=IBGE_MESMO_PONTO_M)return false;
+    return true;
+  }
+  function ibgePertoDoTrecho(pt,pontos){
+    return pontos.some(function(x){return ibgeMetros(x,pt)<=IBGE_PERTO_M;});
+  }
+  function ibgeNumeroExato(trechos,num,cep,bairro){
+    var n=parseInt(String(num||"").replace(/[^0-9]/g,""),10);
+    if(!n||!trechos||!trechos.length)return null;
+    var bn=ibgeTexto(bairro),pts=[],dec=trechos.map(function(x){
+      var l=ibgeDecodificar(x[5]);
+      l.forEach(function(p){if(p.n===n)pts.push({la:p.la,lo:p.lo,b:x[3],c:x[4],r:x[0]+"|"+x[1]+"|"+x[2]});});
+      return {b:x[3],l:l};
+    });
+    if(!pts.length)return null;
+    cep=String(cep||"").replace(/[^0-9]/g,"");
+    function noBairro(l){return bn?l.filter(function(p){return p.b===bn;}):[];}
+    function fecha(l){
+      if(!ibgeJuntos(l))return {ambiguo:true};
+      var la=0,lo=0,ceps={};
+      l.forEach(function(p){la+=p.la;lo+=p.lo;ceps[p.c]=1;});
+      return {la:la/l.length,lo:lo/l.length,bairro:noBairro(l).length?bn:l[0].b,ceps:Object.keys(ceps)};
+    }
+    var q,b;
+    if(ibgeCepDeRua(cep)){
+      q=pts.filter(function(p){return p.c===cep;});
+      if(q.length){b=noBairro(q);return fecha(b.length?b:q);}
+    }
+    b=noBairro(pts);
+    if(b.length)return fecha(b);
+    /* daqui para baixo o número está FORA do bairro digitado */
+    var c0=pts[0].c,r0=pts[0].r;
+    if(!pts.every(function(p){return p.c===c0&&p.r===r0;})||!ibgeJuntos(pts))return {ambiguo:true};
+    if(ibgeCepDeRua(c0))return ibgeCepDeRua(cep)?{ambiguo:true}:fecha(pts);
+    /* CEP geral: perto do trecho do bairro digitado; bairro que a base não tem nesta rua só vale
+       quando a rua toda está por perto (não há outra de mesmo nome longe dali) */
+    var doB=bn?dec.filter(function(d){return d.b===bn;}):[];
+    var perto=doB.length?doB.some(function(d){return ibgePertoDoTrecho(pts[0],d.l);}):
+      dec.every(function(d){return ibgePertoDoTrecho(pts[0],d.l);});
+    return perto?fecha(pts):{ambiguo:true};
+  }
+  function ibgeNomeBairro(b){
+    return String(b||"").split(" ").map(function(w,i){
+      return (i&&["de","da","do","das","dos","e"].indexOf(w)>=0)?w:w.charAt(0).toUpperCase()+w.slice(1);}).join(" ");
+  }
+  /* a cidade está na base do IBGE? (usado no aviso do endereço rural) */
+  function ibgeTemCidade(cidade,uf){
+    var c=String(cidade||"").trim(),m=/^(.*?)[ ]*[\/\-–][ ]*([A-Za-z]{2})[ ]*$/.exec(c);
+    if(m){c=m[1];if(!uf)uf=m[2];}
+    if(!c)return Promise.resolve(false);
+    return ibgeIndiceP().then(function(ind){
+      return !!(ind&&ind.cidades&&ind.cidades[String(uf||UF_PADRAO).toUpperCase()+"|"+ibgeTexto(c)]);
+    },function(){return false;});
   }
   /* o número na base; senão, entre os vizinhos do mesmo lado (mesma paridade) */
   function ibgePonto(lista,num){
@@ -108747,13 +108819,18 @@ function erro(msg){
       return ibgeArquivoP(c[0]+(c[1]?"-"+u.balde:"")+".txt").then(function(txt){
         var r=txt?ibgeProcurar(txt,u,o.cep,o.bairro):null;
         if(!r||!r.lista.length)return {semRua:true};
-        var p=ibgePonto(r.lista,o.num),n=String(o.num||"").replace(/\D/g,"");
+        var ex=ibgeNumeroExato(r.trechos,o.num,o.cep,o.bairro),n=String(o.num||"").replace(/\D/g,"");
+        if(ex&&ex.ambiguo)return {ambiguo:true,texto:"O número "+n+" existe em mais de um lugar com esse nome de rua na cidade."};
+        if(ex){
+          var outro=!!ibgeTexto(o.bairro)&&ex.bairro!==ibgeTexto(o.bairro);
+          return {la:ex.la/1e5,lo:ex.lo/1e5,nivel:"numero",tipo:"ok",bairroIbge:outro?ex.bairro:"",
+            texto:"Geolocalização exata no número "+n+" (base de endereços do IBGE): "+o.rua+", "+o.cidade+"."+
+              (outro&&ex.bairro?" O IBGE registra este número no bairro "+ibgeNomeBairro(ex.bairro)+" — confira o bairro.":"")};
+        }
+        var p=ibgePonto(r.lista,o.num);
         var dup=r.locais.length>1?" Há mais de uma rua com esse nome na cidade — confira o bairro.":"";
         p.la=p.la/1e5;p.lo=p.lo/1e5;
-        if(p.nivel==="numero"){
-          p.tipo=dup?"":"ok";
-          p.texto="Geolocalização exata no número "+n+" (base de endereços do IBGE): "+o.rua+", "+o.cidade+"."+dup;
-        }else if(p.nivel==="vizinhos"){
+        if(p.nivel==="vizinhos"){
           p.tipo=(p.dep-p.ant<=40&&!dup)?"ok":"";
           p.texto="O número "+n+" não está na base do IBGE; ponto calculado entre o nº "+p.ant+" e o nº "+p.dep+
             " desta rua."+(p.dep-p.ant>40?" Confira no mapa.":"")+dup;
@@ -108786,19 +108863,21 @@ function erro(msg){
       return ibgeArquivoP(c[0]+(c[1]?"-"+u.balde:"")+".txt").then(function(txt){
         var r=txt?ibgeProcurar(txt,u,o.cep,o.bairro,true):null;
         if(!r||!r.lista.length)return {semRua:true};
-        var p=ibgePonto(r.lista,o.num),n=parseInt(String(o.num||"").replace(/[^0-9]/g,""),10)||0;
+        var ex=ibgeNumeroExato(r.trechos,o.num,o.cep,o.bairro),n=parseInt(String(o.num||"").replace(/[^0-9]/g,""),10)||0;
+        var p=!ex?ibgePonto(r.lista,o.num):(ex.ambiguo?{la:0,lo:0,nivel:"ambiguo"}:{la:ex.la,lo:ex.lo,nivel:"numero"});
         function unicos(l){var m={};l.forEach(function(x){if(/^[1-9][0-9]{7}$/.test(x.c||""))m[x.c]=1;});return Object.keys(m);}
         var todos=unicos(r.lista),cep="";
-        if(todos.length===1)cep=todos[0];
-        else if(p.nivel==="numero"){var a1=unicos(r.lista.filter(function(x){return x.n===n;}));if(a1.length===1)cep=a1[0];}
+        if(p.nivel==="numero"){var a1=unicos(ex.ceps.map(function(c1){return {c:c1};}));if(a1.length===1)cep=a1[0];}
+        else if(todos.length===1)cep=todos[0];
         else if(p.nivel==="vizinhos"){var a2=unicos(r.lista.filter(function(x){return x.n===p.ant||x.n===p.dep;}));if(a2.length===1)cep=a2[0];}
         p.la=p.la/1e5;p.lo=p.lo/1e5;
-        p.cep=cep;p.ceps=todos.length;p.locais=r.locais.length;p.solto=!!r.solto;
+        p.cep=cep;p.ceps=todos.length;p.locais=p.nivel==="numero"?1:r.locais.length;p.solto=!!r.solto;
         return p;
       });
     });
   }
   window.cepGeoIBGEMF=cepGeoIBGE;
+  window.__ibgeTrechosMF={exato:ibgeNumeroExato,temCidade:ibgeTemCidade};
   /* ---- CORREIOS E MAPA PARA O PREENCHIMENTO EM LOTE (28/10, pedidos dele: "favor buscar nos
      correios" e "quero todos os cadastros com a geo localização completa") ----
      O que a base do IBGE não resolveu vai aos Correios (ViaCEP, busca por rua), que devolvem o
@@ -109026,7 +109105,7 @@ function erro(msg){
     var uf=String(o.uf||UF_PADRAO).toUpperCase(),rua=String(o.rua||"").trim(),num=String(o.num||"").trim(),
         cidade=String(o.cidade||"").trim(),bairro=String(o.bairro||"").trim();
     if(!rua||!num||!cidade||!window.buscarIBGEMF)return Promise.resolve(null);
-    function ibgeNumero(r,txt){return (r&&r.la!=null&&r.nivel==="numero")?{la:r.la,lo:r.lo,nivel:"ibge-numero",texto:(txt||"")+(r.texto||"Localização exata no número "+num+".")}:null;}
+    function ibgeNumero(r,txt){return (r&&r.la!=null&&r.nivel==="numero")?{la:r.la,lo:r.lo,nivel:"ibge-numero",conferir:!!r.bairroIbge,texto:(txt||"")+(r.texto||"Localização exata no número "+num+".")}:null;}
     return window.buscarIBGEMF({rua:rua,num:num,bairro:bairro,cidade:cidade,uf:uf,cep:o.cep||""})
       .then(function(r){return ibgeNumero(r);},function(){return null;})
       .then(function(r){
@@ -109425,7 +109504,7 @@ function erro(msg){
       else aviso("Procurando a localização exata pelo endereço…");
       buscaGeoExata({rua:rua,num:num,bairro:bairro,cidade:cidade,uf:uf,cep:valorDe(P+"_cep")}).then(function(r){
         if(minha!==geoBusca)return;
-        if(r)gravarPonto(r.la,r.lo,r.nivel,r.texto,"ok");else desistir(false);
+        if(r)gravarPonto(r.la,r.lo,r.nivel,r.texto,r.conferir?"":"ok");else desistir(false);
       },function(){if(minha===geoBusca)desistir(true);});
     }
     var bEnd=botao("Buscar pelo endereço",function(){geoPeloEndereco(false);});
@@ -109451,6 +109530,7 @@ function erro(msg){
       cep.placeholder="procurando o CEP da cidade…";
       cepDaCidade(cidade,uf,function(c,confirmado){
         if(!cep)return;
+        if(tipo&&tipo.value!=="rural")return;   /* a pessoa já voltou para urbano: o CEP da rua fica */
         if(c){
           preenchendoCEP=true;
           cep.value=formatarCEP(c);
@@ -109495,7 +109575,51 @@ function erro(msg){
         aviso("");
       }
     }
-    if(tipo){tipo.addEventListener("change",aplicarTipo);}
+    /* ---- "rural" num endereço de cidade (28/12, regra dele): avisa, sem travar ----
+       Tem rua, número e cidade que a base do IBGE conhece, e a rua não é estrada, rodovia, sítio,
+       fazenda nem córrego: o endereço é urbano e a localização exata existe ou se marca no local. */
+    var RUA_DE_ROCA=["estrada","rodovia","sitio","fazenda","corrego"],ruralBusca=0;
+    function caixaRural(criar){
+      var el=document.getElementById(P+"_ruralAviso");
+      if(!el&&criar){el=document.createElement("div");el.id=P+"_ruralAviso";acoes.parentNode.insertBefore(el,acoes);}
+      return el;
+    }
+    function avisoRural(){
+      var minha=++ruralBusca,cx=caixaRural(false);
+      if(cx)cx.innerHTML="";
+      var rua=valorDe(P+"_rua"),num=valorDe(P+"_num"),cidade=valorDe(P+"_cidade");
+      if(!tipo||tipo.value!=="rural"||!rua||!/[0-9]/.test(num)||!cidade)return;
+      var p1=ibgeTexto(rua).split(" ")[0];
+      if(RUA_DE_ROCA.indexOf(IBGE_ABREV_TIPO.hasOwnProperty(p1)?IBGE_ABREV_TIPO[p1]:p1)>=0)return;
+      ibgeTemCidade(cidade,valorDe(P+"_uf")).then(function(tem){
+        if(!tem||minha!==ruralBusca||tipo.value!=="rural")return;
+        var el=caixaRural(true);
+        el.innerHTML='<div class="note warn" style="margin-top:10px"><b>Este endereço é da cidade — use a localização exata.</b> '+
+          'Rural é para sítio, fazenda ou estrada, sem rua e número.<div style="margin-top:6px">'+
+          '<button class="btn sm" type="button" id="'+P+'_ruralVoltar">Voltar para urbano e buscar</button></div></div>';
+        document.getElementById(P+"_ruralVoltar").onclick=function(){
+          tipo.value="urbano";
+          tipo.dispatchEvent(new Event("change",{bubbles:true}));
+          geoPeloEndereco(false);
+        };
+      });
+    }
+    /* o rural troca o CEP pelo da cidade: o CEP da rua é guardado e volta com o urbano,
+       enquanto a rua e a cidade forem as mesmas */
+    function guardarCepUrbano(){
+      var cep=document.getElementById(P+"_cep"),k=(valorDe(P+"_rua")+"|"+valorDe(P+"_cidade")).toLowerCase();
+      if(!tipo||!cep)return;
+      if(tipo.value==="rural"){
+        if(ibgeCepDeRua(soDig(cep.value)))tipo.__cepUrbano={cep:cep.value,k:k};
+      }else{
+        var g=tipo.__cepUrbano;tipo.__cepUrbano=null;
+        if(g&&g.k===k){preenchendoCEP=true;cep.value=g.cep;cep.__escolhido=g.cep;preenchendoCEP=false;}
+      }
+    }
+    if(tipo){tipo.addEventListener("change",function(){guardarCepUrbano();aplicarTipo();avisoRural();});}
+    [P+"_rua",P+"_num",P+"_cidade"].forEach(function(id){
+      var el=document.getElementById(id);if(el)el.addEventListener("change",avisoRural);
+    });
     aplicarTipo();
     if(tipo)tipo.__aplicarTipo=aplicarTipo;
     if(P==="c")window.aplicarTipoEnderecoMF=aplicarTipo;
