@@ -13426,7 +13426,8 @@ async function carregar(){
     /* 27/10: só quem pode gravar configuração tenta — senão o vendedor que abre primeiro acende a faixa do banco */
     if(gAn.t&&podeGravarConfig())await gravarTipos();
     if(gAn.m)await gravarMotivos();
-    if(gAn.mt)await gravarMetas();
+    /* v738: o "Contato Aniversariante" que falta na lista fica só na memória — a abertura do sistema não
+       regrava a lista de tipos (o fluxo de aniversário já não depende dela) */
     if(gAn.off)await gravarMotivosOff();   /* motivo do sistema que estava inativo volta a valer */
     var as=await jaPedido("col:atendimentos",function(){return col("atendimentos").limit(tetoBoot("atendimentos")).get();});
     atendimentos=as.docs.map(function(d){var o=d.data()||{};o.id=d.id;return o;})
@@ -65163,6 +65164,29 @@ async function salvarAjustePonto__corpo(){
 
 /* ================= METAS ================= */
 var metas={},metaTipos={aniversario:["Aniversário do cliente","Contato Aniversariante"],posvenda:["Pós-venda"]};
+/* v738: a cópia da lista "O que conta como cada coisa" enquanto a tela de Metas está aberta — tocar nos
+   botões muda SÓ a cópia; ela vai para o banco no Salvar (com a confirmação do que muda) e some ao sair */
+var CM_TIPOS_RASC=null;
+function cmTiposRasc(){if(!CM_TIPOS_RASC)CM_TIPOS_RASC=JSON.parse(JSON.stringify(metaTipos||{}));return CM_TIPOS_RASC;}
+var CM_TIPOS_NOMES={aniversario:"aniversariante",posvenda:"pós-venda"};
+function cmMudancasTipos(){
+  if(!CM_TIPOS_RASC)return [];
+  var out=[];
+  Object.keys(CM_TIPOS_NOMES).forEach(function(k){
+    var a=(metaTipos[k]||[]),b=(CM_TIPOS_RASC[k]||[]);
+    var mais=b.filter(function(x){return a.indexOf(x)<0;}),menos=a.filter(function(x){return b.indexOf(x)<0;});
+    if(mais.length)out.push("Passam a contar como "+CM_TIPOS_NOMES[k]+": "+mais.join(", ")+".");
+    if(menos.length)out.push("Deixam de contar como "+CM_TIPOS_NOMES[k]+": "+menos.join(", ")+".");
+  });
+  return out;
+}
+/* "" = nada mudou na lista; "ok" = confirmado e aplicado na memória; "nao" = a pessoa desistiu */
+function cmConfirmarTipos(){
+  var ms=cmMudancasTipos();if(!ms.length)return "";
+  if(!confirm("A lista \"O que conta como cada coisa\" é a mesma para toda a equipe.\n\n"+ms.join("\n")+"\n\nConfirma?"))return "nao";
+  Object.keys(CM_TIPOS_NOMES).forEach(function(k){metaTipos[k]=(CM_TIPOS_RASC[k]||[]).slice();});
+  return "ok";
+}
 var motivoSemContato={"Não atendeu":true};
 var META_LINHAS=[
   {k:"aniversario",n:"Atividades de aniversariante"},
@@ -65181,9 +65205,22 @@ var META_LINHAS=[
   {k:"faturamento",n:"Faturamento depreciado",moeda:true}
 ];
 function fmtMeta(l,v){return l.moeda?BRL(v):String(v);}
-async function gravarMetas(){if(!db)return;try{
-  await db.doc("config/metas").set({porUsuario:metas,tipos:metaTipos,semContato:motivoSemContato});
+/* v738 (28/12): grava SÓ a parte que mudou. Antes o documento inteiro ia com o que estava na memória do
+   aparelho — e a lista de tipos mexida (sem Salvar) na tela de Metas subia junto quando alguém salvava um
+   colaborador. Agora relê o documento e troca só as metas de cada pessoa; a lista de tipos (`tipos`) só vai
+   com {tipos:true} — o "Salvar" confirmado da tela de Metas e a renomeação de um tipo de atendimento. Sem
+   documento no banco, ele nasce inteiro (como antes). */
+async function gravarMetas(opc){if(!db)return;opc=opc||{};try{
+  var atual=null;
+  try{var sn=await db.doc("config/metas").get();if(sn&&sn.exists&&sn.data())atual=sn.data();}catch(eL){atual=null;}
+  var novo=Object.assign({},atual||{});
+  novo.porUsuario=metas;
+  if(opc.tipos||!atual||!atual.tipos)novo.tipos=metaTipos;
+  if(!atual||!atual.semContato)novo.semContato=motivoSemContato;
+  await db.doc("config/metas").set(novo);
 }catch(e){console.warn(e);}}
+/* a renomeação de um tipo de atendimento chamava esta função, que não existia (o erro era engolido) */
+async function gravarMetaTipos(){return gravarMetas({tipos:true});}
 /* metas[nome] = {<linha>: meta do mês, semana:{<linha>: meta da semana}, off:{<linha>:true}, desabilitado:true}
    (12/09: habilitar por colaborador e por linha; meta da semana e do mês) */
 function metasHabilitadas(n){var m=metas[n];return !(m&&m.desabilitado);}
@@ -65833,20 +65870,31 @@ function renderCfgMetas(){
   function chips(id,chave){
     var w=$(id);w.innerHTML="";
     if(!tipos.length){w.innerHTML='<span class="help">Cadastre tipos em Configurações › Tipos de Atendimento.</span>';return;}
-    tipos.filter(function(t){return tipoAtivo(t)||(metaTipos[chave]||[]).indexOf(t)>=0;}).forEach(function(t){
+    /* v738: os botões mexem só na cópia da tela (cmTiposRasc) — nada vai ao banco sem o Salvar confirmado */
+    var R=cmTiposRasc();
+    tipos.filter(function(t){return tipoAtivo(t)||(R[chave]||[]).indexOf(t)>=0;}).forEach(function(t){
       var b=document.createElement("button");b.type="button";b.textContent=t;
-      var sel=(metaTipos[chave]||[]).indexOf(t)>=0;
+      var sel=(R[chave]||[]).indexOf(t)>=0;
       b.setAttribute("aria-pressed",String(sel));
       b.onclick=function(){
-        metaTipos[chave]=metaTipos[chave]||[];
-        var i=metaTipos[chave].indexOf(t);
-        if(i>=0)metaTipos[chave].splice(i,1);else metaTipos[chave].push(t);
-        b.setAttribute("aria-pressed",String(metaTipos[chave].indexOf(t)>=0));};
+        var R2=cmTiposRasc();R2[chave]=R2[chave]||[];
+        var i=R2[chave].indexOf(t);
+        if(i>=0)R2[chave].splice(i,1);else R2[chave].push(t);
+        b.setAttribute("aria-pressed",String(R2[chave].indexOf(t)>=0));cmAvisoTipos();};
       w.appendChild(b);
     });
   }
-  chips("cm_tpAniv","aniversario");chips("cm_tpPos","posvenda");
+  chips("cm_tpAniv","aniversario");chips("cm_tpPos","posvenda");cmAvisoTipos();
   espelhoMetas();
+}
+/* v738: o aviso de que a lista mexida ainda não foi gravada */
+function cmAvisoTipos(){
+  var w=$("cm_tpAviso");
+  if(!w){var a=$("cm_tpPos");if(!a||!a.parentNode||!a.parentNode.parentNode)return;w=document.createElement("div");w.id="cm_tpAviso";
+    a.parentNode.parentNode.parentNode.insertBefore(w,a.parentNode.parentNode.nextSibling);}
+  var ms=cmMudancasTipos();
+  w.innerHTML=ms.length?'<div class="note warn" data-cmtipos="1"><b>Ainda não gravado.</b> '+ms.map(esc).join(" ")+
+    " Aperte <b>Salvar</b> para gravar (vale para toda a equipe) ou saia da tela para desistir.</div>":"";
 }
 /* uma linha por meta: habilitar · meta da semana · meta do mês · o que vale por dia útil */
 function montarLinhasMetas(){
@@ -90729,6 +90777,7 @@ function renderTipos(){
       if(canalTipo[velho]!=null){canalTipo[novo]=canalTipo[velho];delete canalTipo[velho];}
       Object.keys(metaTipos||{}).forEach(function(k){
         metaTipos[k]=(metaTipos[k]||[]).map(function(t){return t===velho?novo:t;});});
+      CM_TIPOS_RASC=null;   /* v738 */
       TIPOS_OFF=TIPOS_OFF.map(function(t){return ordAZ(t,velho)===0?novo:t;});
       for(var j=0;j<alvo.length;j++){
         var a=alvo[j];
@@ -99548,10 +99597,16 @@ function garantirAniversarioCfg(){
   return mud;
 }
 function tiposAniv(){var l=(metaTipos.aniversario||[]).slice();if(l.indexOf(TIPO_ANIV)<0)l.push(TIPO_ANIV);return l;}
+/* v738 (regra dele, 28/12): "é atendimento de aniversário" — a pergunta "Conseguiu contato com o
+   aniversariante?", os motivos de aniversário e o ciclo do cliente na aba Aniversariantes — vale SÓ com a
+   marca própria (a.aniversario: aba Aniversariantes, parabéns do WhatsApp, contato já respondido) ou com o
+   tipo fixo "Contato Aniversariante" (TIPO_ANIV). A lista editável da tela de Metas ("Tipos que contam
+   como aniversariante", metaTipos.aniversario) serve SÓ para CONTAR a meta (atendDaMetaTipo/listaMetaAniv):
+   um WhatsApp ou uma Ligação marcados nela por engano nunca mais viram fluxo de aniversário. */
 function ehAtendAniv(a){
   if(!a)return false;
   if(a.aniversario)return true;
-  var t=tiposAniv();return (a.tipos||[]).some(function(x){return t.indexOf(x)>=0;});
+  return (a.tipos||[]).indexOf(TIPO_ANIV)>=0;
 }
 function diasEntre(de,ate){return Math.round((new Date(ate+"T00:00:00")-new Date(de+"T00:00:00"))/864e5);}
 function cicloAnivAtend(a,c){
@@ -101308,6 +101363,8 @@ function ir(s,doMenu){
   /* trocou de tela antes de o desenho de fundo terminar: desenha tudo agora, para ninguém
      chegar numa tela em branco (14/10) */
   if(!RENDER_COMPLETO)garantirRenderCompleto();
+  /* v738: saiu da tela de Metas sem Salvar: a lista mexida é descartada e os botões voltam ao que está gravado */
+  if(s!=="cfgmetas"&&CM_TIPOS_RASC){CM_TIPOS_RASC=null;try{desenhaTela("cfgmetas",renderCfgMetas);}catch(eCm){}}
   /* a DRE mora dentro de Relatórios (pedido do Wagner, 16/09) */
   var abaRel="";if(s==="dre"){s="relat";abaRel="dre";}
   /* v530: a "Entrada de mercadoria" saiu — atalho antigo vai para a Entrada de Notas Fiscais */
@@ -102624,14 +102681,16 @@ function ligar(){
   $("cmSalvar").onclick=async function(){
     var n=$("cmQuem").value,f=lerFormMetas();
     if(!(await podeSalvarMetas(f)))return;   /* v680 */
+    var tpS=cmConfirmarTipos();if(tpS==="nao")return;   /* v738: a lista da equipe só com a confirmação */
     metas[n]=metaDoForm(f);
-    await gravarMetas();renderCfgMetas();renderMetasOp();renderDash();
+    await gravarMetas({tipos:tpS==="ok"});CM_TIPOS_RASC=null;renderCfgMetas();renderMetasOp();renderDash();
     toast(f.hab?"Metas de "+n+" salvas.":"Metas de "+n+" desabilitadas.");};
   $("cmCopiar").onclick=async function(){
     var f0=lerFormMetas();if(!(await podeSalvarMetas(f0)))return;   /* v680 */
+    var tpC=cmConfirmarTipos();if(tpC==="nao")return;   /* v738 */
     var n=$("cmQuem").value,base=metaDoForm(f0);
     EQUIPE.forEach(function(x){metas[x]=JSON.parse(JSON.stringify(base));});
-    await gravarMetas();renderCfgMetas();renderMetasOp();renderDash();
+    await gravarMetas({tipos:tpC==="ok"});CM_TIPOS_RASC=null;renderCfgMetas();renderMetasOp();renderDash();
     toast("Metas de "+n+" copiadas para os "+EQUIPE.length+" colaboradores ativos.");};
 
   /* AVISO DE HORÁRIO OCUPADO enquanto a pessoa preenche (24/10): nas duas telas que agendam,
