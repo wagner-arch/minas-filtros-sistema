@@ -5338,6 +5338,7 @@ img{max-width:100%}
             <div class="fld"><label for="at_ini">Início</label><input id="at_ini" type="time"></div>
             <div class="fld"><label for="at_fim">Fim</label><input id="at_fim" type="time"></div>
           </div>
+          <div id="at_notaOS"></div>
           <div class="fld"><label for="at_obs">Tudo que for importante deste atendimento</label>
             <textarea id="at_obs" rows="6" placeholder="O que o cliente falou, o que foi oferecido, objeções, valores citados, o que ficou combinado…"></textarea></div>
         </div>
@@ -10144,6 +10145,8 @@ img{max-width:100%}
         <button type="button" data-ol="externo" aria-pressed="false">Externo — no endereço do cliente</button>
       </div>
     </div>
+    <div class="fld" style="margin-top:10px"><label for="oab_alega">Alegação do cliente <span class="req">*</span></label>
+      <textarea id="oab_alega" rows="3" placeholder="O que o cliente relatou, com as palavras dele"></textarea></div>
     <div class="grid g2" style="margin-top:10px">
       <div class="fld"><label for="oab_tipoServ">Tipo de serviço <span class="req">*</span></label>
         <select id="oab_tipoServ"></select></div>
@@ -68450,7 +68453,9 @@ function abrirDetalhes(a){
   if(a.zapAuto&&a.clienteId)Promise.resolve(carregarEnviosCliZap(a.clienteId)).then(function(m){
     if(m&&detReg===a&&$("dt_fim"))$("dt_fim").innerHTML=htmlFinalizacao(a)+htmlSitZapDet(a);}).catch(function(){});
 
-  var obs=(a.obs||"").trim();
+  /* v739: a janela do compromisso é ONDE o técnico lê o que fazer — o que ela mostra
+     passa a ser a OS de agora, com o recado de gente à parte (nada regravado na atividade) */
+  var obs=String(obsAtivTela(a)||"").trim();
   $("dt_obs").className=obs?"obs-box":"obs-box vazio";
   $("dt_obs").textContent=obs||"Nada foi anotado nesta atividade. Ao registrar o atendimento, escreva o que ficou combinado — é isso que aparece aqui da próxima vez.";
 
@@ -68621,8 +68626,9 @@ function abrirReagendar(a){
     agPend=a;
     $("ag_faltam").textContent="Reagendar";
     $("ag_sub").textContent="Combine o novo horário com o cliente.";
+    var detRe=obsAtivTela(a);
     $("ag_det").innerHTML="<b>"+esc(a.cliente||"—")+"</b> · "+esc(dataCurta(a.data))+(a.inicio?" às "+esc(a.inicio):"")+
-      (a.obs?"<br>"+esc(a.obs):"");
+      (detRe?"<br>"+esc(detRe).replace(/\n/g,"<br>"):"");
     var c2=cliPorId(a.clienteId);
     var tel=(c2&&c2.tel?c2.tel:a.tel||"").replace(/\D/g,"");
     if(tel){$("ag_zap").href="https://wa.me/55"+tel;$("ag_zap").style.display="";
@@ -75811,6 +75817,9 @@ function pedirAberturaDaOS(a,c){
     OS_TIPOS.forEach(function(x){var op=document.createElement("option");op.value=x.k;op.textContent=x.n;sts.appendChild(op);});
     sts.value="";
     $("oab_garantia").value="";
+    /* v739: a alegação já vem com o que a atividade relatou, para ninguém reescrever o que o
+       cliente disse — mas agora é obrigatória: em branco, a OS não abre. */
+    $("oab_alega").value=((a&&a.obs)?String(a.obs):"").trim();
     var stc=$("oab_tec");
     stc.innerHTML='<option value="">— escolha o técnico —</option>';
     tecnicosOS().forEach(function(n){var op=document.createElement("option");op.textContent=n;stc.appendChild(op);});
@@ -75825,6 +75834,7 @@ function pedirAberturaDaOS(a,c){
 }
 function lerAberturaOS(){
   return {local:(OSAB&&OSAB.local)||"",
+    defeito:(($("oab_alega")&&$("oab_alega").value)||"").trim(),
     tecnico:$("oab_tec").value||"",
     tipo:$("oab_tipoServ").value||"",
     tipoOS:$("oab_garantia").value||"",
@@ -76119,14 +76129,14 @@ async function osaAbrirOS(){
     /* v695: a OS que espera o cliente trazer continua com a atividade de RECEBER o aparelho... */
     if(OSA.local==="trazer")
       await criarAtivOS(o,usuarioAtual,OSA.trazerData,OSA.trazerHora,
-        "Receber aparelho da OS "+num+" · "+eqNome+(serie?" · série "+serie:"")+
-        "\nAlegação: "+OSA.alegacao,"receber");
+        textoAtivDaOS({numero:num,equipamento:eqNome,serie:serie,defeito:OSA.alegacao},
+          {cab:"Receber aparelho da OS "+num,semLocal:true,semEndereco:true}),"receber");
     /* ...e ganha TAMBÉM a atividade do técnico, que nenhuma OS nova abre mais sem ter */
     if(OSA.quando==="agora")
       await criarAtivOS(o,OSA.tecnico,OSA.data,OSA.hora,
-        "OS "+num+" · "+osaLocalNome(OSA.local)+" · "+eqNome+(serie?" · série "+serie:"")+
-        "\nAlegação: "+OSA.alegacao+
-        (OSA.local==="externo"?"\nEndereço do cadastro: "+enderecoCadastroCli(c)+(c.ref?" · referência: "+c.ref:""):""),
+        textoAtivDaOS({numero:num,equipamento:eqNome,serie:serie,defeito:OSA.alegacao},
+          {localTexto:osaLocalNome(OSA.local),semEndereco:true,
+           fim:(OSA.local==="externo"?("Endereço do cadastro: "+enderecoCadastroCli(c)+(c.ref?" · referência: "+c.ref:"")):"")}),
         "avaliar");
 
     /* a OS nasce livre (decisao 5), mas deixa o rastro do contato no historico do cliente */
@@ -77063,6 +77073,11 @@ async function salvarOS__corpo(){
     return null;
   }
   try{await telDoRegistroParaCadastroZap(o,telAntesOS,"na OS nº "+o.numero);}catch(eTc){console.warn("telefone no cadastro",eTc);}
+  /* v739: trocou o técnico na OS, a atividade aberta muda de dono (decisão dele, 28/12) */
+  if(!novo&&tecAntes!==(o.tecnico||"")){
+    try{var msgAt=await acertarAtivDaOS(o);if(msgAt)toast("OS "+o.numero+":"+msgAt);}
+    catch(eAc){console.warn("atividade do técnico da OS",eAc);}
+  }
   /* atendimento interno: o Serviço de Orçamento é cobrado e recebido neste momento */
   var adi=null;
   try{adi=await cobrarOrcamentoOS(o);}catch(e){console.warn(e);}
@@ -77713,6 +77728,8 @@ function validarAberturaOS(){
    `op.novaForm` lê o FORMULÁRIO (OS que ainda não existe); sem ele, lê a OS gravada. */
 var OS_OBRIG=[
   {c:"local",     r:"onde o técnico vai atender (interno na loja ou externo)", foco:"os_local"},
+  /* v739: a alegação do cliente, que a abertura pela atividade nunca pediu */
+  {c:"alegacao",  r:"a alegação do cliente (o que ele relatou)",               foco:"os_defeito"},
   {c:"tecnico",   r:"o técnico responsável",                                   foco:"os_tecnico"},
   {c:"ativtec",   r:"a atividade do técnico agendada (dia e hora)",            foco:"os_secAtivTec"},
   {c:"tipo",      r:"o tipo de serviço",                                       foco:"os_tipoSel"},
@@ -77732,6 +77749,11 @@ function faltasObrigatoriasOS(o,op){
   if(op.ativOk)temAtiv=true;
   else if(o&&o.id){try{temAtiv=!!ativTecDaOS(o);}catch(eA){temAtiv=false;}}
   if(!local)f.push("local");
+  /* v739 (regra dele, 28/12): a alegação vale para TODO caminho de abertura — só o formulário e
+     o assistente a cobravam, e a abertura a partir da atividade deixava a OS nascer em branco,
+     com o técnico lendo "Alegação:" vazia na agenda. OS antiga sem alegação entra no aviso de
+     OS incompleta e NÃO é tocada pelo código. */
+  if(!String((o&&o.defeito)||"").trim())f.push("alegacao");
   /* a OS que veio do atendimento externo fica DE PROPÓSITO sem técnico até a responsável
      escolher o da loja (v659): ali o técnico é cobrado na etapa "Técnico da loja", não aqui */
   var esperaTecLoja=false;
@@ -77761,6 +77783,7 @@ function osDoFormParaFaltas(){
   var sel=$("ot_resp");
   return {
     local:osLocalSel||"",
+    defeito:($("os_defeito")&&$("os_defeito").value)||"",
     tecnico:($("os_tecnico")&&$("os_tecnico").value)||(sel&&sel.value)||"",
     tipo:($("os_tipoSel")&&$("os_tipoSel").value)||"",
     tipoOS:($("os_tipoOS")&&$("os_tipoOS").value)||"",
@@ -77801,6 +77824,121 @@ function lerFotosOS(){
     inp.value="";renderFotosOS();
   });
 }
+/* ===== v739 (demanda dele, 28/12): O QUE O TÉCNICO VÊ NA AGENDA É A OS DE AGORA ============
+   A atividade do técnico nascia com um TEXTO COPIADO da OS no instante da abertura — "OS 9999 ·
+   Atendimento externo · aparelho · Alegação: ..." — gravado no campo `obs`. A Agenda mostrava
+   esse texto e nada mais: corrigida a alegação (ou o aparelho, ou o local) pela "Corrigir esta
+   etapa" ou pela edição da OS, o técnico continuava lendo a frase velha — inclusive com a
+   "Alegação:" vazia, quando a alegação foi gravada na OS um minuto depois de abrir.
+   REGRA DELE: o que o técnico vê na Agenda é o que está na OS AGORA. Então o bloco dos dados é
+   MONTADO NA HORA DE DESENHAR (`obsAtivTela`), e o que uma PESSOA escreveu na atividade aparece
+   à parte, rotulado, e nunca some. Nada é regravado, desfeito ou corrigido no banco: a cópia
+   antiga continua gravada exatamente como estava.
+   O endereço já era lido ao vivo desde a v618 (`enderecoDaAtividade`): este é o mesmo caminho,
+   agora para a alegação, o aparelho, a série e o local. */
+function osDaAtividade(a){return (a&&a.osId)?osPorIdEnd(a.osId):null;}
+/* o endereço que entra no texto da atividade da OS externa */
+function textoEndOSAtiv(o){
+  if(!o||o.local!=="externo")return "";
+  var c=cliPorId(o.clienteId)||{},e=null;
+  try{e=enderecoDaOS(o);}catch(eE){e=null;}
+  var t=(e&&e.texto)||enderecoCadastroCli(c),r=(e&&e.ref)||c.ref||"";
+  if(!t)return "";
+  return ((e&&e.daOS)?"Endereço desta OS: ":"Endereço do cadastro: ")+t+(r?" · referência: "+r:"");
+}
+/* O BLOCO DOS DADOS DA OS, MONTADO AGORA. `op.cab` troca o começo (a atividade de RECEBER e a de
+   AVALIAR têm o seu), `op.localTexto` o nome do local (o assistente usa os nomes dele),
+   `op.meio` é a linha que só aquela etapa escreve e `op.fim` a que fecha. */
+function textoAtivDaOS(o,op){
+  op=op||{};
+  if(!o)return "";
+  var loc=op.semLocal?"":(op.localTexto||localOSN(o.local||""));
+  var p=[(op.cab||("OS "+(o.numero||"")))+((loc&&loc!=="—")?" · "+loc:"")+
+    (o.equipamento?" · "+o.equipamento:"")+(o.serie?" · série "+o.serie:"")];
+  if(op.meio)p.push(op.meio);
+  p.push("Alegação: "+(o.defeito||""));
+  var en=op.semEndereco?"":textoEndOSAtiv(o);
+  if(en)p.push(en);
+  if(op.fim)p.push(op.fim);
+  return p.join("\n");
+}
+/* o começo certo para a atividade desta etapa da OS */
+function cabAtivDaOS(a,o){
+  var n="OS "+((o&&o.numero)||"");
+  if(a&&a.osEtapa==="receber")return "Receber aparelho da "+n;
+  return n;
+}
+/* as linhas que o SISTEMA escreveu dentro do texto da atividade da OS: tudo o que não for uma
+   delas é recado de gente e aparece rotulado, nunca engolido */
+var RX_ATIV_OS=[/^OS\s+\S+\s*·/i,/^Receber aparelho da OS\s/i,/^Avaliar o equipamento da OS\s/i,
+  /^Alegação:/i,/^Endereço desta OS:/i,/^Endereço do cadastro:/i,/^O aparelho está na loja/i];
+function recadoDeGenteAtiv(a){
+  var t=String((a&&a.obs)||"");
+  if(!t)return "";
+  return t.split("\n").filter(function(x){
+    var s=x.trim();
+    return s&&!RX_ATIV_OS.some(function(r){return r.test(s);});
+  }).join("\n").trim();
+}
+/* o que a tela mostra: os dados da OS de agora, mais o recado escrito por gente, separado */
+function obsAtivTela(a){
+  var o=osDaAtividade(a);
+  if(!o)return String((a&&a.obs)||"");
+  var rec=recadoDeGenteAtiv(a);
+  return textoAtivDaOS(o,{cab:cabAtivDaOS(a,o)})+(rec?"\nRecado da equipe: "+rec:"");
+}
+/* a mesma coisa em uma linha, para o cartão e o título do compromisso */
+function obsCurtaAtiv(a,n){
+  if(soCompromisso(a))return "";
+  var t=String(obsAtivTela(a)||"").replace(/\s*\n+\s*/g," · ").trim();
+  return (n&&t.length>n)?t.slice(0,n):t;
+}
+/* v739 (decisão dele, 28/12): trocou o TÉCNICO RESPONSÁVEL na OS, a atividade ABERTA ligada a
+   ela MUDA DE DONO, com o "de quem para quem" nos dois lados. Atividade já concluída não se
+   mexe. A data e a hora não são tocadas — então a remarcação feita à mão continua valendo,
+   como no lembrete do orçamento (v255). Gravação conferida: o banco recusando, o dono volta a
+   ser quem era e a tela avisa. */
+async function acertarAtivDaOS(o){
+  var a=null;
+  try{a=ativTecDaOS(o);}catch(eA){a=null;}
+  if(!a||a.status==="finalizado")return "";
+  var novo=String(o.tecnico||""),velho=String(a.colaborador||"");
+  if(!novo||novo===velho)return "";
+  a.colaborador=novo;
+  a.historico=a.historico||[];
+  a.historico.push({quando:agoraCarimbo(),por:usuarioAtual,
+    texto:"OS "+o.numero+": a atividade passou de "+(velho||"— sem técnico —")+" para "+novo});
+  try{await gravaConf("atendimentos",a);}
+  catch(eG){
+    a.colaborador=velho;a.historico.pop();
+    return " A atividade do técnico NÃO mudou de dono: "+((eG&&eG.message)||eG)+".";
+  }
+  o.historico=o.historico||[];
+  o.historico.push({quando:agoraCarimbo(),por:usuarioAtual,
+    texto:"Atividade do técnico de "+dataCurta(a.data)+(a.inicio?" às "+a.inicio:"")+
+      " passou de "+(velho||"— sem técnico —")+" para "+novo});
+  try{await grava("ordens",o);}catch(eO){console.warn("histórico da OS",eO);}
+  return " A atividade de "+dataCurta(a.data)+(a.inicio?" às "+a.inicio:"")+" passou para "+novo+".";
+}
+/* a nota da janela da atividade: os dados da OS de agora, sem mexer no campo da observação */
+function notaOSNaAtividade(a){
+  var w=$("at_notaOS");
+  if(!w)return;
+  var o=osDaAtividade(a);
+  if(!o){w.innerHTML="";return;}
+  var rec=recadoDeGenteAtiv(a);
+  w.innerHTML='<div class="note"><b>Esta atividade é da OS '+esc(String(o.numero||""))+
+    ', e o que vale é o que está na OS agora:</b><br>'+
+    esc(textoAtivDaOS(o,{cab:cabAtivDaOS(a,o)})).replace(/\n/g,"<br>")+
+    (rec?'<br><br><b>Recado da equipe:</b><br>'+esc(rec).replace(/\n/g,"<br>"):"")+
+    "<br><br>A observação abaixo é o texto gravado na abertura: corrigir a OS não o reescreve, "+
+    "e a agenda do técnico já mostra os dados de agora.</div>";
+}
+window.__osAgendaMF={texto:function(a){return obsAtivTela(a);},
+  curta:function(a,n){return obsCurtaAtiv(a,n);},
+  bloco:function(o,op){return textoAtivDaOS(o,op);},
+  recado:function(a){return recadoDeGenteAtiv(a);},
+  osDa:function(a){return osDaAtividade(a);}};
 function ativTecDaOS(o){
   if(!o||!o.atividadeTecId)return null;
   return atendPorId(o.atividadeTecId)||null;
@@ -77851,7 +77989,8 @@ function abrirAtivTecnicoOS(o){
   var tt=tipos.indexOf("Atendimento técnico")>=0?["Atendimento técnico"]:[];
   abrirNovaAtividade({clienteId:c.id,cliente:c.nome,tel:c.tel,doc:c.doc,cidade:c.cidade,origem:c.origem,
     colaborador:(o&&o.tecnico)||"",dias:1,hora:"09:00",tipos:tt,osId:o?o.id:"",osNova:!o,
-    obs:(o?"OS "+o.numero:"OS nova")+" · "+localOSN(local)+(equip?" · "+equip:"")+(serie?" · série "+serie:"")+" · Alegação: "+alega,
+    obs:textoAtivDaOS({numero:(o?o.numero:""),local:local,equipamento:equip,serie:serie,defeito:alega},
+      {cab:(o?("OS "+o.numero):"OS nova"),semEndereco:true}),
     nota:o
       ? "<b>Atividade do técnico para a OS "+o.numero+".</b> Escolha o técnico em Responsável, o dia e a hora. A atividade vai para a agenda dele, e ele fica como técnico responsável pela OS."
       : "<b>Agende o técnico para analisar esta OS.</b> A OS só é aberta junto com esta atividade: escolha o técnico em Responsável, o dia e a hora. Cancelando, nada é gravado."});
@@ -77897,11 +78036,9 @@ async function criarAtividadeTecnicoOS__corpo(){
   var o=null;
   try{o=await salvarOS();}finally{osAbrindoComAtiv=false;}
   if(!o)return;
-  var obs=$("ot_obs").value.trim()||("OS "+o.numero+" · "+localOSN(o.local)+(o.equipamento?" · "+o.equipamento:"")+(o.serie?" · série "+o.serie:"")+" · Alegação: "+(o.defeito||""));
+  var obs=$("ot_obs").value.trim()||textoAtivDaOS(o);
   /* v618: o endereço que vale para esta OS (o informado nela, o do aparelho ou o do cadastro) */
   var endA=null;try{endA=enderecoDaOS(o);}catch(eEa){endA=null;}
-  if(o.local==="externo")obs+="\n"+((endA&&endA.daOS)?"Endereço desta OS: ":"Endereço do cadastro: ")+
-    ((endA&&endA.texto)||enderecoCadastroCli(c))+(((endA&&endA.ref)||c.ref)?" · referência: "+((endA&&endA.ref)||c.ref):"");
   var tt=tipos.indexOf("Atendimento técnico")>=0?["Atendimento técnico"]:[];
   var a={id:uid(),loja:lojaAtual,natureza:"atividade",clienteId:c.id,cliente:c.nome,tel:c.tel||"",doc:c.doc||"",cidade:c.cidade||"",
     endereco:[c.rua,c.num,c.bairro,c.cidade].filter(Boolean).join(", "),origem:c.origem||"",
@@ -77964,7 +78101,7 @@ async function criarOSDaAcao__corpo(a,c){
     serie:escolhido.serie||"",marca:escolhido.marca||"",modelo:escolhido.modelo||"",
     /* v695: o que a janela da abertura perguntou — nada mais nasce vazio nem pre-marcado */
     compra:"",tipo:ab.tipo,tipoOS:ab.tipoOS,abertura:hojeISO(),hora:agoraHM(),local:ab.local,fotosAvarias:[],
-    prazo:"",tecnico:ab.tecnico,defeito:a.obs||"",
+    prazo:"",tecnico:ab.tecnico,defeito:ab.defeito||a.obs||"",
     acessorios:(ab.local==="externo")?"":ab.acessorios,avarias:(ab.local==="externo")?"":ab.avarias,
     semAcessorios:(ab.local==="externo")?false:!!ab.semAcessorios,
     semAvarias:(ab.local==="externo")?false:!!ab.semAvarias,
@@ -77990,8 +78127,7 @@ async function criarOSDaAcao__corpo(a,c){
   }
   try{
     await criarAtivOS(o,ab.tecnico,ab.data,ab.hora,
-      "OS "+o.numero+" \u00b7 "+localOSN(o.local)+(o.equipamento?(" \u00b7 "+o.equipamento):"")+
-      (o.serie?(" · série "+o.serie):"")+"\nAlegação: "+(o.defeito||""),"avaliar");
+      textoAtivDaOS(o),"avaliar");
     await gravaConf("ordens",o);
   }catch(eAtv){
     toast("A OS "+o.numero+" foi aberta, mas a atividade do técnico não: "+((eAtv&&eAtv.message)||eAtv)+
@@ -79377,8 +79513,7 @@ async function receberEquipamentoOS(){
     var at=ativTecDaOS(o);
     if((!at||at.status==="finalizado")&&o.tecnico){
       var nova=await criarAtivOS(o,o.tecnico,hojeISO(),horaDaqui(10),
-        "Avaliar o equipamento da OS "+o.numero+" · "+(o.equipamento||"")+(o.serie?" · série "+o.serie:"")+
-        "\nAlegação: "+(o.defeito||""),"avaliar");
+        textoAtivDaOS(o,{cab:"Avaliar o equipamento da OS "+o.numero,semLocal:true,semEndereco:true}),"avaliar");
       aviso=" "+o.tecnico+" foi avisado: a avaliação entrou na agenda dele hoje às "+(nova.inicio||"")+".";
     }else if(at)aviso=" "+(o.tecnico||"O técnico")+" já tem a avaliação agendada para "+dataCurta(at.data)+".";
   }catch(e){console.warn("avisar o técnico",e);}
@@ -79507,9 +79642,8 @@ async function definirTecLojaOS__corpo(){
     var at=ativTecDaOS(o);
     if(!at||at.status==="finalizado"){
       var nova=await criarAtivOS(o,quem,hojeISO(),horaDaqui(10),
-        "Avaliar o equipamento da OS "+o.numero+" · "+(o.equipamento||"")+(o.serie?" · série "+o.serie:"")+
-        "\nO aparelho está na loja"+(o.tecnicoCampo?", trazido por "+o.tecnicoCampo:"")+
-        ".\nAlegação: "+(o.defeito||""),"avaliar");
+        textoAtivDaOS(o,{cab:"Avaliar o equipamento da OS "+o.numero,semLocal:true,semEndereco:true,
+          meio:"O aparelho está na loja"+(o.tecnicoCampo?", trazido por "+o.tecnicoCampo:"")+"."}),"avaliar");
       aviso=" A avaliação entrou na agenda dele hoje às "+(nova.inicio||"")+".";
     }else aviso=" Ele já tem a avaliação agendada para "+dataCurta(at.data)+".";
   }catch(e){console.warn("atividade do técnico da loja",e);}
@@ -91196,6 +91330,7 @@ function abrirAtend(a){
   var ag=new Date();
   $("at_ini").value=v.inicio||(String(ag.getHours()).padStart(2,"0")+":"+String(ag.getMinutes()).padStart(2,"0"));
   $("at_fim").value=v.fim||"";$("at_obs").value=v.obs||"";
+  try{notaOSNaAtividade(a);}catch(eNo){console.warn("nota da OS na atividade",eNo);}
   if(v.clienteId)clienteVinc=clientes.filter(function(c){return c.id===v.clienteId;})[0]||null;
   /* atendimento novo começa SEM tipo de pessoa escolhido — é obrigatório; cadastro que já existe
      traz o tipo gravado e trava (quem muda PF/PJ é a ficha do cliente) */
@@ -99077,8 +99212,9 @@ function abrirAlerta(a,min){
   agPend=a;
   $("ag_faltam").textContent=min+" min";
   $("ag_sub").textContent="Faltam "+min+" minuto"+(min===1?"":"s")+" para o horário combinado.";
+  var detAg=obsAtivTela(a);
   $("ag_det").innerHTML="<b>"+esc(a.cliente||"—")+"</b> · "+esc(a.inicio||"")+" · "+esc(a.tipo||"—")+
-    (a.obs?"<br>"+esc(a.obs):"");
+    (detAg?"<br>"+esc(detAg).replace(/\n/g,"<br>"):"");
   var cli=clientes.filter(function(c){return c.id===a.clienteId;})[0];
   var tel=(cli&&cli.tel?cli.tel:a.tel||"").replace(/\D/g,"");
   var zap=$("ag_zap"),lig=$("ag_tel");
@@ -99177,7 +99313,7 @@ function eventos(){
       ({realizada:ativ?"Atividade concluída":"Atendimento",nao:ativ?rotuloSemVisita(a):"Atendimento sem contato",
         reagendada:ativ?"Atividade reagendada":"Atendimento · reagendou",cancelada:"Atividade cancelada"})[cf];
     out.push({id:a.id,data:String(a.data||"").slice(0,10),hora:a.inicio||"",fim:a.fim||"",quem:a.colaborador||"",
-      cliente:a.cliente||"",cidade:cidadeDoEvento(a,a.clienteId),tipo:a.tipo||"",obs:soCompromisso(a)?"":(a.resultado||a.obs||""),
+      cliente:a.cliente||"",cidade:cidadeDoEvento(a,a.clienteId),tipo:a.tipo||"",obs:soCompromisso(a)?"":(a.resultado||obsAtivTela(a)||""),
       meu:podeEditarAtiv(a),trava:travada,
       classe:cf==="aberta"?(atrasou?"ativ atrasada":"ativ"):CLS[cf],
       rot:rotA+(ativ&&textoReagenda(a)?" · "+textoReagenda(a):"")+(ativ&&cf!=="aberta"&&textoConcluidaEm(a)?" · "+textoConcluidaEm(a):"")+(ativ&&cf==="aberta"&&a.vendaLancada?" · venda lançada (pedido "+a.vendaLancada.numero+")":"")});
@@ -99396,11 +99532,11 @@ function renderCalendario(){
         "Tudo que foi agendado já foi atendido ou ainda está no prazo.</div>";
     }else{
       var ha='<div class="dia-lista">'+at.map(function(a){
-        var dd=diasAtraso(a);
+        var dd=diasAtraso(a),oc=obsCurtaAtiv(a,80);
         return '<div class="hora"><div class="h">'+esc(dataCurta(a.data))+(a.inicio?"<br>"+esc(a.inicio):"")+'</div><div class="evs">'+
           '<div class="ev ativ atrasada clicavel" data-ev="'+esc(a.id)+'"><b>'+esc(a.cliente||"—")+"</b><span>"+
           esc(a.tipo||"Atividade")+" · "+esc(a.colaborador||"—")+" · atrasada há "+dd+(dd===1?" dia":" dias")+
-          (a.obs&&!soCompromisso(a)?" — "+esc(String(a.obs).slice(0,80)):"")+"</span></div>"+
+          (oc?" — "+esc(oc):"")+"</span></div>"+
           (htmlLixeira("atividade",a.id))+"</div></div>";
       }).join("")+"</div>";
       area.innerHTML=ha;
